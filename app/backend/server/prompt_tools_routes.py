@@ -17,7 +17,8 @@ from core.headless_generation_service import HeadlessGenerationService
 from core.web_session_context import WebSessionContext
 
 
-PROMPT_ENGINEERING_PRESET_MODES = ("NAI", "WEBUI", "COMFYUI")
+# 프리셋 색인은 core 한 곳에서 - ANIMA(관리형 엔진) 색인이 따로 섰다(09-30)
+from core.prompt_engineering_settings import PROMPT_ENGINEERING_PRESET_MODES, prompt_engineering_mode_of  # noqa: E402
 AsyncRunner = Callable[..., Awaitable[Any]]
 JsonBroadcaster = Callable[[set[Any], dict[str, Any]], Awaitable[None]]
 GenerationRunnerStarter = Callable[[WebSessionContext, set[Any]], None]
@@ -125,16 +126,24 @@ def _prompt_highlight_read_json_tags(path: Path) -> set[str]:
     return tags
 
 
+def _shared_kr_raw(context: WebSessionContext) -> dict[str, Any]:
+    """자동완성과 같은 KR 원장 한 벌 - 잠금 아래 세션당 한 번만 읽는다.
+
+    전에는 이 파일의 두 길이 잠금 없이 따로 읽었다. 첫 화면에서 자동완성 색인과 하이라이트 색인이 동시에 오면
+    20만 행 원장을 두 번 병렬로 읽어 CPU 를 20초 넘게 잡았다(사용자 제보 2026-10-22: 시작 뒤 한참 시스템 점유).
+    autocomplete_commands 가 이 모듈을 import 하므로 여기서는 늦게 import 한다.
+    """
+    from app.backend.server.autocomplete_commands import _ensure_kr_raw
+
+    raw_tags = _ensure_kr_raw(context)
+    return raw_tags if isinstance(raw_tags, dict) else {}
+
+
 def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
     raw_tags = getattr(context, "kr_tags_raw", None)
     if not isinstance(raw_tags, dict) or not raw_tags:
-        from core.kr_tag_loader import load_kr_tag_records
-        from core.tag_relation_ranker import TagRelationRanker
-
-        load_result = load_kr_tag_records(context.repo_root, data_roots=_tag_data_roots(context))
-        raw_tags = load_result.raw
-        context.kr_tags_raw = raw_tags
-        context.tag_relation_ranker = TagRelationRanker(raw_tags) if raw_tags else None
+        # 랭커는 쓰는 곳(tag_lookup_info · 자동완성)이 늦게 만든다 - 여기서 만들 이유가 없다.
+        raw_tags = _shared_kr_raw(context)
     if not isinstance(raw_tags, dict):
         raw_tags = {}
 
@@ -163,6 +172,9 @@ def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
     character_tags: set[str] = set()
     copyright_tags: set[str] = set()
     known_tags: set[str] = set()
+    # e621 태그(사전의 `_cat: e621`) - PE 의 Prefix · Postfix 가 자동완성의 겨자색으로 칠한다(사용자 지시 2026-10-17).
+    # 메인 프롬프트는 예전처럼 '아는 태그' 로 칠한다 - 화면(promptHighlighter)이 이 목록을 그 단계로 읽는다.
+    e621_tags: set[str] = set()
     for tag_lower, info in raw_tags.items():
         if not isinstance(info, dict):
             continue
@@ -176,6 +188,8 @@ def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
             character_tags.add(tag)
         elif cat == "copyright":
             copyright_tags.add(tag)
+        elif cat == "e621":
+            e621_tags.add(tag)
         else:
             known_tags.add(tag)
 
@@ -185,6 +199,8 @@ def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
     known_tags.difference_update(artist_tags)
     known_tags.difference_update(character_tags)
     known_tags.difference_update(copyright_tags)
+    # 다른 목록(표정 · 사물 · 메타 · 작가 …)에도 든 이름은 그쪽이 이긴다 - e621 은 **거기에만** 있는 것.
+    e621_tags.difference_update(known_tags, artist_tags, character_tags, copyright_tags)
 
     payload = {
         "version": "runtime-loaded",
@@ -194,6 +210,7 @@ def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
         "artistTags": sorted(artist_tags),
         "characterTags": sorted(character_tags),
         "copyrightTags": sorted(copyright_tags),
+        "e621Tags": sorted(e621_tags),
         "stats": {
             "high": len(high_value),
             "mid": len(mid_value),
@@ -201,6 +218,7 @@ def prompt_highlight_index(context: WebSessionContext) -> dict[str, Any]:
             "artists": len(artist_tags),
             "characters": len(character_tags),
             "copyrights": len(copyright_tags),
+            "e621": len(e621_tags),
         },
     }
     context._prompt_highlight_index_cache = payload
@@ -230,6 +248,26 @@ def _companion_map(context: WebSessionContext) -> dict[str, list[str]]:
         table = {}
     context._tag_companion_map = table
     return table
+
+
+def tag_rating_counts(*names: Any) -> list[int] | None:
+    """태그의 [g, s, q, e] 등장 횟수 - `data/danbooru_tag_counts_by_rating.json`(태그 아카이브에서 구운 표).
+
+    프로세스에 한 번 읽어 둔 표(core/tag_rating_dist)를 쓴다.
+    키는 소문자·공백 표기다. 없으면 None - '0 번' 과 '모름' 을 뭉개지 않는다.
+    """
+    from core.tag_rating_dist import load_rating_dist
+
+    table = load_rating_dist()
+    for name in names:
+        key = str(name or "").strip().lower()
+        if not key:
+            continue
+        value = table.get(key) or table.get(key.replace("_", " "))
+        if isinstance(value, list) and len(value) >= 4:
+            counts = [int(v or 0) for v in value[:4]]
+            return counts if sum(counts) > 0 else None
+    return None
 
 
 def _recommendable(context, raw_tags):
@@ -283,14 +321,56 @@ def _recommendable(context, raw_tags):
     return ok
 
 
-def tag_lookup_info(context: WebSessionContext, tag: str) -> dict[str, Any]:
+# E621 카드의 한 줄에 싣는 칩 수(상위 · 하위 · 메인 칸이 아닌 곳의 '함께'). 메인 칸의 '함께' 는 연구모듈이 주는 만큼
+# (관계 팩에 든 만큼) 싣는다 - 추천 줄이 앞의 넷만 보이고 나머지는 [함께 N] 단추 뒤에 둔다.
+E621_CARD_CHIPS = 8
+
+
+def _apply_e621_card(context: WebSessionContext, info: dict[str, Any], result: dict[str, Any], *,
+                     recommend: bool) -> dict[str, dict[str, Any]]:
+    """E621 에만 있는 태그의 카드를 E621 자료로 채운다 - **Danbooru 카드와 같은 칸**을 쓴다(사용자 지정 2026-10-07).
+
+    공용 사전의 E621 레코드에는 설명도 관계도 없어(관계 팩 · 동반 표는 Danbooru 것이다) 카드가 이름 · 수 · 분류 한 줄이었다.
+    · 설명 = `한국어 이름 — 설명`                         · implies = 상위 태그
+    · 메인 칸(recommend): 종류 = 하위 · 함께 = 함께 붙는 태그   · 그 밖의 칸: related = 함께 붙는 태그
+    권할 값 거르개(_recommendable)는 태우지 않는다 - 그 기준(공용 사전의 게시물 수 300 등)은 Danbooru 사전의 것이고,
+    연구모듈이 이미 숨긴 태그 · 종 규칙으로 걸렀다. 돌려주는 것 = 칩 이름 -> {tag, kor, count}(칩의 호버 정보에 쓴다).
+    ⚠️ 연구모듈 자료는 처음 한 번 읽는 데 1초쯤 든다(사전 37MB + 관계 팩). 그래서 E621 전용 태그를 볼 때만 부른다.
+    """
+    try:
+        card = context._e621_event_service().tag_card(str(info.get("_tag") or ""))
+    except Exception as exc:  # noqa: BLE001 - 카드의 덧붙임이다. 못 읽으면 예전처럼 한 줄만 보인다
+        print(f"[tag-lookup] e621 card skipped: {ascii(str(exc))}", flush=True)
+        card = None
+    if not card:
+        return {}
+    text = " — ".join(part for part in (card.get("kor"), card.get("description")) if part)
+    if text:
+        result["desc"] = text
+    broader, narrower, together = (card.get(key) or [] for key in ("broader", "narrower", "together"))
+
+    def names(rows, limit=E621_CARD_CHIPS):
+        return [row["tag"] for row in rows][:limit]
+
+    if broader:
+        result["implications"] = names(broader)
+    if narrower:
+        result["specific"] = names(narrower)
+    if together:
+        result["related"] = names(together)
+    if recommend:
+        groups = [{"type": kind, "items": [{"tag": name, "op": "add"} for name in chips]}
+                  for kind, chips in (("variations", names(narrower)), ("companions", names(together, None))) if chips]
+        if groups:
+            result["recommend"] = {"groups": groups}
+    return {row["tag"]: row for row in (*broader, *narrower, *together)}
+
+
+def tag_lookup_info(context: WebSessionContext, tag: str, *, recommend: bool = False,
+                    prompt_tags: list[str] | None = None) -> dict[str, Any]:
     raw_tags = getattr(context, "kr_tags_raw", None)
     if not isinstance(raw_tags, dict) or not raw_tags:
-        from core.kr_tag_loader import load_kr_tag_records
-
-        load_result = load_kr_tag_records(context.repo_root, data_roots=_tag_data_roots(context))
-        raw_tags = load_result.raw
-        context.kr_tags_raw = raw_tags
+        raw_tags = _shared_kr_raw(context)
     if not raw_tags:
         return {}
     # **랭커 생성은 raw 적재와 분리해야 한다.** 전에는 위 `if` 안에서만 만들었는데,
@@ -308,14 +388,26 @@ def tag_lookup_info(context: WebSessionContext, tag: str) -> dict[str, Any]:
     info = raw_tags.get(tag_lower)
     if not info:
         return {}
+    # 관계 팩(tools/build_tag_relation_pack.py): 추천 줄 + **카드에 보이는 한국어 설명**의 검토판
+    # (Codex 대표 문장, 사용자 지정 2026-09-27). 표시만 바꾼다 - 검색 색인은 원래 설명을 그대로 읽는다.
+    from core.tag_relation_pack import (
+        PROMPT_TAG_LIMIT, fill_recommendation, korean_description, load_pack, recommendations,
+    )
+
+    pack = load_pack(_tag_data_roots(context))
     result = {
         "tag": info.get("_tag", tag),
         "count": info.get("freq", 0),
-        "desc": info.get("description", ""),
+        "desc": (korean_description(pack, tag_lower) or korean_description(pack, info.get("_tag"))
+                 or info.get("description", "")),
         "group": info.get("group", ""),
         "subgroup": info.get("subgroup", ""),
         "cat": info.get("_cat", ""),
     }
+    rating_counts = tag_rating_counts(tag_lower, info.get("_tag"))
+    if rating_counts:
+        # 툴팁이 등급별(G/S/Q/E) 등장 횟수를 먼저 보여 준다(사용자 지정 2026-09-24).
+        result["rating_counts"] = rating_counts
     keep = _recommendable(context, raw_tags)
     relations = info.get("relations", {}) if isinstance(info.get("relations"), dict) else {}
     parents = relations.get("parent", [])
@@ -356,16 +448,48 @@ def tag_lookup_info(context: WebSessionContext, tag: str) -> dict[str, Any]:
         companions = [x for x in companions if keep(x)]
     if companions:
         result["companions"] = list(companions)[:8]
+    # ── 추천(메인 프롬프트 전용) ─────────────────────────────────────────────
+    # 메인 입력칸이 보낸 조회에만 싣는다(recommend=True) - 다른 칸의 카드는 그대로다.
+    # 관계 팩이 태그를 유형별로 미리 펼쳐 두었다: Siblings·Variations 는 바꾸기,
+    # Attributes·State·Action·Parts·Context 는 더하기(tools/build_tag_relation_pack.py).
+    recommended: list[str] = []
+    if recommend:
+        groups = recommendations(pack, tag_lower, keep=keep)
+        if not groups and info.get("_tag"):
+            groups = recommendations(pack, str(info.get("_tag")), keep=keep)
+        # 추천 프롬프트(함께 1 · 상태 1) - 메인 칸이 맥락(prompt_tags)을 보냈을 때만, 고른 태그에서 **그때** 계산한다.
+        # 맥락은 사전에 있는 **명확한 태그**만 쓴다(자연어 조각은 여기서 떨어진다). Prefix/Postfix 는 칸이 달라 오지 않는다.
+        fill: list[dict[str, Any]] = []
+        if groups and isinstance(prompt_tags, list):
+            clear = [t for t in prompt_tags[:PROMPT_TAG_LIMIT] if isinstance(t, str) and t in raw_tags]
+            fill = fill_recommendation(pack, tag_lower, clear, keep=keep)
+            if not fill and info.get("_tag"):
+                fill = fill_recommendation(pack, str(info.get("_tag")), clear, keep=keep)
+        if groups:
+            result["recommend"] = {"groups": groups}
+            if fill:
+                result["recommend"]["fill"] = fill
+            recommended = [item["tag"] for group in groups for item in group["items"]]
+    # E621 에만 있는 태그는 위의 줄들이 전부 빈다(사전 관계 · 동반 표 · 관계 팩이 Danbooru 것이다) - E621 자료로 채운다.
+    from core.tag_knowledge import is_e621_only
+
+    e621_chips: dict[str, dict[str, Any]] = {}
+    if is_e621_only(info):
+        e621_chips = _apply_e621_card(context, info, result, recommend=recommend)
     extra_info = {}
     for extra_tag in (list(result.get("implications", [])) + list(result.get("related", []))
-                      + list(result.get("companions", []))):
+                      + list(result.get("companions", [])) + recommended + list(e621_chips)):
         extra = raw_tags.get(str(extra_tag).strip().lower())
-        if not extra:
+        # E621 칩은 공용 사전에 없을 수 있다(미분류 태그) - 그때는 연구모듈이 준 한국어 이름 · 수로 호버 정보를 만든다.
+        chip = e621_chips.get(str(extra_tag))
+        if not extra and not chip:
             continue
+        extra = extra or {"_cat": "e621", "group": "E621"}
         extra_info[str(extra_tag)] = {
             "tag": extra.get("_tag", str(extra_tag)),
-            "count": extra.get("freq", 0),
-            "desc": extra.get("description", ""),
+            "count": extra.get("freq", 0) or (chip or {}).get("count", 0),
+            "desc": (korean_description(pack, str(extra_tag)) or extra.get("description", "")
+                     or (chip or {}).get("kor", "")),
             "group": extra.get("group", ""),
             "subgroup": extra.get("subgroup", ""),
             "cat": extra.get("_cat", ""),
@@ -417,7 +541,7 @@ def _normalize_preset_mode(
     if not value:
         if allow_empty:
             return ""
-        current_mode = str(context.get_api_mode() or "").strip().upper()
+        current_mode = str(prompt_engineering_mode_of(context) or "").strip().upper()
         return current_mode if current_mode in PROMPT_ENGINEERING_PRESET_MODES else "NAI"
     if value not in PROMPT_ENGINEERING_PRESET_MODES:
         raise ValueError("Invalid preset mode")
@@ -425,8 +549,11 @@ def _normalize_preset_mode(
 
 
 def _thumbnail_target(context: WebSessionContext, preset_name: str) -> Path:
+    from core.prompt_engineering_settings import is_synthetic_preset_name
+
     safe_name = Path(str(preset_name or "").strip()).name
-    if not safe_name or safe_name == "*randomized":
+    # 랜덤 칸(`*randomized` · `*randomized:이름`)에는 파일이 없다 - 그 이름으로 썸네일 파일을 만들지 않는다.
+    if not safe_name or is_synthetic_preset_name(preset_name) or is_synthetic_preset_name(safe_name):
         raise ValueError("Preset name is required")
     target_dir = context._save_path("presets", "previews")
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -479,7 +606,7 @@ def _preset_file(context: WebSessionContext, preset_name: str, mode: str = "") -
     mode_candidates: list[str] = []
     if mode:
         mode_candidates.append(_normalize_preset_mode(context, mode))
-    current_mode = _normalize_preset_mode(context, context.get_api_mode(), allow_empty=True)
+    current_mode = _normalize_preset_mode(context, prompt_engineering_mode_of(context), allow_empty=True)
     if current_mode and current_mode not in mode_candidates:
         mode_candidates.append(current_mode)
     for fallback_mode in PROMPT_ENGINEERING_PRESET_MODES:
@@ -530,10 +657,28 @@ def register_prompt_tools_routes(
             headers=_no_cache_headers(),
         )
 
+    @app.get("/api/startup-status")
+    async def api_startup_status():
+        # 첫 상태 베일(app.js liftStateVeil)이 묻는다 - 자동완성 색인이 준비됐거나 시작 예열이 끝났으면 ready.
+        from app.backend.server.autocomplete_commands import tag_index_warming
+
+        index_ready = getattr(session_context, "tag_search_index", None) is not None
+        warmup_done = bool(getattr(session_context, "headless_tag_index_warmup_done", False))
+        return JSONResponse(
+            {"tag_index_ready": index_ready, "tag_index_warmup_done": warmup_done,
+             "tag_index_warming": bool(tag_index_warming(session_context)),
+             "ready": index_ready or warmup_done},
+            headers=_no_cache_headers(),
+        )
+
     @app.get("/api/tag/lookup")
-    async def api_tag_lookup(tag: str = ""):
+    async def api_tag_lookup(tag: str = "", recommend: int = 0, prompt_tags: str = ""):
+        # recommend=1 = 메인 프롬프트 카드와 같은 유형별 추천 줄까지(WS `tag_lookup` 의 recommend 와 같다).
+        # prompt_tags = 이미 있는 태그들(쉼표) - 추천에서 뺀다. Draft 의 칩 카드가 쓴다(2026-11-12).
         try:
-            return await run_in_thread(tag_lookup_info, session_context, tag)
+            have = [t.strip() for t in str(prompt_tags or "")[:8000].split(",") if t.strip()][:200]
+            return await run_in_thread(lambda: tag_lookup_info(session_context, tag, recommend=bool(recommend),
+                                                               prompt_tags=have))
         except Exception as exc:
             return JSONResponse({"error": f"Tag lookup failed: {exc}"}, status_code=500)
 
@@ -550,6 +695,64 @@ def register_prompt_tools_routes(
             media_type=_image_media_type_for_path(target),
             headers=_no_cache_headers(),
         )
+
+    @app.get("/api/prompt-engineering/preset-detail")
+    async def api_prompt_engineering_preset_detail(name: str = "", mode: str = ""):
+        from core.prompt_engineering_settings import (
+            list_preset_names, load_mode_settings, read_preset_data, sanitize_preset_name,
+        )
+
+        mode_key = mode.upper()
+        if (mode_key not in PROMPT_ENGINEERING_PRESET_MODES or not name
+                or name != sanitize_preset_name(name) or name == "*randomized"
+                or name.endswith(".hires")):
+            return JSONResponse({"error": "유효한 모드와 프리셋 이름이 필요합니다."}, status_code=400)
+        save_root = session_context.runtime_paths.save_dir
+
+        def read_detail():
+            # These readers neither initialize a store nor create directories.
+            if name not in list_preset_names(mode_key, save_root=save_root):
+                # `default` 는 파일이 아니라 preset_options 가 합성하는 이름이라,
+                # 저장한 적 없는 프로필/모드에서는 파일이 없다. 그때의 실제 값은
+                # 모드 기본값이다 - 404 대신 그걸 읽어 준다(쓰지 않는다).
+                if name != "default":
+                    return None
+                module = load_mode_settings(mode_key, save_root=save_root)
+                main, source = {}, "mode_default"
+            else:
+                data = read_preset_data(name, mode_key, save_root=save_root)
+                if not data:
+                    raise ValueError("프리셋 내용을 읽을 수 없습니다. 파일을 확인하세요.")
+                module = data.get("module_settings") or {}
+                main = data.get("main_settings") or {}
+                source = "preset"
+            def field(section, key):
+                value = section.get(key) if isinstance(section, dict) else None
+                return value if isinstance(value, str) else None
+            # 네거티브는 저장하는 쪽이 전부 `negative` 키로 쓴다(_capture_main_settings 등). 예전 파일에
+            # `negative_prompt` 만 있을 수 있어 그쪽도 본다. `negative_prompt` 만 보던 탓에 저장된 네거티브가
+            # 미리보기에서 "저장된 값 없음" 으로 보였다(사용자 제보 2026-10-08).
+            negative = field(main, "negative")
+            if negative is None:
+                negative = field(main, "negative_prompt")
+            # 전처리 옵션 - 미리보기의 제거 칩(사용자 지시 2026-10-15). `fields` 의 키 집합은 계약이라 밖에 둔다.
+            # 참 · 거짓 값만 싣는다(손으로 고친 파일의 다른 값은 버린다).
+            options = module.get("preprocessing_options") if isinstance(module, dict) else None
+            preprocessing = ({str(key): value for key, value in options.items() if isinstance(value, bool)}
+                             if isinstance(options, dict) else {})
+            return {"name": name, "mode": mode_key, "source": source, "fields": {
+                "prefix": field(module, "pre_prompt"), "postfix": field(module, "post_prompt"),
+                "main": field(main, "prompt"), "negative": negative,
+                "auto_hide": field(module, "auto_hide_prompt"),
+            }, "preprocessing": preprocessing}
+
+        try:
+            detail = await run_in_thread(read_detail)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422, headers=_no_cache_headers())
+        if detail is None:
+            return JSONResponse({"error": "프리셋을 찾을 수 없습니다."}, status_code=404, headers=_no_cache_headers())
+        return JSONResponse(detail, headers=_no_cache_headers())
 
     @app.post("/api/prompt-engineering/preset-thumbnail/upload")
     async def api_prompt_engineering_preset_thumbnail_upload(req: Request, name: str = "", mode: str = ""):
@@ -581,9 +784,12 @@ def register_prompt_tools_routes(
         if not isinstance(payload, dict):
             payload = {}
         try:
-            name = Path(str(payload.get("name") or "").strip()).name
+            from core.prompt_engineering_settings import is_synthetic_preset_name
+
+            raw_name = str(payload.get("name") or "").strip()
+            name = Path(raw_name).name
             mode = _normalize_preset_mode(session_context, payload.get("mode") or "")
-            if not name or name == "*randomized":
+            if not name or is_synthetic_preset_name(raw_name) or is_synthetic_preset_name(name):
                 raise ValueError("Preset name is required")
             if not _preset_file(session_context, name, mode):
                 raise FileNotFoundError(f"Preset not found: {name}")

@@ -5,6 +5,9 @@ import math
 import os
 import random
 import re
+import threading
+from contextlib import contextmanager
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,9 @@ import pandas as pd
 
 from core.prompt_context import PromptContext
 from core.wildcard_processor import WildcardProcessor, split_tags_smart
+
+# Pool routes and request pick accounting share HIDE -> commit -> snapshot order.
+SESSION_POOL_LOCK = threading.Lock()
 
 
 def _default_save_root() -> Path:
@@ -58,8 +64,151 @@ def default_character_settings() -> dict:
     return {
         "is_active": False,
         "reroll_on_generate": False,
+        "group_colors": {},
         "character_frames": [],
+        # 사용자가 만든 그룹 이름들. 프레임에 붙은 그룹과 **합집합**으로 읽는다 -
+        # 빈 그룹(아직 아무도 안 넣은)을 만들 수 있어야 하므로 따로 든다.
+        "groups": [],
     }
+
+
+# Cold 는 **폐기된 상태**다(사용자 결정 2026-09-02). 남은 것은 그룹 이름 하나.
+# ⚠️ 옛 저장본의 `group: "Cold"` 도 이 이름으로 읽는다(`_default_group`).
+COLD_STORAGE_GROUP = "Cold Storage"
+LEGACY_COLD_GROUP = COLD_STORAGE_GROUP
+_OLD_COLD_NAME = "Cold"
+
+# 히스토리 상한 (사용자 지정 2026-09-01: "최대 500개까지 사용했던 캐릭터 슬롯을 누적").
+#
+# ⚠️ 예전 비활성 무리는 **상한이 없었다** - 슬롯을 만들수록 목록이 끝없이 길어져
+#    스크롤이 늘어졌다(주요 제보). 히스토리가 그 역할을 대신하되 여기서 끊는다.
+HISTORY_LIMIT = 500
+
+# 화면에 알려 줄 슬롯 상한. 실제 차단은 `HeadlessCharacterService` 가 한다.
+MAX_CHARACTER_SLOTS_HINT = 25
+
+
+def _as_used_at(value: Any) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def drop_empty_history(frames: list[dict]) -> list[dict]:
+    """히스토리에 남은 **빈** 슬롯을 걷는다.
+
+    사용자 지정 2026-09-02: "저런 (비어 있음) 같은 경우 그냥 즉시 삭제되면 좋겠어요."
+    되살려도 할 일이 없는데 목록에서 자리는 그대로 차지한다.
+
+    ⚠️ **활성은 건드리지 않는다.** 기본 상태의 빈 C1 이 활성이고, 그것까지 지우면
+       사용자가 지금 채우려던 칸이 발밑에서 사라진다.
+    ⚠️ 잣대는 `headless_character_service._slot_is_untouched` 와 같아야 한다 -
+       이름만 붙였거나 좌표만 잡아 둔 자리표시자는 **빈 것이 아니다**(사용자가
+       만든 것이다).
+    """
+    def empty(frame: dict) -> bool:
+        if str(frame.get("slot_state") or "") == "active":
+            return False
+        if any(str(frame.get(key) or "").strip()
+               for key in ("prompt", "uc", "custom_name")):
+            return False
+        return not isinstance(frame.get("position"), dict)
+
+    kept = [frame for frame in frames if not empty(frame)]
+    dropped = len(frames) - len(kept)
+    if dropped > 0:
+        print(f"[Character] dropped {dropped} empty history slot(s)", flush=True)
+    return kept
+
+
+def kept_by_user(frame: Any) -> bool:
+    """사용자가 **남기겠다고 표시한** 칸인가 - 즐겨찾기이거나 그룹에 들었다.
+
+    자동으로 걷는 길(히스토리 상한 · 씬 찌꺼기 걷기)은 이것을 건드리지 않는다. 손으로 모은 것을 조용히
+    지우는 일이 없어야 한다(2026-10-05 유실 사고).
+    """
+    if not isinstance(frame, dict):
+        return False
+    return bool(frame.get("favorite")) or bool(str(frame.get("group") or "").strip())
+
+
+def trim_history(frames: list[dict]) -> list[dict]:
+    """**그냥 히스토리**를 500개로 끊는다. 활성 슬롯 · 즐겨찾기 · 그룹은 세지도 자르지도 않는다.
+
+    상한은 '자동으로 쌓인 것' 을 끊으려는 장치다. 사용자가 남긴 것(`kept_by_user`)은 몇 개든 그대로 둔다 -
+    세지도 않는다. 세면 많이 모은 사람은 히스토리가 쌓일 자리가 없다.
+
+    ⚠️ 예전에는 보관함 전체를 세고 즐겨찾기만 앞세웠다. 그래서 그룹에 든 것이 그냥 히스토리보다 **먼저**
+       잘렸다 - 옛 Cold 슬롯은 내려온 시각이 0 이라 맨 앞이었다(실측: 보관 570개에서 Cold Storage 그룹
+       60개가 전부 잘리고 그냥 히스토리 450개는 다 남았다).
+    ⚠️ **버릴 것을 고른다.** 남길 것을 고르는 식으로 쓰면, 조건이 어긋나는 날 나머지가 전부 지워진다.
+    """
+    plain = [frame for frame in frames
+             if str(frame.get("slot_state") or "") != "active" and not kept_by_user(frame)]
+    if len(plain) <= HISTORY_LIMIT:
+        return frames
+    # 최근에 쓴 것부터 세어 상한을 넘는 것 - 가장 오래된 것들이다.
+    ranked = sorted(plain, key=lambda frame: _as_used_at(frame.get("used_at")), reverse=True)
+    drop = {id(frame) for frame in ranked[HISTORY_LIMIT:]}
+    print(f"[Character] history trimmed: dropped {len(drop)} slot(s)", flush=True)
+    return [frame for frame in frames if id(frame) not in drop]
+
+
+def normalize_group_colors(stored: Any, groups: list[str]) -> dict[str, int]:
+    """그룹마다 배경 색조(0-359). 사용자 지정 2026-09-02: 만들 때 **무작위로** 준다.
+
+    ⚠️ 이름에서 해시로 뽑지 않는다 - 그러면 이름을 고칠 때 색이 따라 바뀌어, 눈으로
+       기억해 둔 색이 어긋난다. 한 번 준 색은 그 그룹이 사라질 때까지 그대로 둔다.
+    ⚠️ 사라진 그룹의 색은 버린다 - 안 버리면 저장본이 끝없이 는다.
+    """
+    import random
+
+    previous = stored if isinstance(stored, dict) else {}
+    colors: dict[str, int] = {}
+    for name in groups:
+        raw = previous.get(name)
+        try:
+            hue = int(raw) % 360
+        except (TypeError, ValueError):
+            hue = random.randint(0, 359)
+        colors[name] = hue
+    return colors
+
+
+def normalize_groups(stored: Any, frames: list[dict]) -> list[str]:
+    """그룹 목록 = 저장된 이름 ∪ 프레임에 붙은 이름.
+
+    순서는 저장된 순서를 지키고(사용자가 만든 차례), 프레임에서만 발견된 것은 뒤에
+    붙인다. 옛 이름 "Cold" 는 Cold Storage 로 접는다.
+
+    ⚠️ Cold Storage 를 **강제로 넣지 않는다**(사용자 지적 2026-09-02). Cold 로 보내는
+       길이 이제 없으므로 이 그룹은 옛 저장본을 옮겨 담는 **일회성 버킷**이다 - 옛
+       cold 슬롯이 있을 때 한 번 생기고, 사용자가 지우면 다른 그룹처럼 사라진다.
+    """
+    seen: list[str] = []
+    def add(name: Any) -> None:
+        text = str(name or "").strip()
+        if text == _OLD_COLD_NAME:
+            text = COLD_STORAGE_GROUP
+        if text and text not in seen:
+            seen.append(text)
+    for name in (stored if isinstance(stored, list) else []):
+        add(name)
+    for frame in frames:
+        if isinstance(frame, dict):
+            add(frame.get("group"))
+    return seen
+
+
+def _default_group(frame: Any, slot_state: str) -> str:
+    """그룹 이름. 비어 있는 옛 `cold` 슬롯만 "Cold" 로 읽어 준다(저장은 안 바꾼다)."""
+    group = str(frame.get("group") or "").strip()
+    if group == _OLD_COLD_NAME:
+        return COLD_STORAGE_GROUP     # 어제 하루치 저장본의 옛 이름
+    if group:
+        return group
+    return COLD_STORAGE_GROUP if slot_state == "cold" else ""
 
 
 def normalize_slot_state(value: Any, is_enabled: bool = False) -> str:
@@ -132,6 +281,7 @@ def _normalize_character_settings_with_migration(raw: dict | None) -> tuple[dict
     settings = default_character_settings()
     settings["is_active"] = bool(data.get("is_active", settings["is_active"]))
     settings["reroll_on_generate"] = bool(data.get("reroll_on_generate", settings["reroll_on_generate"]))
+    stored_groups = data.get("groups")
     frames = data.get("character_frames", [])
     normalized_frames = []
     migrated = False
@@ -141,6 +291,14 @@ def _normalize_character_settings_with_migration(raw: dict | None) -> tuple[dict
                 continue
             is_enabled = bool(frame.get("is_enabled", False))
             slot_state = normalize_slot_state(frame.get("slot_state"), is_enabled)
+            # ⚠️ cold 는 **폐기된 상태**다(2026-09-02). 읽을 때 inactive 로 눕히고 그룹만
+            #    Cold Storage 로 남긴다(`_default_group` 이 원래 상태를 본다). 상태를 남겨
+            #    두면 사용자가 그 그룹을 지운 뒤 다음 정규화에서 그룹이 **되살아난다**
+            #    (group 이 비고 state 가 cold 라 다시 붙는다).
+            group_source_state = slot_state
+            if slot_state == "cold":
+                slot_state = "inactive"
+                migrated = True
             # ⚠️ 슬롯은 **두 축**이다(NAI 공식 구현과 같다).
             #   · slot_state - 목록의 어느 무리에 있나 (▲/▼ · Cold)
             #   · is_muted   - 활성 무리 안에서 이번 생성에 나가나 (✔/✘)
@@ -175,12 +333,57 @@ def _normalize_character_settings_with_migration(raw: dict | None) -> tuple[dict
                 #    날 조용히 다른 캐릭터를 가리킨다. "자기보다 낮은 번호만" 은 화면에서
                 #    거는 제약이고, 저장은 안정 uuid 로 한다.
                 "connect_to": str(frame.get("connect_to") or ""),
+                # 즐겨찾기 · 그룹 (사용자 지정 2026-09-01, 캐릭터 워크스페이스).
+                #
+                # ⚠️ `cold` 는 **동작이 없는 세 번째 상태**였다 - `is_enabled` 는
+                #    `active and not muted` 뿐이라 inactive 와 하는 일이 같았고,
+                #    따로 보는 곳은 정렬과 개수 표시뿐이었다. 서랍을 하나 더 파는
+                #    대신 **그룹**으로 접는다(사용자: "기존 Cold는 이제 그룹으로").
+                # ⚠️ 마이그레이션을 하지 않는다. 옛 `cold` 슬롯은 그룹이 비어 있으면
+                #    읽을 때만 "Cold" 로 보여 준다 - 저장을 건드리지 않으므로
+                #    구버전으로 되돌아가도 그대로 열린다.
+                "favorite": bool(frame.get("favorite")),
+                "group": _default_group(frame, group_source_state),
+                # 마지막으로 활성에서 내려온 시각. 히스토리 정렬과 500개 잘라내기의 잣대다.
+                # 0 이면 아직 한 번도 안 내려왔다는 뜻이라 **가장 오래된 것으로 친다**.
+                "used_at": _as_used_at(frame.get("used_at")),
                 # V5 Scene 이 만든 슬롯인가. 씬을 잇달아 불러올 때 **이전 씬이 남긴
                 # 칸만** 골라 버리려고 둔다 - 사용자가 손으로 만든 칸은 그대로 남는다.
                 # 이게 없으면 비활성 무리에 씬 찌꺼기가 끝없이 쌓인다(사용자 제보).
                 "from_scene": bool(frame.get("from_scene", False)),
+                # 보관함(즐겨찾기·그룹)에서 **복원한 사본**이면 원본의 uuid. 내릴 때
+                # 원본과 같으면 소멸시키는 근거다(사용자 결정 2026-09-13: 복원 = 복사).
+                # ⚠️ 여기 안 넣으면 정규화가 조용히 떨어뜨려 사본이 그냥 히스토리가 된다.
+                "origin_uuid": str(frame.get("origin_uuid") or ""),
+                # 세션 와일드카드 슬롯(Find [현재 결과 -> 랜덤 와일드카드] · 사용자 지시 2026-10-19). 파일에 쓰지 않고
+                # (`HeadlessCharacterService.save_settings`), 활성에서 내려오면 히스토리로 가지 않고 사라진다(아래).
+                "session_wildcard": bool(frame.get("session_wildcard")),
             })
-    settings["character_frames"] = _prune_character_links(sort_character_frames(normalized_frames))
+    # ⚠️ 500개 잘라내기는 **읽기·쓰기가 함께 지나는 이 자리**에서 한 번만 한다.
+    #    호출부마다 걸면 하나가 빠지고, 빠진 경로로 들어온 저장본이 상한을 넘긴다.
+    #    자르기는 정렬 **앞**이다 - 자르면서 없어진 프레임의 링크를 그 다음
+    #    `_prune_character_links` 가 정리해야 하기 때문이다.
+    # 세션 와일드카드 슬롯은 활성일 때만 산다 - 내려오면(끄기 · 보관) 히스토리에 남기지 않고 버린다(사용자 지시 2026-10-19:
+    # 일회성 캐릭터가 사용자 히스토리에 남지 않게). 제자리 끄기(✘ · is_muted)는 활성 그대로라 남는다.
+    # 와일드카드가 이 프로세스에 없으면(재시작 · 새 세션으로 바뀜) 가리킬 것이 없다 - 파일에 남았어도 버린다(Codex 리뷰:
+    # 파일에서 빼면 생성이 파일을 읽어 세션 슬롯을 못 본다).
+    from core.wildcard_manager import LIVE_SESSION_WILDCARDS
+
+    def _session_alive(frame: dict) -> bool:
+        # 글 **안에** 살아 있는 키가 있는가 - `__키__, smile` 처럼 덧붙여도 산다(Codex 리뷰: 통째 비교면 지워졌다).
+        prompt = str(frame.get("prompt") or "")
+        return frame.get("slot_state") == "active" and any(f"__{key}__" in prompt for key in LIVE_SESSION_WILDCARDS)
+
+    normalized_frames = [frame for frame in normalized_frames
+                         if not frame.get("session_wildcard") or _session_alive(frame)]
+    settings["character_frames"] = _prune_character_links(
+        # ⚠️ 빈 것 걷기가 **먼저**다. 그래야 500 상한이 빈 껍데기 대신 진짜 내용을
+        #    센다 - 빈 것이 자리를 차지해 쓸 만한 것이 밀려나면 안 된다.
+        sort_character_frames(trim_history(drop_empty_history(normalized_frames)))
+    )
+    settings["groups"] = normalize_groups(stored_groups, settings["character_frames"])
+    settings["group_colors"] = normalize_group_colors(
+        data.get("group_colors"), settings["groups"])
     # POS 는 세 상태다(사용자 지정 2026-08-23): AUTO -> CUSTOM -> RAND -> AUTO.
     #   · AUTO   - **AI's Choice**. 좌표를 안 보낸다(`use_coords:false`) - NAI 가
     #              캡션과 등장 순서(`use_order`)로 알아서 놓는다.
@@ -354,7 +557,8 @@ def auto_character_positions(count: int) -> list[dict[str, float]]:
 
 def character_positions_for_mode(app_context, mode: str = "NAI",
                                  count: int | None = None,
-                                 *, use_conditional_mask: bool = True) -> list[dict[str, float]]:
+                                 *, use_conditional_mask: bool = True,
+                                 settings: dict | None = None) -> list[dict[str, float]]:
     """이 모드의 활성 캐릭터 좌표. 페이로드 빌드가 부르는 입구다.
 
     좌표는 **굴림의 일부가 아니다**(와일드카드로 변하지 않는다) - 그래서 캐릭터
@@ -370,7 +574,8 @@ def character_positions_for_mode(app_context, mode: str = "NAI",
     (Codex 지적, 실측: 얼린 C1,C2,C3 에 마스크가 고른 C1,C3,C4 의 좌표가 붙었다).
     """
     try:
-        settings = load_character_settings(mode, save_root=_save_root_from_context(app_context))
+        if settings is None:
+            settings = load_character_settings(mode, save_root=_save_root_from_context(app_context))
         mask = _conditional_slot_mask(app_context) if use_conditional_mask else None
         return resolved_character_positions(settings, count=count, slot_mask=mask)
     except Exception:
@@ -399,7 +604,7 @@ def _conditional_slot_mask(app_context) -> list[bool] | None:
     # `_store_character_overrides` 와 **같은 필터**여야 한다 - 그쪽은 active 이고
     # 프롬프트가 빈칸이 아닌 슬롯만 내보낸다. 어긋나면 좌표가 한 칸씩 밀린다.
     return [
-        bool(slot.get("active")) and bool(str(slot.get("prompt") or "").strip())
+        bool(slot.get("active")) and not character_text_is_blank(slot.get("prompt"))
         for slot in slots
         if isinstance(slot, dict)
     ]
@@ -524,10 +729,200 @@ def normalize_character_settings(raw: dict | None) -> dict:
     return settings
 
 
+# ── 저장 방어선 (2026-10-05) ────────────────────────────────────────────────
+#
+# 슬롯의 내용은 `CharacterModule_{MODE}.json` **하나에만** 있다. 2026-10-05 에 [덮어씌우기] 가 보관함을
+# 통째로 지웠을 때 되돌릴 사본이 어디에도 없었다(제보: 손으로 모은 캐릭터 120개). 그래서 쓰는 길을
+# `write_character_settings_file` 하나로 모으고 세 가지를 지킨다.
+#
+#   1. **통째로 바꿔 끼운다.** 임시 파일에 다 쓴 뒤 `os.replace` - 쓰다 끊겨도 옛 파일이 남는다.
+#   2. **덮기 전에 사본을 남긴다.** `save/character_backup/` 에 종류마다 최근 10벌:
+#        session  NAIA 를 켠 뒤(날이 바뀐 뒤) 첫 저장 직전의 파일 - '켰을 때' 로 돌아갈 수 있다
+#        shrink   보관한 캐릭터가 한 번에 5개 이상 줄어드는 저장 직전의 파일 - 사고 직전 그대로다
+#        corrupt  읽을 수 없게 깨진 파일 - 덮기 전에 치워 둔다
+#      ⚠️ 종류를 나눠 돌린다. 한 줄로 세우면 자잘한 session 사본이 사고 직전의 shrink 사본을 밀어낸다.
+#   3. **읽지 못한 파일은 덮지 않는다.** 무엇이 들었는지 모르면 사본도 못 남긴다.
+#
+# 되살리기는 손으로 한다: NAIA 를 끄고, 사본을 `CharacterModule_{MODE}.json` 이름으로 `save/` 에 덮어 넣는다.
+CHARACTER_BACKUP_DIRNAME = "character_backup"
+CHARACTER_BACKUP_KEEP = 10
+CHARACTER_SHRINK_BACKUP_AT = 5
+
+_STORE_LOCK = threading.Lock()
+# 경로별 기억: 내가 마지막으로 쓴 파일의 (크기, mtime_ns) · 그 안의 보관 수 · session 사본을 남긴 날.
+# 파일이 그 모습 그대로면 다시 읽지 않는다 - 저장은 글자를 칠 때마다 온다.
+_STORE_STATE: dict[str, dict[str, Any]] = {}
+# Windows 에서는 백신 · 색인기가 파일을 잠깐 쥔다. 한 번 막혔다고 포기하지 않는다.
+_BUSY_RETRY_DELAYS = (0.0, 0.05, 0.1, 0.2)
+
+
+def forget_character_store_state() -> None:
+    """경로별 기억을 지운다 - NAIA 를 새로 켠 것과 같다(시험용)."""
+    with _STORE_LOCK:
+        _STORE_STATE.clear()
+
+
+def _read_settings_bytes(path: Path) -> bytes:
+    """잠깐 잠긴 파일은 몇 번 다시 읽는다. 끝내 못 읽으면 그 오류를 그대로 던진다."""
+    last: OSError | None = None
+    for delay in _BUSY_RETRY_DELAYS:
+        if delay:
+            time.sleep(delay)
+        try:
+            return path.read_bytes()
+        except PermissionError as exc:
+            last = exc
+    raise last
+
+
+def _settings_from_bytes(data: bytes, mode_key: str) -> dict | None:
+    """저장본 바이트 -> 그 모드의 설정. 깨졌으면(JSON 이 아니거나 dict 가 아니면) None."""
+    try:
+        # `utf-8-sig`: 메모장으로 고쳐 저장하면 BOM 이 붙는다. 그것을 깨진 파일로 보면 손으로 고친 목록이
+        # 빈 상태로 뜬다(예전에는 그렇게 뜬 뒤 다음 저장이 그 파일을 덮었다).
+        parsed = json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    scoped = parsed.get(mode_key)
+    return scoped if isinstance(scoped, dict) else parsed
+
+
+def _stored_frame_count(settings: Any) -> int:
+    """보관함(활성이 아닌 칸)에 든 것의 수. 빈 자리표시자는 세지 않는다 - 정규화가 걷는 것이라, 그것이
+    사라졌다고 '줄었다' 고 보면 헛사본이 쌓인다.
+
+    ⚠️ '비었다' 의 잣대는 `drop_empty_history` 와 **같아야 한다** - 좌표만 잡아 둔 칸도 정규화가 남기는
+       사용자의 칸이다. 여기서 안 세면 그런 칸이 통째로 사라져도 shrink 사본이 안 남는다(Codex 리뷰 2026-10-05).
+    """
+    frames = settings.get("character_frames") if isinstance(settings, dict) else None
+    count = 0
+    for frame in frames if isinstance(frames, list) else []:
+        if not isinstance(frame, dict):
+            continue
+        if normalize_slot_state(frame.get("slot_state"), bool(frame.get("is_enabled", False))) == "active":
+            continue
+        if (any(str(frame.get(key) or "").strip() for key in ("prompt", "uc", "custom_name"))
+                or isinstance(frame.get("position"), dict)):
+            count += 1
+    return count
+
+
+def _backup_series(folder: Path, stem: str, kind: str) -> list[Path]:
+    """그 종류의 사본들, 오래된 것부터. 이름의 시각은 사람이 읽으라고 붙인 것이고 차례는 mtime 으로 센다."""
+    return sorted(folder.glob(f"{stem}.{kind}-*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+
+def _keep_backup_copy(target: Path, kind: str) -> bool:
+    """`target` 을 지금 모습 그대로 사본 폴더에 남긴다. 그 종류의 가장 최근 사본과 같으면 또 남기지 않는다.
+    사본이 **있게 됐으면** 참(새로 썼거나 같은 것이 이미 있다), 못 썼으면 거짓.
+
+    ⚠️ **읽지 못하면 던진다** - 호출자가 저장을 멈춘다. 사본 폴더에 **쓰지 못하면** 알리기만 한다. 사본을
+       못 남긴다고 저장까지 막으면, 폴더 하나가 잘못됐다는 이유로 캐릭터를 아예 못 고친다.
+    """
+    data = _read_settings_bytes(target)
+    folder = target.parent / CHARACTER_BACKUP_DIRNAME
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        series = _backup_series(folder, target.stem, kind)
+        try:
+            if series and series[-1].read_bytes() == data:
+                return True
+        except OSError:
+            pass                                    # 최근 사본을 못 읽으면 다르다고 보고 남긴다
+        now = time.time()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+        serial = int(now * 1000) % 1000
+        copy = folder / f"{target.stem}.{kind}-{stamp}-{serial:03d}.json"
+        while copy.exists():
+            serial += 1
+            copy = folder / f"{target.stem}.{kind}-{stamp}-{serial:03d}.json"
+        copy.write_bytes(data)
+    except OSError as exc:
+        print(f"[WARN] Character backup ({kind}) was not written: {exc}", flush=True)
+        return False
+    try:
+        for old in _backup_series(folder, target.stem, kind)[:-CHARACTER_BACKUP_KEEP]:
+            old.unlink()
+    except OSError:
+        pass                                        # 못 지운 옛 사본은 다음에 지운다
+    return True
+
+
+def _back_up_before_write(target: Path, mode_key: str, new_stored: int) -> None:
+    """덮어쓰기 직전 - 지금 디스크에 있는 파일을 남길지 정하고 남긴다."""
+    try:
+        stat = target.stat()
+    except FileNotFoundError:
+        return                                      # 처음 만드는 파일 - 지킬 것이 없다
+    state = _STORE_STATE.setdefault(str(target), {})
+    today = time.strftime("%Y%m%d")
+    if state.get("signature") == (stat.st_size, stat.st_mtime_ns):
+        previous_stored = int(state.get("stored") or 0)     # 내가 쓴 그대로다 - 다시 읽지 않는다
+    else:
+        # 내가 쓴 적이 없는 모습이다(이번 실행의 첫 저장 · 밖에서 바뀜 · 읽지 못했던 파일).
+        previous = _settings_from_bytes(_read_settings_bytes(target), mode_key)
+        if previous is None:
+            if _keep_backup_copy(target, "corrupt"):
+                state["session_day"] = today        # 깨진 파일의 사본이 이 실행의 '켰을 때' 다
+            return
+        previous_stored = _stored_frame_count(previous)
+    # ⚠️ **남겼을 때만** 오늘 남겼다고 적는다. 사본 폴더가 잠깐 막힌 것을 '남겼다' 고 적으면 풀린 뒤에도
+    #    그날은 다시 남기지 않는다(Codex 리뷰 2026-10-05).
+    if state.get("session_day") != today and _keep_backup_copy(target, "session"):
+        state["session_day"] = today
+    if previous_stored - new_stored >= CHARACTER_SHRINK_BACKUP_AT:
+        _keep_backup_copy(target, "shrink")
+
+
+def _swap_in(target: Path, text: str) -> None:
+    """임시 파일에 다 쓴 뒤 바꿔 끼운다. 끝내 못 바꾸면 예전처럼 제자리에 쓴다(사본은 이미 남겼다)."""
+    # 임시 파일은 프로세스마다 이름이 다르다 - 같은 user-data 를 두 서버가 쓰면(소스 실행 둘) 한 이름에 섞어 쓴다.
+    temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        # ⚠️ 글자 모드로 쓴다 - `Path.write_text` 가 쓰던 바이트와 같아야 한다(Windows 에서는 CRLF).
+        with open(temp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        last: OSError | None = None
+        for delay in _BUSY_RETRY_DELAYS:
+            if delay:
+                time.sleep(delay)
+            try:
+                os.replace(temp, target)
+                return
+            except PermissionError as exc:
+                last = exc
+        # 누가 파일을 연 채로 쥐고 있다(읽기만 해도 Windows 는 바꿔 끼우기를 막는다). 저장을 잃느니 제자리에 쓴다.
+        print(f"[WARN] Character settings swap is blocked ({last}); writing in place", flush=True)
+        target.write_text(text, encoding="utf-8")
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def write_character_settings_file(path: Path | str, mode_key: str, settings: dict) -> None:
+    """캐릭터 저장본을 쓰는 **하나뿐인 길**. 위의 '저장 방어선' 을 지킨다 - 다른 곳에서 `write_text` 로
+    직접 쓰면 사본도 없이 제자리에서 덮는다."""
+    target = Path(os.path.abspath(str(path)))
+    text = json.dumps({mode_key: settings}, ensure_ascii=False, indent=4)
+    stored = _stored_frame_count(settings)
+    with _STORE_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _back_up_before_write(target, mode_key, stored)
+        _swap_in(target, text)
+        stat = target.stat()
+        _STORE_STATE.setdefault(str(target), {}).update(
+            signature=(stat.st_size, stat.st_mtime_ns), stored=stored)
+
+
 def _save_migrated_character_settings(path: Path, mode_key: str, settings: dict) -> None:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({mode_key: settings}, ensure_ascii=False, indent=4), encoding="utf-8")
+        write_character_settings_file(path, mode_key, settings)
     except Exception as exc:
         print(f"[WARN] Character settings migration save failed: {exc}")
 
@@ -564,8 +959,15 @@ def load_character_settings(
     target = Path(path) if path is not None else _existing_character_settings_path(mode_key, save_root=save_root)
     try:
         if target.exists():
-            data = json.loads(target.read_text(encoding="utf-8"))
-            raw_settings = data.get(mode_key) if isinstance(data, dict) and isinstance(data.get(mode_key), dict) else data
+            raw_settings = _settings_from_bytes(_read_settings_bytes(target), mode_key)
+            if raw_settings is None:
+                # ⚠️ 깨진 파일은 **치워 두고** 빈 상태로 뜬다. 예전에는 조용히 빈 상태로 떠서 다음 조작 하나가
+                #    그 위를 덮었다 - 쓰다 끊긴 파일에 남아 있던 절반도 그때 사라졌다.
+                with _STORE_LOCK:
+                    _keep_backup_copy(target, "corrupt")
+                print(f"[ERROR] Character settings file is broken: {target.name} "
+                      f"(a copy is kept in {CHARACTER_BACKUP_DIRNAME})", flush=True)
+                return default_character_settings()
             normalized, migrated = _normalize_character_settings_with_migration(raw_settings)
             if migrated:
                 _save_migrated_character_settings(target, mode_key, normalized)
@@ -590,7 +992,8 @@ def active_character_frames(settings: dict | None) -> list[dict]:
         frame
         for frame in normalized.get("character_frames", [])
         if frame.get("is_enabled")
-        and (str(frame.get("prompt") or "").strip() or str(frame.get("connect_to") or "").strip())
+        # 주석뿐인 프롬프트는 빈 프롬프트다(`character_text_is_blank`) - 나갈 것이 없는 슬롯을 세면 좌표가 어긋난다.
+        and (not character_text_is_blank(frame.get("prompt")) or str(frame.get("connect_to") or "").strip())
     ]
 
 
@@ -602,6 +1005,23 @@ def _get_prompt_context(app_context, *, reuse_current_context: bool = True) -> P
     if source_row is None:
         source_row = pd.Series({}, name="character_headless")
     return PromptContext(source_row=source_row, settings={})
+
+
+def _character_wildcard_processor(app_context) -> WildcardProcessor | None:
+    """캐릭터 글을 펼칠 처리기 - 새 굴림과 결과 창의 캐릭터 고정 재굴림이 함께 쓴다.
+
+    ⚠️ 관리자가 아직 없으면(기동 직후 워밍업 전) 와일드카드가 글자 그대로 나갔다(재현 2026-09-30: 재시작 직후
+       [Refresh Preview] 가 '1girl, __hair__'). 청크(인스턴트 와일드카드)도 그 창을 열어야 실렸다(사용자 제보:
+       Chunk 창을 한 번 열어야 캐릭터가 제대로 나갔다). 실제 실행 맥락(runtime_paths 가 있다 - 사용자 와일드카드
+       자리를 안다)이거나 관리자가 이미 있으면 core/wildcard_runtime 이 세우고 청크를 싣는다(관리자마다 한 번).
+    """
+    wildcard_manager = getattr(app_context, "wildcard_manager", None)
+    if app_context is not None and (wildcard_manager is not None
+                                    or getattr(app_context, "runtime_paths", None) is not None):
+        from core.wildcard_runtime import ensure_wildcard_manager
+
+        wildcard_manager = ensure_wildcard_manager(app_context)
+    return WildcardProcessor(wildcard_manager) if wildcard_manager is not None else None
 
 
 def _conditional_character_override(app_context, *, reuse_current_context: bool) -> dict | None:
@@ -918,19 +1338,16 @@ def reroll_frozen_character_slot(
     if override_store is not None:
         override_store[slot_key] = working  # pin the fixed set for this re-expansion
 
-    processor = None
-    wildcard_manager = getattr(app_context, "wildcard_manager", None)
-    if wildcard_manager is not None:
-        processor = WildcardProcessor(wildcard_manager)
+    processor = _character_wildcard_processor(app_context)
     context = _get_prompt_context(app_context, reuse_current_context=False)
-    prompt = _expand_character_text(frame.get("prompt", ""), processor, context, slot=slot_key)
+    prompt = expand_whole_character_text(frame.get("prompt", ""), processor, context, slot=slot_key)
     if not str(prompt).strip():
         # restore the prior override map so a failed reroll doesn't strip the pin
         if override_store is not None and isinstance(store.get(slot_key), dict):
             prior = {c.get("name"): c.get("value") for c in store[slot_key].get("components") or [] if isinstance(c, dict)}
             override_store[slot_key] = {k: v for k, v in prior.items() if k}
         return False
-    uc = _expand_character_text(frame.get("uc", ""), processor, context, slot=slot_key)
+    uc = expand_whole_character_text(frame.get("uc", ""), processor, context, slot=slot_key)
     # New components = fixed (pinned) + freshly re-rolled, straight from the rolls.
     new_map = _character_rolls_map(context, slot_key)
     prior_label = store[slot_key].get("slot_label") if isinstance(store.get(slot_key), dict) else None
@@ -1025,8 +1442,10 @@ def _snapshot_result(snapshot: dict, frame_slot_ids: list[str]) -> dict:
     return result
 
 
-def _overlay_frozen_character_slots(app_context, result: dict, frame_slot_ids: list[str]) -> dict:
-    frozen = read_frozen_character_slots(app_context)
+def _overlay_frozen_character_slots(app_context, result: dict, frame_slot_ids: list[str],
+                                    frozen: dict[str, dict[str, str]] | None = None) -> dict:
+    if frozen is None:
+        frozen = read_frozen_character_slots(app_context)
     if not frozen:
         return result
     characters = list(result.get("characters") or [])
@@ -1247,6 +1666,31 @@ def _expand_connect_field(
     return (final, share)
 
 
+def expand_whole_character_text(
+    text: str,
+    processor: WildcardProcessor | None,
+    context: PromptContext,
+    slot=None,
+    slot_label=None,
+) -> str:
+    """원문 한 칸을 **슬롯 전개와 같은 순서**로 전개한다(물려받는 것 없이).
+
+    슬롯 밖에서 원문을 통째로 전개하는 자리(캐릭터 Freeze 재굴림 · 조건부 override 생산자)가 쓴다.
+    `_expand_character_text` 를 원문에 바로 부르면 Connect 마커를 **한 번만** 걷어, 마커가 두 쌍인 글에서 슬롯 전개와
+    다른 토막이 나온다 - `girl, &connect: #memo &connect: hat &end` 가 슬롯에서는 `girl, hat` 인데 거기서는 뒤의
+    `hat` 까지 주석 토막(`#memo &connect: hat`)에 딸려 사라졌다(Codex 리뷰 2026-10-11 3차).
+
+    ⚠️ **주석이 없는 글은 예전 그대로** 한 번에 전개한다. 슬롯 순서는 첫 마커에서 구간을 나눠 따로 전개하므로,
+       마커를 품은 블록(`<red &connect: hair|blue hair &end>`)이 경계에서 잘려 미전개 문자열로 남는다 - 이 자리들이
+       주석과 무관하게 해 오던 전개가 바뀐다(Codex 4차 리뷰: 바로 앞 수정이 만든 회귀). 주석을 가리는 데 필요한
+       때에만 슬롯 순서를 탄다.
+    """
+    source = str(text or "")
+    if "#" not in source or not any(piece.startswith("#") for piece in _comment_pieces(source)):
+        return _expand_character_text(text, processor, context, slot=slot, slot_label=slot_label)
+    return _expand_connect_field(text, "", processor, context, slot, slot_label)[0]
+
+
 def _join_character_text(base: str, own: str) -> str:
     """물려받은 텍스트 뒤에 이 슬롯이 직접 쓴 것을 잇는다. 한쪽이 비면 다른 쪽 그대로."""
     left = str(base or "").strip().strip(",").strip()
@@ -1256,6 +1700,86 @@ def _join_character_text(base: str, own: str) -> str:
     if not right:
         return left
     return f"{left}, {right}"
+
+
+def strip_comment_tags(text: Any) -> str:
+    """`#` 로 시작하는 토막(주석)을 걷는다. 주석이 없으면 **원문 그대로** 돌려준다.
+
+    메인 프롬프트의 규칙과 같다(`api_service.call_generation_api`): 쉼표로 가른 토막의 앞뒤 공백 · 개행을 떼고
+    `#` 로 시작하면 주석이다. 주석이 없는 글은 다시 조립하지 않는다 - 조립하면 공백 · 개행이 바뀌어 모든 생성의
+    기록이 달라진다.
+    """
+    source = str(text or "")
+    if "#" not in source:
+        return source
+    pieces = _comment_pieces(source)
+    if not any(piece.startswith("#") for piece in pieces):
+        return source
+    return ", ".join(piece for piece in pieces if piece and not piece.startswith("#"))
+
+
+def _comment_pieces(text: str) -> list[str]:
+    """주석을 가릴 때의 토막 - **슬롯 전개가 실제로 가르는 그대로** 가른다.
+
+    슬롯 전개의 순서(`_expand_connect_field` -> `_expand_character_text`)를 한 줄도 다르지 않게 밟는다:
+      1. 첫 Connect 마커 한 쌍으로 세 구간을 나눈다 - 구간은 **따로** 전개된다(꺾쇠 깊이가 넘어가지 않는다).
+      2. 구간 안에 마커가 또 있으면 `strip_connect_markers` 가 그 앞뒤를 `, ` 로 **이어 붙인다** - 두 번째 마커는
+         쉼표와 같고, 꺾쇠 깊이는 그 너머로 이어진다(`<a &connect: #memo, b>` 는 블록 하나다).
+      3. 그 글을 `split_tags_smart` 로 가른다.
+    따로 짠 판정은 이 순서와 갈렸다(Codex 리뷰 2026-10-11 두 번: 마커를 경계로 안 봤고, 그다음엔 2 를 구간 나누기로
+    잘못 옮겼다). 화면(`promptCommentLayer.mjs` 의 `promptPieces`)도 같은 순서다.
+    """
+    source = str(text or "")
+    parts = _split_connect_region(source) if has_connect_region(source) else (source,)
+    return [piece.strip() for part in parts for piece in split_tags_smart(strip_connect_markers(part))]
+
+
+def character_text_is_blank(text: Any) -> bool:
+    """나갈 태그가 하나도 없는 글인가 - 비었거나 주석뿐이다.
+
+    '빈 프롬프트의 슬롯은 나가지 않는다' 를 가르는 자리들이 함께 쓴다(`active_character_frames` · 조건부의 슬롯
+    마스크 · 조건부 override 생산자). 주석뿐인 슬롯을 활성으로 세면 전개 결과는 한 명이 적은데 좌표는 그대로라,
+    CUSTOM 좌표가 통째로 버려진다(Codex 리뷰 2026-10-11). 주석이 없는 글의 판정은 예전 그대로다.
+    """
+    source = str(text or "")
+    if not source.strip():
+        return True
+    if "#" not in source:
+        return False
+    return not any(piece and not piece.startswith("#") for piece in _comment_pieces(source))
+
+
+def strip_character_comment_tags(
+    characters: list, ucs: list, positions: list, ids: list,
+) -> tuple[list, list, list, list]:
+    """char_captions 를 조립하기 직전의 네 목록에서 주석을 걷는다. 주석뿐이던 캐릭터는 뺀다.
+
+    슬롯 전개(`_expand_character_text`)를 거치지 않는 소스(인페인트 세션 · Interactive · 즉시 생성 · 저장된 요청)를
+    위한 목이다. 슬롯 전개가 주석뿐인 슬롯을 내지 않는 것과 같은 결과가 되게, 걷고 나서 빈 캐릭터는 같은 번호의
+    네거티브 · 좌표 · id 와 함께 뺀다(원래 비어 있던 것은 건드리지 않는다). 주석이 하나도 없으면 받은 목록 그대로다.
+    """
+    if not any("#" in str(text or "") for text in list(characters) + list(ucs)):
+        return characters, ucs, positions, ids
+    count = len(characters)
+    cleaned = [strip_comment_tags(text) for text in characters]
+    keep = [index for index, text in enumerate(cleaned)
+            if text.strip() or not str(characters[index] or "").strip()]
+    if len(keep) == count:
+        # 아무도 빠지지 않았다 - 좌표 · id 는 받은 그대로 둔다(길이가 모자라도 뒤에서 예전 규칙으로 채운다).
+        return cleaned, [strip_comment_tags(text) for text in ucs], positions, ids
+    # ⚠️ 누가 빠지면 좌표 · id 를 **원래 번호로** 채운 뒤 같이 거른다. 모자란 채로 두면 남은 캐릭터에 빠진
+    #    캐릭터의 것이 붙고, 개수가 우연히 맞아 use_coords 까지 켜진다(Codex 리뷰 2026-10-11).
+    #    모자란 좌표는 None(= 좌표 없음)이다. 모자란 id 는 **원래 번호**(index + 1)로 채운다 - 조립하는 쪽이
+    #    거르기 전에 채웠을 값이다. 거른 뒤에 채우게 두면 앞의 id 와 겹친다(`["1","2"]` 에서 첫째가 빠지면
+    #    `["2","2"]` - Codex 2차 리뷰). id 를 아예 안 받았으면 빈 목록 그대로 둔다(뒤에서 새 번호로 매긴다).
+    padded_positions = list(positions) + [None] * (count - len(positions))
+    padded_ids = list(ids) + [str(index + 1) for index in range(len(ids), count)]
+    return (
+        [cleaned[index] for index in keep],
+        [strip_comment_tags(ucs[index]) if index < len(ucs) else "" for index in keep],
+        [padded_positions[index] for index in keep] if positions else [],
+        [padded_ids[index] for index in keep] if ids else [],
+    )
 
 
 def _expand_character_text(
@@ -1272,14 +1796,71 @@ def _expand_character_text(
     #    (Codex 리뷰 2026-08-24 #4, 실측: `&connect: girl &end, extra` 가 그대로 나왔다).
     #    이 함수가 캐릭터 텍스트 전개의 SSOT 라 여기 한 곳이면 모든 표면이 옳아진다.
     pieces = [piece.strip() for piece in split_tags_smart(strip_connect_markers(text))]
-    pieces = [piece for piece in pieces if piece]
+    # `#` 로 시작하는 토막은 주석이다(사용자 지정 2026-10-11 - 메인 프롬프트와 같은 규칙). 전개 **전에** 걷는다 -
+    # 주석 안의 와일드카드는 굴리지 않는다(`#__hair__` 로 한 줄을 꺼 둘 수 있다).
+    pieces = [piece for piece in pieces if piece and not piece.startswith("#")]
     if not pieces:
         return ""
     if processor is None:
         return ", ".join(pieces)
     # location='character'(+slot)으로 캐릭터 블록 와일드카드 롤을 위치 인식 기록한다(Wildcard
     # Watch 블록별 뷰). slot은 안정 uuid, slot_label은 표시용 1-based 번호다.
-    return ", ".join(processor.expand_tags(pieces, context, location='character', slot=slot, slot_label=slot_label))
+    expanded = ", ".join(
+        processor.expand_tags(pieces, context, location='character', slot=slot, slot_label=slot_label))
+    # 와일드카드가 낸 글에 주석이 들어 있을 수 있다(`<girl,#note|...>` · 와일드카드 파일의 줄). 여기서 안 걸으면
+    # 스냅샷 · 아래로 물려주는 몫에는 남고 NAI 로는 안 나가, 화면의 굴림 결과와 실제가 갈린다(Codex 리뷰 2026-10-11).
+    return strip_comment_tags(expanded)
+
+
+def _session_pool_pinned_frames(app_context, settings: dict, mode: str) -> list[dict]:
+    roster = getattr(app_context, "character_session_roster", None)
+    if not isinstance(roster, dict) or roster.get("mode") != mode:
+        return []
+    pin = tuple(roster.get("pin") or ())
+    if not pin or pin not in (roster.get("present") or set()):
+        return []
+    token = f'__{roster["key"]}__'
+    return [frame for frame in active_character_frames(settings)
+            if frame.get("session_wildcard") and token in str(frame.get("prompt") or "")]
+
+
+def _overlay_session_pool_pin(app_context, settings, result, pinned_frames, *, reuse_current_context, conditional=False):
+    """Replace only the pool slot; keep unrelated conditional/frozen results intact."""
+    if not pinned_frames:
+        return result
+    all_frames = settings.get("character_frames") or []
+    active_ids = _active_frame_slot_ids(active_character_frames(settings))
+    mask = _conditional_slot_mask(app_context) if conditional else None
+    base_ids = ([_frame_uuid(frame) for frame, keep in zip(all_frames, mask) if keep]
+                if mask is not None and len(mask) == len(all_frames) else active_ids)
+    ids = list(result.get("character_ids") or base_ids)
+    chars, ucs = result.get("characters") or [], result.get("uc") or []
+    values = {sid: (prompt, ucs[index] if index < len(ucs) else "")
+              for index, (sid, prompt) in enumerate(zip(ids, chars))}
+    processor = _character_wildcard_processor(app_context)
+    context = _get_prompt_context(app_context, reuse_current_context=reuse_current_context)
+    shares = dict(result.get("shares") or {})
+    for frame in pinned_frames:
+        sid = _frame_uuid(frame)
+        index = active_ids.index(sid) + 1
+        prompt, share = _expand_connect_field(frame.get("prompt", ""), "", processor, context, sid, index)
+        uc, _ = _expand_connect_field(frame.get("uc", ""), "", processor, context, sid, index)
+        values[sid] = (prompt, uc)
+        shares[sid] = share
+    ordered = [_frame_uuid(frame) for frame in all_frames if _frame_uuid(frame) in values]
+    ordered.extend(sid for sid in values if sid not in ordered)
+    updated = dict(result, characters=[values[sid][0] for sid in ordered],
+                   uc=[values[sid][1] for sid in ordered], character_ids=ordered)
+    pool_ids = {_frame_uuid(frame) for frame in pinned_frames}
+    updated["shares"] = shares
+    updated["wildcard_rolls"] = [roll for roll in result.get("wildcard_rolls") or []
+                                 if str(roll.get("slot") or "") not in pool_ids]
+    updated["character_positions"] = resolved_character_positions(
+        settings, count=len(ordered), slot_mask=[_frame_uuid(frame) in values for frame in all_frames])
+    return updated
+
+
+_LIVE_SNAPSHOT = object()
 
 
 def character_params_from_settings(
@@ -1290,25 +1871,37 @@ def character_params_from_settings(
     reuse_current_context: bool = True,
     save_root: Path | str | None = None,
     prefer_snapshot: bool = False,
+    pinned: dict[str, dict[str, str]] | None = None,
+    frozen_override: dict[str, dict[str, str]] | None = None,
+    snapshot_override: Any = _LIVE_SNAPSHOT,
 ) -> dict:
     """Resolve the character params for this call, with the SSOT precedence:
 
       1. An active conditional character override (per-run, e.g. ``char:1+=__wc__``)
-         ALWAYS wins — return it. The snapshot must never bypass it.
+         wins except for the actively pinned session-pool slot. The snapshot
+         must never bypass unrelated conditional results.
       2. No active frames (module disabled / all slots inactive/empty) → no
          characters. A stale snapshot is NOT consumed while inactive (it may still
          persist so re-enabling restores the roll).
       3. ``prefer_snapshot`` and a stored (mode-keyed) snapshot exists → reuse it
-         verbatim (NO re-roll). This is how Generate (reroll OFF / Ollama) and the
+         without re-rolling unrelated slots (the pool pin still wins). This is how Generate (reroll OFF) and the
          random prompt grounding stay identical to what was rolled.
       4. Otherwise perform ONE fresh wildcard expansion and return it.
+
+    ``pinned`` = {slot uuid: {"prompt", "uc", "share"}}: step 4 does NOT re-expand these
+    slots - it reuses the given result (and hands ``share`` down to Connect children).
+    Used by ``roll_character_slot`` so one slot's [Refresh] leaves the others alone.
+    ``frozen_override`` supplies a private freeze snapshot for a queued one-shot
+    request. It also suppresses pruning of the shared freeze store.
+    ``snapshot_override`` replaces the live roll snapshot for step 3 (None = no
+    snapshot) - a queued Generate reuses the roll it saw when it was clicked.
 
     This function does NOT persist the snapshot — storage is explicit at the
     authoritative roll sites (Random / Generate / Refresh) via
     ``store_character_roll_snapshot``, so one-off callers (Seed Fan-out,
     event-stream freeze) can expand without clobbering the session snapshot.
-    Steps 1 and 2 are pure reads and run for ALL callers, so a disabled module
-    or an active conditional override is honored everywhere.
+    The pool pin replaces only its active session slot; other conditional and
+    frozen results retain their precedence and their stored values.
     """
     if save_root is None:
         save_root = _save_root_from_context(app_context)
@@ -1322,14 +1915,18 @@ def character_params_from_settings(
     #   S3 슬롯 베이스(캐릭터 칸 직접 입력) 97572409.
     # override에는 raw 토큰을 절대 넣지 말 것. (로컬 상세: CONDITIONAL_CHAR_WILDCARD_TRAP.md)
     override = _conditional_character_override(app_context, reuse_current_context=reuse_current_context)
-    if override is not None:
-        return override
     normalized = (
         normalize_character_settings(settings)
         if settings is not None
         else load_character_settings(mode, save_root=save_root)
     )
-    _prune_frozen_character_slots(app_context, normalized)
+    pool_frames = _session_pool_pinned_frames(app_context, normalized, mode)
+    pool_ids = {_frame_uuid(frame) for frame in pool_frames}
+    if override is not None:
+        return _overlay_session_pool_pin(app_context, normalized, override, pool_frames,
+                                         reuse_current_context=reuse_current_context, conditional=True)
+    if frozen_override is None:
+        _prune_frozen_character_slots(app_context, normalized)
     # (2) Inactive / no active frames → never consume a stale snapshot.
     frames = active_character_frames(normalized)
     if not frames:
@@ -1340,21 +1937,23 @@ def character_params_from_settings(
     # (3) Reuse the stored roll without re-rolling. Frozen slots overlay the
     # snapshot so a user pin wins without forcing unrelated slots to reroll.
     if prefer_snapshot:
-        snapshot = read_character_roll_snapshot(app_context, mode)
+        snapshot = (read_character_roll_snapshot(app_context, mode)
+                    if snapshot_override is _LIVE_SNAPSHOT else snapshot_override)
         if snapshot is not None:
             result = _snapshot_result(snapshot, frame_slot_ids)
-            result = _overlay_frozen_character_slots(app_context, result, frame_slot_ids)
+            result = _overlay_frozen_character_slots(app_context, result, frame_slot_ids, frozen_override)
+            result = _overlay_session_pool_pin(app_context, normalized, result, pool_frames,
+                                               reuse_current_context=reuse_current_context)
             _replay_character_snapshot_rolls(app_context, result, reuse_current_context=reuse_current_context)
             return result
 
     # (4) Fresh expansion (not stored here — see docstring).
-    processor = None
-    wildcard_manager = getattr(app_context, "wildcard_manager", None)
-    if wildcard_manager is not None:
-        processor = WildcardProcessor(wildcard_manager)
+    # 세션 풀의 판을 굴리기 **전에** 적는다 - 굴리는 사이 풀이 바뀌면 저장하지 않는다(`store_character_roll_snapshot`).
+    session_generation = getattr(getattr(app_context, "wildcard_manager", None), "session_generation", None)
+    processor = _character_wildcard_processor(app_context)
     context = _get_prompt_context(app_context, reuse_current_context=reuse_current_context)
     roll_start = len(context.wildcard_rolls) if isinstance(getattr(context, "wildcard_rolls", None), list) else 0
-    frozen = read_frozen_character_slots(app_context)
+    frozen = (read_frozen_character_slots(app_context) if frozen_override is None else frozen_override)
 
     characters = []
     ucs = []
@@ -1365,13 +1964,25 @@ def character_params_from_settings(
     expanded_by_uuid: dict[str, tuple[str, str]] = {}
     for slot_index, frame in enumerate(frames, 1):
         slot = frame_slot_ids[slot_index - 1] if slot_index - 1 < len(frame_slot_ids) else str(slot_index)
-        frozen_payload = frozen.get(slot)
+        frozen_payload = frozen.get(slot) if slot not in pool_ids else None
         if frozen_payload:
             prompt = frozen_payload["prompt"]
             uc = frozen_payload.get("uc", "")
             rolls = getattr(context, "wildcard_rolls", None)
             if isinstance(rolls, list):
                 _append_frozen_character_roll(rolls, slot, prompt, slot_index)
+        elif pinned and slot in pinned and slot not in pool_ids:
+            # [Refresh] 가 건드리지 않는 슬롯 - 지난 결과를 그대로 쓴다. 아래로 물려줄 몫도
+            # 지난 것이다(Connect 자식이 이 슬롯의 **같은** 값을 이어받게).
+            pin = pinned[slot]
+            prompt = str(pin.get("prompt") or "")
+            uc = str(pin.get("uc") or "")
+            expanded_by_uuid[slot] = (str(pin.get("share") or prompt), uc)
+            if prompt:
+                characters.append(prompt)
+                ucs.append(uc)
+                character_ids.append(slot)
+            continue
         else:
             # 물려받은 것이 앞, 이 슬롯이 직접 쓴 것이 뒤 (사용자 지정: 연결 중에는
             # 두 칸이 "추가할" 칸이 된다). 고정된 원본을 물려받으면 그 고정값이 온다 —
@@ -1409,6 +2020,7 @@ def character_params_from_settings(
         # ⚠️ 마커가 없는 슬롯은 "전체 공유"라 프롬프트 전체가 담긴다(`_split_connect_region`).
         #    쓰는 쪽이 `has_connect_region()` 으로 걸러야 한다.
         "shares": {slot: pair[0] for slot, pair in expanded_by_uuid.items() if pair[0]},
+        "session_generation": session_generation,
     }
 
 
@@ -1418,7 +2030,7 @@ def character_params_from_settings(
 #
 # The character-prompt wildcard roll has exactly ONE source of truth at runtime:
 # ``app_context._character_roll_snapshot`` = {MODE: {"characters": [...], "uc": [...]}}.
-# It is the only roll — preview, Random box, Ollama boost grounding, and the NAI
+# It is the only roll — preview, Random box, and the NAI
 # Generate payload all read the SAME snapshot. It is RUNTIME ONLY and must never
 # be written to CharacterModule_*.json.
 #
@@ -1446,13 +2058,38 @@ def _snapshot_store(app_context) -> dict | None:
     return store if isinstance(store, dict) else None
 
 
+# 세션 풀의 판(`WildcardManager.session_generation`)과 굴림 스냅샷을 함께 지키는 잠금 - '판 비교 + 저장' 과 '판 올리기 + 스냅샷
+# 버리기' 가 서로 끼어들지 않게 한다(Codex 리뷰 33차: 비교를 통과한 뒤 옵션이 바뀌고 그다음 저장이 옛 줄을 되살렸다).
+_SESSION_SNAPSHOT_LOCK = threading.RLock()
+
+
+def current_session_generation(app_context) -> int | None:
+    return getattr(getattr(app_context, "wildcard_manager", None), "session_generation", None)
+
+
+def bump_session_generation(app_context, mode: str | None = None) -> None:
+    """세션 풀이 바뀌었다(갈아 끼우기 · 옵션 · 비우기) - 판을 올리고 굴림 스냅샷을 버린다(mode=None 이면 모든 모드). 한 잠금 안에서."""
+    with _SESSION_SNAPSHOT_LOCK:
+        manager = getattr(app_context, "wildcard_manager", None)
+        if manager is not None:
+            manager.session_generation = getattr(manager, "session_generation", 0) + 1
+        clear_character_roll_snapshot(app_context, mode)
+
+
 def read_character_roll_snapshot(app_context, mode: str = "NAI") -> dict | None:
-    """Return the stored SSOT roll snapshot for ``mode`` ({"characters", "uc"}) or None."""
+    """Return the stored SSOT roll snapshot for ``mode`` ({"characters", "uc"}) or None.
+
+    ⚠️ 세션 풀의 판이 다른 스냅샷(옛 풀로 굴린 것)은 없는 것으로 친다 - Generate(재굴림 끔)도 Refresh 의 보존분도 그것을 쓰면
+       옛 줄이 나간다(Codex 리뷰 33차)."""
     store = _snapshot_store(app_context)
     if store is None:
         return None
     snapshot = store.get(_snapshot_mode_key(mode))
     if isinstance(snapshot, dict) and snapshot.get("characters"):
+        rolled_at = snapshot.get("session_generation")
+        now = current_session_generation(app_context)
+        if rolled_at is not None and now is not None and rolled_at != now:
+            return None
         return snapshot
     return None
 
@@ -1487,6 +2124,17 @@ def store_character_roll_snapshot(app_context, params: dict | None, mode: str = 
         return None
     if not (isinstance(params, dict) and params.get("characters")):
         return None
+    with _SESSION_SNAPSHOT_LOCK:
+        return _store_character_roll_snapshot_locked(app_context, params, mode)
+
+
+def _store_character_roll_snapshot_locked(app_context, params: dict, mode: str) -> dict | None:
+    # 굴리는 사이 세션 풀이 바뀌었다(옵션 · 갈아 끼우기) - 이 굴림은 옛 풀의 줄을 든다. 저장하지 않는다(Codex 리뷰 32차).
+    # 비교와 저장은 `_SESSION_SNAPSHOT_LOCK` 안에서 한 번에 - 판 올리기(`bump_session_generation`)가 그 사이에 못 낀다(33차).
+    rolled_at = params.get("session_generation")
+    now = current_session_generation(app_context)
+    if rolled_at is not None and now is not None and rolled_at != now:
+        return None
     store = _snapshot_store(app_context)
     if store is None:
         store = {}
@@ -1504,6 +2152,10 @@ def store_character_roll_snapshot(app_context, params: dict | None, mode: str = 
     shares = params.get("shares")
     if isinstance(shares, dict) and shares:
         snapshot["shares"] = {str(slot): str(text) for slot, text in shares.items() if str(text)}
+    # 이 굴림이 쓴 세션 풀의 판 - 읽을 때 판이 다르면 없는 것으로 친다(`read_character_roll_snapshot`).
+    generation = rolled_at if rolled_at is not None else now
+    if generation is not None:
+        snapshot["session_generation"] = generation
     store[_snapshot_mode_key(mode)] = snapshot
     return snapshot
 
@@ -1559,6 +2211,318 @@ def roll_character_params(
     return params
 
 
+def session_pool_request_characters(app_context, request: dict) -> dict:
+    """Resolve a single request from its captured settings; never store its forced roll.
+
+    The selected wildcard is replaced only in this private settings copy. Other
+    slots reuse the captured roll when reroll-on-generate was off; Connect children
+    are expanded again so they inherit the selected character. No app-wide override,
+    freeze, or roll snapshot is written, including on exceptions and API retries.
+    """
+    from copy import deepcopy
+
+    mode = str(request["mode"])
+    settings = deepcopy(request["settings"])
+    slot = str(request["slot"])
+    token = f'__{request["wildcard"]}__'
+    target = next((frame for frame in settings["character_frames"] if _frame_uuid(frame) == slot), None)
+    if target is None or token not in str(target.get("prompt") or ""):
+        raise ValueError("생성 요청의 랜덤 슬롯을 찾을 수 없습니다.")
+    target["prompt"] = target["prompt"].replace(token, str(request["line"]))
+    # This literal copy must survive normalization even if the live pool was cleared.
+    target["session_wildcard"] = False
+    frames = active_character_frames(settings)
+    ids = _active_frame_slot_ids(frames)
+    targets = {slot}
+    for frame, sid in zip(frames, ids):
+        if str(frame.get("connect_to") or "") in targets:
+            targets.add(sid)
+    conditional = request.get("conditional") or {}
+    # Preserve the current run's changes to unrelated slots. The selected slot and
+    # its Connect children intentionally resolve from their captured templates.
+    for frame in settings["character_frames"]:
+        sid = _frame_uuid(frame)
+        value = conditional.get(sid)
+        if sid not in targets and isinstance(value, dict) and (not value.get("active") or character_text_is_blank(value.get("prompt"))):
+            frame["is_muted"] = True
+    frames = active_character_frames(settings)
+    ids = _active_frame_slot_ids(frames)
+    snapshot = request.get("snapshot") or {}
+    prior = _snapshot_result(snapshot, ids)
+    shares = prior.get("shares") or {}
+    pinned = {sid: {"prompt": prompt, "uc": uc, "share": shares.get(sid, prompt)}
+              for sid, prompt, uc in zip(prior["character_ids"], prior["characters"], prior["uc"])
+              if sid not in targets}
+    frozen = deepcopy(request.get("frozen") or {})
+    frozen.pop(slot, None)
+    for sid, value in conditional.items():
+        if sid in ids and sid not in targets:
+            pinned[sid] = {"prompt": str(value.get("prompt") or ""), "uc": str(value.get("uc") or "")}
+            frozen.pop(sid, None)  # Conditional results outrank ordinary slot freeze.
+    result = character_params_from_settings(
+        app_context, mode=mode, settings=settings, reuse_current_context=False,
+        pinned=pinned, frozen_override=frozen,
+    )
+    if slot not in (result.get("character_ids") or []):
+        raise ValueError("선택한 캐릭터의 출력 줄이 비어 있습니다.")
+    result["character_positions"] = resolved_character_positions(settings, count=len(result["characters"]))
+    return result
+
+
+# 큐에 넣는 순간의 캐릭터 상태(사용자 제보 2026-11-02).
+#
+# ⚠️ 일반 Generate 는 캐릭터를 요청에 싣지 않고 **실행 직전**에 설정에서 풀었다(api_service 5-1).
+#    그래서 생성 중에 캐릭터 프롬프트를 고치면 이미 쌓아 둔 장까지 고친 값으로 나갔다 - 메인
+#    프롬프트는 누른 순간의 글이 나가는데 캐릭터만 어긋났다. 이제 누른 순간의 설정 · 굴림 스냅숏 ·
+#    📌 고정을 사본으로 떠 두고, 실행 때 그 사본으로 푼다.
+#    와일드카드 전개(재굴림 켬)와 굴림 기록은 그대로 **실행 때** 한다 - 기록이 그 장의 프롬프트
+#    맥락에 붙어야 하기 때문이다(누를 때 풀면 앞 장의 맥락에 붙는다).
+QUEUED_CHARACTER_CAPTURE_KEY = "_queued_character_capture"
+
+
+def capture_queued_characters(app_context, mode: str = "NAI") -> dict | None:
+    """누른 순간의 캐릭터 설정 사본. 캐릭터 서비스가 없는 맥락(옛 시험 · 데스크톱)이면 None - 예전처럼 실행 때 읽는다."""
+    from copy import deepcopy
+
+    getter = getattr(app_context, "_character_service", None)
+    if not callable(getter):
+        return None
+    service = getter()
+    settings_for = getattr(service, "settings_for", None)
+    if not callable(settings_for):
+        return None
+    mode_key = _snapshot_mode_key(mode)
+    with getattr(service, "_commit_lock", _SESSION_SNAPSHOT_LOCK), _SESSION_SNAPSHOT_LOCK:
+        settings = settings_for(mode_key)
+        if not isinstance(settings, dict):
+            return None
+        snapshot = read_character_roll_snapshot(app_context, mode_key)
+        # 누를 때 풀 📌 고정이 덮던 슬롯 - 풀이 사라져도 그 슬롯은 일반 Freeze 가 아니라 누를 때의 풀 값으로 나간다.
+        pool_pinned = [_frame_uuid(frame) for frame in
+                       _session_pool_pinned_frames(app_context, normalize_character_settings(settings), mode_key)]
+        capture = {
+            "mode": mode_key,
+            "settings": deepcopy(settings),
+            "snapshot": deepcopy(snapshot) if snapshot is not None else None,
+            "frozen": deepcopy(read_frozen_character_slots(app_context)),
+            # Freeze 의 와일드카드 구성요소 - 이 요청의 전개만 이것을 쓴다(`request_character_overrides`).
+            "components": deepcopy(dict(_character_wc_override_store(app_context) or {})),
+            "pool_pinned": pool_pinned,
+        }
+        capture["origin"] = _queued_state_fingerprint(capture)
+        return capture
+
+
+# 쌓인 장이 굴려 남긴 스냅숏에 다는 표 - 어느 상태(설정 · Freeze · 구성요소)에서 굴렸나.
+_QUEUED_ORIGIN_KEY = "_queued_origin"
+
+
+def _queued_state_fingerprint(capture: dict) -> str:
+    import hashlib
+
+    state = [capture.get("mode"), capture.get("settings"), capture.get("frozen") or {}, capture.get("components") or {}]
+    return hashlib.sha1(json.dumps(state, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def queued_resolution_lock(app_context):
+    """사본을 푸는 동안 세션 풀 · 캐릭터 편집 · 굴림 스냅숏이 바뀌지 않게 잡는다(Codex 리뷰 3차).
+    풀을 세우고 · 비우고 · 옵션을 바꾸는 라우트는 모두 캐릭터 `_commit_lock` 이나 `_SESSION_SNAPSHOT_LOCK` 안에서 한다 -
+    풀 확인(`queued_resolve_settings`)과 정규화 사이에 풀이 비면 누를 때의 슬롯이 빠졌다. 둘 다 RLock 이고
+    순서는 편집 · 풀 라우트와 같다(commit -> snapshot). 잡는 동안은 와일드카드 전개뿐이다(네트워크 없음)."""
+    getter = getattr(app_context, "_character_service", None)
+    service = getter() if callable(getter) else None
+    with getattr(service, "_commit_lock", _SESSION_SNAPSHOT_LOCK), _SESSION_SNAPSHOT_LOCK:
+        yield
+
+
+def queued_resolve_settings(capture: dict, snapshot: dict | None) -> tuple[dict, dict[str, dict[str, str]]]:
+    """사본을 풀 때 쓸 (설정, 고정 슬롯). 누른 뒤 세션 풀이 비워지거나 바뀌었으면, 그 풀을 가리키던 슬롯은 정규화가
+    버린다 - 누를 때 굴려 둔 값(snapshot)이 그 슬롯을 들고 있으면 그 값으로 나가도록 슬롯을 남기고(Codex 리뷰 2026-11-02),
+    그 값을 고정 슬롯(`pinned`)으로도 준다. 재굴림 켬은 새로 굴리는데 풀이 없어 굴릴 줄이 없다 - 누를 때의 값을 쓴다.
+    풀이 살아 있으면 손대지 않는다(📌 풀 고정이 그대로 이긴다). 굴린 값이 없으면 남길 글이 없다 - 예전처럼 빠진다."""
+    from copy import deepcopy
+    from core.wildcard_manager import LIVE_SESSION_WILDCARDS
+
+    settings = capture["settings"]
+    ids = [str(value) for value in (snapshot or {}).get("character_ids") or []]
+    rolled = set(ids)
+    if not rolled:
+        return settings, {}
+
+    def gone(frame) -> bool:
+        prompt = str(frame.get("prompt") or "")
+        return (isinstance(frame, dict) and bool(frame.get("session_wildcard")) and _frame_uuid(frame) in rolled
+                and not any(f"__{key}__" in prompt for key in LIVE_SESSION_WILDCARDS))
+
+    if not any(gone(frame) for frame in settings.get("character_frames") or []):
+        return settings, {}
+    copy = deepcopy(settings)
+    kept: set[str] = set()
+    for frame in copy.get("character_frames") or []:
+        if gone(frame):
+            frame["session_wildcard"] = False
+            kept.add(_frame_uuid(frame))
+    prompts = list(snapshot.get("characters") or [])
+    ucs = list(snapshot.get("uc") or [])
+    shares = snapshot.get("shares") if isinstance(snapshot.get("shares"), dict) else {}
+    pinned = {}
+    for index, sid in enumerate(ids):
+        if sid in kept and index < len(prompts):
+            prompt = str(prompts[index])
+            pinned[sid] = {"prompt": prompt, "uc": str(ucs[index]) if index < len(ucs) else "",
+                           "share": str(shares.get(sid, prompt))}
+    return copy, pinned
+
+
+def live_snapshot_if_capture_current(app_context, capture: dict, mode: str = "NAI") -> dict | None:
+    """사본을 뜬 뒤 설정이 그대로면 **지금** 굴림 스냅숏(앞 장이 그사이 굴려 둔 것)의 사본, 아니면 None.
+    ⚠️ 비교와 읽기를 편집과 같은 잠금 안에서 한다 - 사이에 편집 + Refresh 가 끼면 앞 요청이 새 캐릭터를 집는다(Codex 리뷰 2차)."""
+    from copy import deepcopy
+
+    getter = getattr(app_context, "_character_service", None)
+    if app_context is None or not callable(getter):
+        return None
+    service = getter()
+    with getattr(service, "_commit_lock", _SESSION_SNAPSHOT_LOCK), _SESSION_SNAPSHOT_LOCK:
+        if not queued_capture_is_current(app_context, capture):
+            return None
+        snapshot = read_character_roll_snapshot(app_context, mode)
+        # 같은 상태에서 누른 앞 장이 굴려 둔 것만 잇는다. 지금 상태가 같아 보여도 그사이 Freeze -> Refresh -> 해제처럼
+        # 다른 상태에서 만든 스냅숏일 수 있다(Codex 리뷰 6차: ABA). Refresh · Random 이 만든 것에는 표가 없다.
+        if snapshot is None or snapshot.get(_QUEUED_ORIGIN_KEY) != capture.get("origin"):
+            return None
+        return deepcopy(snapshot)
+
+
+def store_roll_if_capture_current(app_context, capture: dict, params: dict, mode: str = "NAI") -> dict | None:
+    """사본으로 새로 굴린 값을 미리보기 스냅숏으로 남긴다 - 그 사이 설정이 그대로일 때만.
+    ⚠️ 비교와 저장을 **편집과 같은 잠금**(캐릭터 서비스 `_commit_lock` -> `_SESSION_SNAPSHOT_LOCK`) 안에서 한다.
+       비교를 따로 해 두면 굴리는 사이 들어온 편집이 스냅숏을 지운 뒤 옛 글의 굴림이 되살아난다(Codex 리뷰 2026-11-02)."""
+    if app_context is None or not (isinstance(params, dict) and params.get("characters")):
+        return None
+    getter = getattr(app_context, "_character_service", None)
+    if not callable(getter):
+        return None
+    service = getter()
+    with getattr(service, "_commit_lock", _SESSION_SNAPSHOT_LOCK), _SESSION_SNAPSHOT_LOCK:
+        if not queued_capture_is_current(app_context, capture):
+            return None
+        stored = _store_character_roll_snapshot_locked(app_context, params, mode)
+        if stored is not None and capture.get("origin"):
+            stored[_QUEUED_ORIGIN_KEY] = capture["origin"]
+        return stored
+
+
+def queued_capture_is_current(app_context, capture: dict) -> bool:
+    """사본을 뜬 뒤 캐릭터 설정 · 📌 Freeze(그 구성요소까지)가 그대로인가. 바뀌었으면 사본으로 굴린 값을 미리보기
+    스냅숏으로 남기지 않고, 지금 스냅숏도 이어 쓰지 않는다 - 남기면 사용자가 고친 슬롯에 옛 글의 굴림이 붙고, 이어 쓰면
+    누른 뒤의 Freeze 가 만든 굴림이 쌓인 장에 들어간다(Codex 리뷰 5차: 재굴림 끔 · Freeze BLUE · Refresh -> BLUE)."""
+    getter = getattr(app_context, "_character_service", None)
+    if not callable(getter):
+        return False
+    try:
+        live = getter().settings_for(capture.get("mode") or "NAI")
+    except Exception:
+        return False
+    if not isinstance(live, dict) or live != capture.get("settings"):
+        return False
+    if (read_frozen_character_slots(app_context) or {}) != (capture.get("frozen") or {}):
+        return False
+    return dict(_character_wc_override_store(app_context) or {}) == (capture.get("components") or {})
+
+
+def record_session_pool_request_pick(app_context, request: dict) -> None:
+    """Count the draw only in its original live pool, under the routes' HIDE lock."""
+    with SESSION_POOL_LOCK:
+        roster = getattr(app_context, "character_session_roster", None)
+        manager = getattr(app_context, "wildcard_manager", None)
+        if (not isinstance(roster, dict) or roster.get("pool_id") != request.get("pool_id")
+                or request.get("wildcard") not in (getattr(manager, "session_wildcards", None) or {})):
+            return
+        manager.session_picks.append(str(request["line"]))
+        del manager.session_picks[:-500]
+
+
+def roll_character_slot(
+    app_context,
+    slot: Any,
+    mode: str = "NAI",
+    settings: dict | None = None,
+    *,
+    save_root: Path | str | None = None,
+) -> dict:
+    """슬롯 **하나만** 다시 굴린다 - 캐릭터 퀵 패널의 [Refresh](사용자 지정 2026-09-24).
+
+    [Refresh Preview] 는 전부를 새로 굴린다. 여기서는 그 슬롯과, 그 슬롯을 **물려받는**
+    아래쪽 슬롯(Connect)만 다시 펼치고 나머지는 지난 스냅샷을 그대로 둔다.
+
+    ⚠️ Connect 자식도 함께 굴린다 - 자식의 글에는 부모의 **뽑힌 값**이 들어 있어서,
+       부모만 바꾸면 자식은 옛 값을 든 채 남는다.
+    ⚠️ 스냅샷이 아직 없으면(한 번도 안 굴렸다) 전체를 한 번 굴린다 - 고정할 지난 결과가 없다.
+    ⚠️ 📌(결과창의 캐릭터 고정)이 걸린 슬롯은 그 값이 이긴다 - 여기서도 안 바뀐다.
+    """
+    slot_key = str(slot or "").strip()
+    if save_root is None:
+        save_root = _save_root_from_context(app_context)
+    snapshot = read_character_roll_snapshot(app_context, mode)
+    if not slot_key or snapshot is None:
+        return roll_character_params(app_context, mode=mode, settings=settings, save_root=save_root)
+    normalized = (
+        normalize_character_settings(settings)
+        if settings is not None
+        else load_character_settings(mode, save_root=save_root)
+    )
+    frames = active_character_frames(normalized)
+    ids = _active_frame_slot_ids(frames)
+    targets = {slot_key}
+    grown = True
+    while grown:          # 링크는 늘 앞을 가리키지만, 순서를 믿지 않고 닫힐 때까지 넓힌다
+        grown = False
+        for index, frame in enumerate(frames):
+            child = ids[index]
+            if child not in targets and str(frame.get("connect_to") or "") in targets:
+                targets.add(child)
+                grown = True
+    prior = _snapshot_result(snapshot, ids)
+    shares = prior.get("shares") or {}
+    pinned = {
+        sid: {"prompt": prompt, "uc": uc, "share": shares.get(sid, prompt)}
+        for sid, prompt, uc in zip(prior["character_ids"], prior["characters"], prior["uc"])
+        if sid not in targets
+    }
+    params = character_params_from_settings(
+        app_context, mode=mode, settings=settings, reuse_current_context=False,
+        save_root=save_root, pinned=pinned,
+    )
+    if params.get("characters"):
+        # 굴림 기록도 슬롯 단위로 갈아 끼운다 - 고정한 슬롯은 새 기록이 없으니 옛 것을 남긴다.
+        kept = [roll for roll in prior.get("wildcard_rolls") or []
+                if str(roll.get("slot") or "") not in targets]
+        params["wildcard_rolls"] = kept + list(params.get("wildcard_rolls") or [])
+        store_character_roll_snapshot(app_context, params, mode)
+    return params
+
+
+def character_slot_rolls(app_context, mode: str = "NAI") -> dict[str, dict[str, Any]]:
+    """슬롯별 **지금 스냅샷**의 결과 - {uuid: {"prompt", "rolls": [{"key", "value"}]}}.
+    퀵 패널 [Refresh] 의 툴팁이 "무엇이 뽑혔나" 를 보여 주는 데 쓴다. 굴리지 않는다."""
+    snapshot = read_character_roll_snapshot(app_context, mode) if app_context is not None else None
+    if snapshot is None:
+        return {}
+    ids = [str(value) for value in snapshot.get("character_ids") or []]
+    out: dict[str, dict[str, Any]] = {}
+    for sid, prompt in zip(ids, snapshot.get("characters") or []):
+        out[sid] = {"prompt": str(prompt), "rolls": []}
+    for roll in snapshot.get("wildcard_rolls") or []:
+        if not isinstance(roll, dict):
+            continue
+        sid = str(roll.get("slot") or "")
+        if sid in out:
+            out[sid]["rolls"].append({"key": str(roll.get("key") or ""), "value": str(roll.get("value") or "")})
+    return out
+
+
 def read_reroll_on_generate(app_context, mode: str = "NAI") -> bool:
     """Read the "Process wildcards on Generate" flag from the HEADLESS character
     settings (settings cache → disk fallback). Not the desktop module helper.
@@ -1586,6 +2550,36 @@ def _format_processed_preview(characters: list[str], ucs: list[str]) -> str:
         display_text.append(f"C{i + 1}: {prompt}")
         display_text.append(f"UC{i + 1}: {uc}\n")
     return "\n".join(display_text)
+
+
+def applied_character_view(app_context, normalized: dict, mode: str = "NAI") -> dict:
+    """[적용 상태](모듈 창 머리 · 토큰 칸) - 다음 Generate 에 **실제로 나가는** 캐릭터. 굴리지 않고 계산만 한다.
+
+    우선순위는 character_params_from_settings(= api_service 5-1)와 같다(Codex 09-30: 화면이 규칙을 따로 짜면 어긋난다):
+      조건부 override(Random 의 조건부 규칙이 정한 이번 회 캐릭터) > 모듈 꺼짐 · 켠 슬롯 없음(= 없음) >
+      재굴림 끔 + 굴려 둔 값(📌 고정 슬롯이 덮는다) > 새로 굴림(Generate 가 슬롯을 펼친다 - 📌 고정 슬롯은 그 값).
+    source = override | none | rolled | fresh. pinned = 📌 고정이 덮는 슬롯 uuid -> {prompt, uc}(새로 굴림에서 쓴다 -
+    Generate 는 고정한 UC 도 그대로 쓴다, Codex 09-30 2차).
+    """
+    override = _conditional_character_override(app_context, reuse_current_context=True) if app_context is not None else None
+    if override is not None:
+        characters = [str(value) for value in override.get("characters") or []]
+        ucs = [str(value) for value in override.get("uc") or []]
+        return {"source": "override", "characters": characters,
+                "uc": [ucs[i] if i < len(ucs) else "" for i in range(len(characters))], "pinned": {}}
+    frames = active_character_frames(normalized)
+    if not frames:
+        return {"source": "none", "characters": [], "uc": [], "pinned": {}}
+    slot_ids = _active_frame_slot_ids(frames)
+    frozen = read_frozen_character_slots(app_context) if app_context is not None else {}
+    pinned = {slot: {"prompt": payload["prompt"], "uc": payload.get("uc", "")}
+              for slot, payload in frozen.items() if slot in slot_ids}
+    snapshot = None if normalized.get("reroll_on_generate") else read_character_roll_snapshot(app_context, mode)
+    if snapshot is not None:
+        result = _overlay_frozen_character_slots(app_context, _snapshot_result(snapshot, slot_ids), slot_ids)
+        return {"source": "rolled", "characters": [str(value) for value in result.get("characters") or []],
+                "uc": [str(value) for value in result.get("uc") or []], "pinned": pinned}
+    return {"source": "fresh", "characters": [], "uc": [], "pinned": pinned}
 
 
 def character_state_from_settings(
@@ -1628,6 +2622,16 @@ def character_state_from_settings(
             # `_prune_character_links` 가 정규화에서 이미 지웠으므로 여기 오는 값은
             # **항상 앞선 슬롯**을 가리킨다.
             "connect_to": str(frame.get("connect_to") or ""),
+            "favorite": bool(frame.get("favorite")),
+            "group": _default_group(frame, slot_state),
+            # 보관함에서 꺼낸 사본인가(화면이 '사본' 표시를 단다).
+            "origin_uuid": str(frame.get("origin_uuid") or ""),
+            # ⚠️ 화면이 히스토리를 **최근 순**으로 세운다. 이걸 안 보내면 전부 0 이
+            #    되어 정렬이 통째로 무효가 된다 - 방금 내린 것이 맨 아래에 남았다
+            #    (Codex NIT 8 · 실측).
+            "used_at": _as_used_at(frame.get("used_at")),
+            # 세션 와일드카드 슬롯(Find 랜덤 와일드카드) - 화면이 랜덤 캐릭터 디버그 줄을 붙인다.
+            "session_wildcard": bool(frame.get("session_wildcard")),
         })
 
     # SSOT: the preview reads the stored roll snapshot for this mode — it NEVER
@@ -1660,8 +2664,20 @@ def character_state_from_settings(
         #    "3 Characters" 라고 말한다(Codex 지적).
         "enabled_count": sum(1 for item in characters if item.get("enabled")),
         "cold_count": sum(1 for item in characters if item.get("slot_state") == "cold"),
+        # 화면이 [+ Add] 를 잠그는 잣대. 백엔드가 SSOT 다 - 프런트가 자기 숫자를
+        # 들고 있으면 둘이 어긋나 "눌리는데 안 늘어나는" 버튼이 된다.
+        "max_slots": MAX_CHARACTER_SLOTS_HINT,
+        # 사용자가 만든 그룹(빈 것 포함). 화면의 그룹 탭·필터 칩·"그룹에 전달" 이 읽는다.
+        "groups": list(normalized.get("groups") or []),
+        # 그룹마다 배경 색조(0-359). 만들 때 무작위로 배정하고 그대로 지킨다.
+        "group_colors": dict(normalized.get("group_colors") or {}),
         "processed_characters": processed_characters,
         "processed_ucs": processed_ucs,
         "character_token_count": 0,
         "processed_preview_text": _format_processed_preview(processed_characters, processed_ucs),
+        # 다음 Generate 에 실제로 나가는 것(굴리지 않고 계산) - 모듈 창 [적용 상태] · 토큰 칸이 읽는다(2026-09-30).
+        "applied": applied_character_view(app_context, normalized, mode),
+        # 슬롯별 결과와 뽑힌 와일드카드 - 퀵 패널 [Refresh] 툴팁이 읽는다(사용자 지정 2026-09-24).
+        "processed_slots": (character_slot_rolls(app_context, mode)
+                            if processed_characters else {}),
     }

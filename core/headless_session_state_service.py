@@ -7,7 +7,7 @@ from typing import Any
 import re
 
 from core.headless_remote_state_service import HeadlessRemoteStateService
-from core.nai_anlas_cost import cost_params_for_context, estimate_anlas_cost
+from core.nai_anlas_cost import cost_snapshot_for_context
 from core.nai_free_usage import FREE_PIXELS_MAX, FREE_STEPS_MAX
 from core.resolution_utils import (
     NAI_RESOLUTION_PRESET_DISPLAY,
@@ -77,11 +77,19 @@ class HeadlessSessionStateService:
 
     def api_status_payload(self, client_host: str | None = None) -> dict[str, Any]:
         context = self.context
-        return context.api_config_service.status_payload(
+        payload = context.api_config_service.status_payload(
             active_mode=context.get_api_mode(),
             autocomplete=self.autocomplete_status_payload(),
             client_host=client_host,
         )
+        from core.generation_access_policy import access_policy
+        policy = access_policy(context)
+        payload.update(policy.payload())
+        if policy.state == "reference":
+            payload["setup_required"] = False
+        elif policy.state == "setup":
+            payload["setup_required"] = True
+        return payload
 
     def http_status_payload(self) -> dict[str, Any]:
         context = self.context
@@ -89,7 +97,15 @@ class HeadlessSessionStateService:
             "is_generating": bool(context.is_generating),
             "api_mode": context.get_api_mode(),
             "autocomplete": self.autocomplete_status_payload(),
+            # 가이드 뷰어가 'NovelAI 토큰 발급' 을 숨길지 정한다 - 저장 여부만, 토큰은 내보내지 않는다.
+            "nai_configured": self._nai_configured(),
         }
+
+    def _nai_configured(self) -> bool:
+        try:
+            return bool(str(self.context.secure_token_manager.get_token("nai_token") or "").strip())
+        except Exception:
+            return False
 
     def queue_state_payload(self) -> dict[str, Any]:
         context = self.context
@@ -105,9 +121,23 @@ class HeadlessSessionStateService:
             "total": int(stats.get("total", len(queued)) or 0),
             "has_urgent": bool(stats.get("has_urgent", False)),
             "priority_counts": stats.get("priority_counts", {}),
-            "active": None,
+            "active": self.active_queue_item(),
             "items": queued,
         }
+
+    def active_queue_item(self) -> dict[str, Any] | None:
+        """지금 도는 장 — ``items`` 와 같은 모양 + ``cancellable``. 도는 장이 없으면 None.
+
+        러너가 꺼낸 장은 대기 목록(items)에 없다. 예전엔 여기가 늘 None 이라 대기가 0장인 한 장 생성 동안
+        Queue 패널이 뜰 근거가 없었다(2026-11-10). ``cancellable`` 은 POST /api/generation/cancel 이 이 장을 멈출 수
+        있는가다 — 지금 도는 **그 요청**의 api_mode 로 정한다(화면의 현재 모드가 아니다, core/local_generation_cancel.py).
+        ⚠️ 모든 모드의 도는 장을 싣는다. 패널은 cancellable 일 때만 이 장으로 뜬다(queuePanel.mjs - NAI 한 장은 예전처럼 안 뜬다)."""
+        from core.local_generation_cancel import registry_for
+
+        handle = registry_for(self.context).active()
+        if handle is None or handle.request is None:
+            return None
+        return {**self.serialize_queue_request(handle.request, position=None), "cancellable": handle.cancellable}
 
     @staticmethod
     def queue_preview(value: Any, limit: int = 140) -> str:
@@ -194,6 +224,9 @@ class HeadlessSessionStateService:
         resolution = str(context.remote_params.get("resolution") or "832 x 1216")
         if resolution not in resolution_options:
             resolution_options.append(resolution)
+        # 금액과 그 차례를 한 번에 받는다(NAI 가 아니면 0). 금액은 레퍼런스 인셋의 상태(HTTP)로도 화면에 간다 -
+        # 화면은 `nai_cost_rev` 가 낮은 쪽을 버린다(`nai_anlas_cost.cost_snapshot_for_context` 의 주석).
+        cost_snapshot = cost_snapshot_for_context(context)
         payload = {
             "type": "params",
             "api_mode": mode,
@@ -226,15 +259,17 @@ class HeadlessSessionStateService:
             # 것이라 공식 계약이 아니다 - 표시용이고 집계엔 안 쓴다. 무료 판정은
             # `is_free_generation` 을 그대로 재사용하므로 상단 알약의 유료 점멸과
             # 항상 같은 말을 한다. NAI 가 아니면 뜻이 없으니 0.
-            "nai_anlas_cost": (
-                estimate_anlas_cost(context, cost_params_for_context(context))
-                if mode == "NAI" else 0),
+            "nai_anlas_cost": cost_snapshot["nai_anlas_cost"],
             # 무료 풀이 마른 뒤의 가격. 화면은 사용량 소진 신호(`nai_usage_update`
             # 의 `quota_exhausted`)를 보고 둘 중 하나를 고른다 - 계산식을 프론트에
             # 복제하지 않으려고 **둘 다 내려 준다**.
-            "nai_anlas_cost_if_paid": (
-                estimate_anlas_cost(context, cost_params_for_context(context), ignore_free=True)
-                if mode == "NAI" else 0),
+            "nai_anlas_cost_if_paid": cost_snapshot["nai_anlas_cost_if_paid"],
+            # 레퍼런스 인셋으로 나가는 요청의 금액(인셋이 꺼져 있으면 None). 위 둘은 인셋 **없이** 나가는 요청의 것 -
+            # 화면이 실제로 나갈 길(탭 · Interactive · 인셋)에 맞는 쪽을 쓴다.
+            "nai_inset_cost": cost_snapshot["nai_inset_cost"],
+            "nai_inset_cost_if_paid": cost_snapshot["nai_inset_cost_if_paid"],
+            # 위 두 금액의 차례 - 금액이 달라질 때마다 오른다.
+            "nai_cost_rev": cost_snapshot["nai_cost_rev"],
             "nai_flags_enabled": {
                 "SMEA": mode == "NAI",
                 "DYN": mode == "NAI",
@@ -351,6 +386,8 @@ class HeadlessSessionStateService:
             payload["options_model_meta"] = registry.option_metadata(
                 include_keys=[selected_model] if selected_model else None
             )
+        from core.anima_engine.integration import apply_managed_schema
+        apply_managed_schema(context, payload)
         return payload
 
     def initial_websocket_messages(
@@ -382,9 +419,12 @@ class HeadlessSessionStateService:
         #
         # ⚠️ **세션이 있을 때만** 싣는다. 웹 스모크 계약은 초기 메시지 **타입을 순서대로**
         #    세므로, 조건 없이 한 줄 더하면 그 뒤가 전부 밀려 계약이 깨진다(실측).
+        # ⚠️ 캔버스가 아닌 일반 img2img 세션도 싣는다. 안 실으면 새로고침 뒤 화면은 세션이
+        #    없다고 알고 재개 dock 도 못 띄우는데, 서버는 그 세션으로 새 인페인트를 거절해
+        #    NAIA 를 껐다 켜야만 풀렸다(사용자 제보 2026-11-14).
         try:
             session = getattr(context, "img2img_session", None)
-            if isinstance(session, dict) and session.get("canvas_supported"):
+            if isinstance(session, dict) and session.get("active"):
                 messages.append(context.module_state_payload("img2img", client_host))
         except Exception:   # noqa: BLE001 - 복구용 한 줄 때문에 접속이 막히면 안 된다
             pass

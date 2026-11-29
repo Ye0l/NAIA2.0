@@ -42,6 +42,7 @@ from core.headless_image_module_param_service import (
     REFERENCE_INSET_LIVE_REFETCH_KEYS,
     VIBE_TRANSFER_LIVE_REFETCH_KEYS,
 )
+from core.local_generation_cancel import GenerationCancelled, registry_for, run_bound
 from core.web_session_context import WebSessionContext
 
 # Event/Remote Preset completions count toward a running Automation's count/timer.
@@ -50,6 +51,12 @@ _AUTOMATION_BINDABLE_DESPITE_SUPPRESSION = {
     "event_preset_request",
     "remote_preset_request",
 }
+
+# 보내기 전 연결 실패(TransientGenerationError - 소켓 연결 · TLS 핸드셰이크)로 넘어진 Auto Gen 은 끝내지 않고 잠시 뒤 이어 간다
+# (사용자 제보 2026-10-23: 간헐적 [SSL: INVALID_SESSION_ID] 한 번에 Auto Gen 이 멈췄다 - 1.5 는 연속 10번까지
+# 버텼다). 쉬는 시간은 연속 횟수만큼 늘고(5초, 10초, ...), 연속으로 이만큼 넘어지면 Auto Gen 을 끄고 알린다.
+AUTO_GEN_TRANSIENT_RETRY_DELAY_S = 5.0
+AUTO_GEN_TRANSIENT_FAILURE_LIMIT = 5
 
 AUTO_GENERATE_DROPPED_PARAM_KEYS = {
     "_generation_request",
@@ -65,6 +72,7 @@ AUTO_GENERATE_DROPPED_PARAM_KEYS = {
     # ignored — dropping it lets each iteration re-merge the CURRENT remote_params value.
     "webui_custom_payload",
     "webui_custom_payload_enabled",
+    "webui_custom_payload_disabled",
 }
 
 # Auto Gen continuation 에서 overrides 로 핀하면 안 되는 라이브 PARAMS 의 예외(전용 로직이 관리).
@@ -75,6 +83,16 @@ AUTO_GENERATE_DROPPED_PARAM_KEYS = {
 #    `_maybe_continue_auto_generation` 이 전용 로직 **앞에서** 해상도 셋을 먼저 놓는다 -
 #    여기 예외 목록은 그 뒤에 **쓰인 값**을 지키는 용도로만 남는다.
 AUTO_GEN_PARAM_PIN_EXEMPT = {"seed", "seed_fixed", "resolution", "width", "height", "random_resolution"}
+
+# 같은 PARAMS 값이 요청에는 **다른 이름으로도** 실려 온다. 프론트는 '프롬프트 가중치'(remote_params 의
+# anima_weight)를 random_prompt_weight 로도 보내고, 프롬프트 처리기는 그 별칭을 **먼저** 읽는다
+# (`_get_random_prompt_weight_raw`). 라이브 키만 놓고 별칭을 남기면 별칭이 첫 요청 값으로 박제돼
+# ANIMA Auto Gen 도중 가중치를 바꿔도 끊었다 다시 켤 때까지 안 먹었다(09-27 제보).
+PROMPT_WEIGHT_PARAM_KEYS = ("anima_weight", "random_prompt_weight")
+LIVE_PARAM_ALIASES = {
+    "anima_weight": ("random_prompt_weight",),
+    "random_prompt_weight": ("anima_weight",),
+}
 
 
 def _drop_live_param_overrides(overrides: dict[str, Any], remote_params: Any) -> None:
@@ -88,8 +106,17 @@ def _drop_live_param_overrides(overrides: dict[str, Any], remote_params: Any) ->
         for key in list(remote_params or {}):
             if key not in AUTO_GEN_PARAM_PIN_EXEMPT:
                 overrides.pop(key, None)
+                for alias in LIVE_PARAM_ALIASES.get(key, ()):
+                    overrides.pop(alias, None)
     except Exception:
         pass
+
+
+def _drop_live_prompt_weight(overrides: dict[str, Any], remote_params: Any) -> None:
+    """미리 만드는 다음 컷(프리페치)도 프롬프트 가중치는 라이브 remote_params 에서 읽게 한다 —
+    `_drop_live_param_overrides` 의 가중치 몫만. 나머지 PARAMS 는 이미지 생성 때 다시 얹힌다."""
+    live = {key: 1 for key in PROMPT_WEIGHT_PARAM_KEYS if key in (remote_params or {})}
+    _drop_live_param_overrides(overrides, live)
 
 
 async def _broadcast_automation_state(context: WebSessionContext, clients: set[WebSocket]) -> None:
@@ -199,64 +226,83 @@ async def _run_automation_timer_watcher(context: WebSessionContext, clients: set
         context.automation_timer_watcher_task = None
 
 
-# ── Ollama Auto Boost 오버랩(프리페치) ───────────────────────────────────────
+# ── Auto Boost 오버랩(프리페치) ─────────────────────────────────────────────
 # 일반 Auto Gen/Automation에서 boost(느린 LLM)를 이미지 생성 대기와 겹쳐 "공짜"로 만든다.
-#   생산자: 현재 이미지 enqueue 직전, 다음 랜덤 행을 예약(pop)하고 그 행의 raw 태그로 boost를
-#           백그라운드 계산해 1슬롯 홀더에 채운다(부작용 0 — full generate는 안 함).
-#   소비자: continuation에서 홀더가 유효하면 예약 행을 generate(source_row_override)로 소비하고
-#           미리 만든 boost를 concat. 무효/미준비/실패면 동기 폴백(Phase 1).
+#   생산자: 현재 이미지 enqueue 직전, 다음 랜덤 행을 예약(pop)하고 그 행으로 **파이프라인 전체(조건부 포함)** 를
+#           돌려 부스트까지 끝낸 다음 컷을 1슬롯 홀더에 채운다(_prefetch_v2_cut — 화면·세션은 안 건드린다).
+#   소비자: continuation에서 홀더가 유효하면 그 컷을 설치한다. 무효/실패면 동기 폴백.
 # Story/Preset/특수요청·prompt_fixed·활성 태그필터는 제외(Codex 정제안). depth=1.
-_PREFETCH_BOOST_GRACE = 3.0  # 소비 시 boost가 아직이면 이만큼만 기다리고, 안 되면 이번 컷 boost 생략.
-
-
-def _ollama_boost_settings_token(context: WebSessionContext) -> tuple:
-    """prefetch 유효성용 설정 토큰(해시 가능). 설정(가중치·effort·include) 변경 시 stale
-    감지 — 옛 effort/입력으로 만든 boost를 새 설정으로 삽입하는 걸 막는다(Codex Must-fix 3)."""
-    try:
-        from app.backend.server.ollama_routes import ollama_boost_settings
-
-        s = ollama_boost_settings(context)
-        return (
-            round(float(s.get("nl_weight", 1.0)), 3), str(s.get("effort") or "rich"),
-            bool(s.get("include_prefix")), bool(s.get("include_postfix")), bool(s.get("include_e621")),
-            bool(s.get("allow_scent_style", True)), bool(s.get("allow_material_style", True)),
-            bool(s.get("allow_light_style", True)),
-        )
-    except Exception:
-        return ()
+# (옛 Ollama 프리페치 — raw general 로 boost 만 먼저 계산하던 것 — 은 2026-09-26 회수.)
 
 
 def _auto_gen_prefetch_state_key(context: WebSessionContext, ratings) -> tuple:
     """예약 행/boost 유효성 토큰. 검색풀 교체(재검색)·등급·API모드·토글·boost 설정 변경을 잡는다.
     (풀 count는 매 생성 변하므로 제외 — 풀 advance는 명시 무효화[수동 random]로 처리.)"""
+    from core.event_map.random_link import link_state
     return (
+        link_state(context)["revision"],
         id(getattr(context, "search_results", None)),
         tuple(sorted(ratings or [])),
         str(getattr(context, "current_api_mode", "") or ""),
         bool(getattr(context, "ollama_auto_boost", False)),
-        _ollama_boost_settings_token(context),
+        _boost_v2_prefetch_token(context),
     )
+
+
+def _boost_v2_prefetch_token(context: WebSessionContext) -> tuple:
+    """v2 로 미리 만든 컷의 유효성 — v2 설정 · PE 프리셋/설정(prefix/postfix 가 구워진다) · 주요 옵션이
+    바뀌면 그 컷은 버리고 새로 만든다(바뀐 설정이 한 컷 늦게 반영되지 않게)."""
+    try:
+        import hashlib
+        import json
+
+        from app.backend.server.boost_v2_service import boost_v2_settings
+        from core.prompt_engineering_settings import get_prompt_engineering_store, prompt_engineering_mode_of
+
+        store = get_prompt_engineering_store(context)
+        options = context.get_options()
+        remote_params = getattr(context, "remote_params", None) or {}
+        blob = json.dumps({
+            # 프롬프트 가중치는 미리 만든 프롬프트에 구워진다 — 바꾸면 그 컷은 버린다.
+            "weight": {key: remote_params.get(key) for key in PROMPT_WEIGHT_PARAM_KEYS},
+            "v2": boost_v2_settings(context),
+            "preset": store.state(prompt_engineering_mode_of(context)).get("current_preset"),
+            "pe": store.collect_settings(),
+            "opts": {key: options.get(key) for key in ("wildcard_standalone", "prompt_fixed")},
+        }, sort_keys=True, default=str, ensure_ascii=False)
+        return (hashlib.sha1(blob.encode("utf-8")).hexdigest(),)
+    except Exception:
+        return ("unavailable",)
 
 
 def _auto_gen_prefetch_eligible(context: WebSessionContext, request) -> bool:
     """프리페치 자격: 토글 ON·일반 Auto Gen(또는 Automation)·Story/Preset/특수 아님·
     prompt_fixed 아님·활성 태그필터 없음."""
+    from core.temporary_search import search_transition_pending
+    if search_transition_pending(context):
+        return False
+    from core.event_map.random_link import link_state
+    if link_state(context)["enabled"]:
+        return False
     if not getattr(context, "ollama_auto_boost", False):
         return False
-    # include_*(prefix/postfix/e621) 중 하나라도 ON이면 prefetch 비활성 → 동기 폴백. 오버랩
-    # 선행 단계는 raw store 값(와일드카드 미전개)·파이프라인 전이라, sync 경로(processed
-    # context: 전개된 prefix/postfix + 산출된 e621)와 입력이 달라진다. 정확성 우선(Codex
-    # Must-fix 4 + round2 minor). 기본(모두 OFF)은 prefetch 유지 — 입력=장면 태그만이라 양 경로 동일.
+    # 다음 컷을 **파이프라인 전체(조건부 포함)** 로 미리 만들고 부스트까지 끝낸다(_prefetch_v2_cut) — raw general
+    # 접지가 아니라서 조건부가 지운 태그를 되살리지 않는다. '*randomized' 프리셋은 Random 때 프리셋을 다시 굴리는
+    # 이벤트에 기대므로 미리 만들 수 없다.
     try:
-        from app.backend.server.ollama_routes import ollama_boost_settings
+        from core.prompt_engineering_settings import (
+            get_prompt_engineering_store, is_randomized_preset_name, prompt_engineering_mode_of,
+        )
 
-        _obs = ollama_boost_settings(context)
-        if _obs.get("include_e621") or _obs.get("include_prefix") or _obs.get("include_postfix"):
+        state = get_prompt_engineering_store(context).state(prompt_engineering_mode_of(context))   # 지금 프리셋 색인
+        if is_randomized_preset_name(state.get("current_preset")):   # 기본 칸이든 더한 칸이든
             return False
     except Exception:
-        pass
+        return False
     params = getattr(request, "params", {}) or {}
     if not isinstance(params, dict):
+        return False
+    if params.get("_session_pool_character") or params.get("_temporary_character"):
         return False
     if str(params.get("event_stream_run_id") or ""):
         return False  # Story
@@ -310,109 +356,123 @@ def _kickoff_auto_gen_prefetch(context: WebSessionContext, request) -> None:
         reserved = random_service(context).reserve_next_random_row(ratings)
         if reserved is None:
             return
-        try:
-            general = str(reserved.get("general") or "")
-        except Exception:
-            general = ""
-        from app.backend.server.ollama_routes import ollama_boost_settings, scene_boost_prompt
-        from core.scene_boost import strip_weight_syntax
-
-        # prefetch는 모든 include OFF일 때만 동작(eligible 가드) → 입력 = 장면 태그(general)만,
-        # 가중치 제거. (prefix/postfix/e621 포함 시엔 prefetch 끄고 동기 폴백이 정확히 처리.)
-        boost_settings = ollama_boost_settings(context)
-        boost_input = strip_weight_syntax(general) or general
-        # Effort([기능2]) 명시 전달 + 설정을 holder에 freeze — 소비 시 kickoff 시점 설정으로
-        # 조립해, 생성 중 설정을 바꿔도 옛 boost를 새 설정으로 삽입하지 않는다(Codex Must-fix 3).
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                scene_boost_prompt,
-                context,
-                boost_input,
-                level=boost_settings.get("effort"),
-                allow_scent_style=boost_settings.get("allow_scent_style"),
-                allow_material_style=boost_settings.get("allow_material_style"),
-                allow_light_style=boost_settings.get("allow_light_style"),
-                emphasize_framing=boost_settings.get("emphasize_framing"),
-            )
-        )
+        prefetch_overrides = _auto_generation_overrides(getattr(request, "params", {}) or {})
+        _drop_live_prompt_weight(prefetch_overrides, getattr(context, "remote_params", {}))
+        prefetch_overrides["auto_generate"] = True
+        task = asyncio.create_task(_prefetch_v2_cut(context, reserved, prefetch_overrides, ratings))
         context._auto_gen_prefetch = {
+            "kind": "v2",
             "state_key": _auto_gen_prefetch_state_key(context, ratings),
             "source_row": reserved,
             "task": task,
-            "settings": boost_settings,
+            "overrides": prefetch_overrides,
+            "ratings": sorted(ratings or []),
         }
     except Exception:
         context._auto_gen_prefetch = None  # 프리페치 실패는 무해 — 소비 시 동기 폴백.
 
 
-def _apply_prefetched_boost(context: WebSessionContext, result, boost, settings=None) -> None:
-    """미리 계산한 boost(구도태그+자연어)를 generate 결과 프롬프트에 concat.
-    settings는 kickoff 시 freeze된 것을 받는다(없으면 현재값 — Codex Must-fix 3)."""
-    try:
-        if not isinstance(boost, dict) or not boost.get("ok"):
-            return
-        add = boost.get("additions") or {}
-        # 구도태그(무가중) + 자연어([기능1] nl_weight 래핑)로 조립 — freeze된 설정 사용.
-        from app.backend.server.generation_commands import _compose_addition, _inject_boost_at_main
-        if settings is None:
-            from app.backend.server.ollama_routes import ollama_boost_settings
-
-            settings = ollama_boost_settings(context)
-        text = _compose_addition(add, settings, context)
-        if not text:
-            return
-        prompt = str(getattr(result, "prompt", "") or "")
-        # 메인 섹션 끝(e621 위치)에 삽입 — 끝(postfix 뒤)이 아니라 장면 태그 바로 뒤.
-        new_prompt = _inject_boost_at_main(prompt, text) if prompt.strip() else text
-        result.prompt = new_prompt
-        context.prompt_text = new_prompt
-        ctx = getattr(result, "context", None)
-        if ctx is not None:
-            ctx.final_prompt = new_prompt
-            if isinstance(getattr(ctx, "metadata", None), dict):
-                ctx.metadata["ollama_auto_boost"] = {
-                    "rating": boost.get("rating"), "level": boost.get("level"),
-                    "additions": add, "prefetched": True, "settings": settings,
-                }
-    except Exception:
-        pass
-
-
 async def _consume_auto_gen_prefetch(context: WebSessionContext, overrides, request_id):
-    """홀더가 유효하면 예약 행을 generate(override)로 소비 + boost concat. 아니면 None(폴백)."""
+    """홀더가 유효하면 미리 만든 컷을 설치해 돌려준다. 아니면 None(폴백)."""
     holder = getattr(context, "_auto_gen_prefetch", None)
     if not holder:
         return None
     context._auto_gen_prefetch = None  # 원샷 소비
-    source_row = holder.get("source_row")
+    return await _consume_v2_cut(context, holder)
+
+
+_V2_PREFETCH_WAIT = 90.0  # 미리 만드는 컷(파이프라인+llama 60초 상한)을 끝까지 기다린다 — 새로 만드는 게 더 느리다.
+
+
+async def _prefetch_v2_cut(context: WebSessionContext, source_row, overrides, ratings):
+    """Boost v2 다음 컷: 예약 행으로 파이프라인 전체(와일드카드·조건부·PE)를 **부작용 없이** 돌리고 부스트까지
+    끝낸 결과를 돌려준다. 화면·세션 프롬프트는 건드리지 않는다 — 소비할 때 설치한다(_install_prefetched_cut)."""
+    import uuid
+
+    from app.backend.server.boost_v2_service import apply_boost_v2, boost_v2_settings
+
+    service = random_service(context)
+
+    def build():
+        # [메인 랜덤 버튼 연결] - 미리 만드는 컷도 메인 Random 과 같이 작가를 얹는다(수동 Random 이 이것을 가져간다).
+        with service.random_artist_link() as picked:
+            return service.attach_random_artist(service.generate_from_source_row(
+                source_row,
+                active_ratings=ratings,
+                overrides=overrides,
+                random_request_id=f"prefetch-{uuid.uuid4().hex[:12]}",
+                source="random",
+                update_context=False,
+            ), picked)
+
+    result = await asyncio.to_thread(build)
+    if getattr(result, "success", False) and getattr(context, "ollama_auto_boost", False):
+        await apply_boost_v2(context, result, boost_v2_settings(context), update_context=False)
+    return result
+
+
+_HOLDER_OVERRIDES = object()  # 네거티브를 홀더의 overrides 로 푼다(Auto Gen 이 이어 가는 길의 기본).
+
+
+def _install_prefetched_cut(context: WebSessionContext, result, holder, *,
+                            negative_overrides=_HOLDER_OVERRIDES) -> None:
+    """미리 만든 컷을 지금 컷으로 세운다 — 동기 random 이 하던 세션 반영과 같다."""
+    service = random_service(context)
+    ctx = getattr(result, "context", None)
+    source_row = getattr(ctx, "source_row", None)
+    context.current_source_row = source_row if source_row is not None else holder.get("source_row")
+    context.current_prompt_context = ctx
+    context.prompt_text = str(getattr(result, "prompt", "") or "")
+    # 네거티브는 소비 시점의 살아 있는 설정으로 푼다(미리 만든 뒤 바꿨을 수 있다).
+    # ⚠️ 홀더의 overrides 에는 **앞 생성 요청의 네거티브**가 실려 있다. 사람이 누른 Random 은 그것 대신
+    #    **그 명령의 overrides** 로 푼다 - 미리 만든 컷이 없을 때의 Random 과 같은 규칙이고, 보통은 네거티브가
+    #    실려 있지 않아 지금 세션의 네거티브가 그대로 남는다. 홀더 것으로 풀면 Random 직전에 고친 네거티브가
+    #    앞 요청의 것으로 되돌아가고, 뒤따르는 생성이 그것으로 나갔다(Codex 리뷰 2026-10-10).
+    negative_source = holder.get("overrides") if negative_overrides is _HOLDER_OVERRIDES else negative_overrides
+    context.negative_prompt_text = service._resolve_negative_prompt(service._random_settings(negative_source))
+    context.save_remote_ui_state()
+    publish = getattr(context, "publish", None)
+    if ctx is not None and callable(publish):
+        publish("prompt_generated", ctx)
+
+
+async def _consume_v2_cut(context: WebSessionContext, holder, *, negative_overrides=_HOLDER_OVERRIDES):
+    """홀더(이미 비워 둠)의 v2 컷을 끝까지 기다렸다가 유효하면 설치해 돌려준다. 무효·실패면 None(동기 폴백)."""
     task = holder.get("task")
+    ratings = context.get_active_ratings()
+    if holder.get("state_key") != _auto_gen_prefetch_state_key(context, ratings):
+        return None
     try:
-        ratings = context.get_active_ratings()
-        if holder.get("state_key") != _auto_gen_prefetch_state_key(context, ratings):
-            if task is not None and not task.done():
-                task.cancel()
-            return None  # stale(재검색/등급/모드/토글 변경) → 다른 행 필요 → 동기 폴백
-        # 예약 행으로 full generate(override → pop 없음, random_prompt_triggered 등 정상).
-        # boost와 무관하게 항상 이 예약 행을 쓴다(동기 재생성 폴백으로 빠지지 않음).
-        result = await asyncio.to_thread(
-            random_service(context).generate,
-            active_ratings=ratings,
-            overrides=overrides,
-            random_request_id=request_id,
-            source_row_override=source_row,
-        )
-        if getattr(result, "success", False):
-            # boost는 이미지 생성과 겹쳐 대부분 이미 완료. 아직이면 짧게만 기다리고, 그래도
-            # 안 되면 이번 컷은 boost 생략한다 — **2차 Ollama 호출은 절대 하지 않는다**(중복/지연 방지).
-            try:
-                boost = await asyncio.wait_for(asyncio.shield(task), timeout=_PREFETCH_BOOST_GRACE)
-                _apply_prefetched_boost(context, result, boost, holder.get("settings"))
-            except Exception:
-                if task is not None and not task.done():
-                    task.cancel()
-        return result
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=_V2_PREFETCH_WAIT)
     except Exception:
         return None
+    if holder.get("state_key") != _auto_gen_prefetch_state_key(context, ratings):
+        return None
+    if not getattr(result, "success", False):
+        return None
+    try:
+        _install_prefetched_cut(context, result, holder, negative_overrides=negative_overrides)
+    except Exception:
+        return None
+    return result
+
+
+async def take_prefetched_cut_for_manual_random(context: WebSessionContext, active_ratings, request_id: str,
+                                                overrides=None):
+    """Auto Gen 도중 수동 Random: 미리 만든 v2 컷이 있으면 그것을 꺼내 준다(대기 ~0, 부스트 이미 끝남).
+    등급이 다르면 쓰지 않는다. 없거나 무효면 None — 호출부가 새로 뽑는다."""
+    holder = getattr(context, "_auto_gen_prefetch", None)
+    if not holder or holder.get("kind") != "v2":
+        return None
+    if sorted(active_ratings or []) != holder.get("ratings"):
+        return None
+    context._auto_gen_prefetch = None
+    # 네거티브는 **이 Random 명령의 overrides** 로 푼다(`_install_prefetched_cut` 주석).
+    result = await _consume_v2_cut(context, holder, negative_overrides=overrides)
+    if result is not None:
+        result.random_request_id = request_id
+        result.source = "random"
+    return result
 
 
 def _make_nai_preview_callback(clients: set[WebSocket], loop: asyncio.AbstractEventLoop):
@@ -469,12 +529,18 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
                 img2img_service
                 and img2img_service.record_generation_started(request_params, request.request_id)
             )
+            # 도는 장의 손잡이 - 요청마다 새로 만든다(늦게 온 중단이 다음 장을 멈추지 않게). queue_state 의 active(Queue 패널 ·
+            # 멈출 수 있는 장인가)도 여기서 나오므로 '생성 중' 을 알리기 **전에** 세운다(core/local_generation_cancel.py).
+            cancel_registry = registry_for(context)
+            cancel_handle = cancel_registry.begin(
+                request.request_id, str(request_params.get("api_mode") or "NAI"), request=request,
+            )
             context.is_generating = True
             await broadcast_json(clients, {"type": "status", "is_generating": True, "message": "generating"})
             await broadcast_json(clients, context.queue_state_payload())
             if img2img_started:
                 await _broadcast_img2img_generation_state(context, clients)
-            # Ollama Auto Boost 오버랩 생산자 — 다음 랜덤 행 예약 + boost를 백그라운드 선행해
+            # Auto Boost 오버랩 생산자 — 다음 랜덤 행 예약 + 다음 컷(부스트 포함)을 백그라운드 선행해
             # 현재 이미지 생성(아래 execute_request 대기)과 겹친다. 자격 미달이면 no-op.
             _kickoff_auto_gen_prefetch(context, request)
             # Sequence Use Vibe: 라운드 첫 이미지가 인코딩돼 있으면 이후 프레임 실행 직전에
@@ -490,13 +556,31 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
             if streaming_on and (getattr(request, "params", {}) or {}).get("api_mode") == "NAI":
                 preview_callback = _make_nai_preview_callback(clients, loop)
             try:
-                stored = await asyncio.to_thread(
-                    generation_service(context).execute_request, request,
-                    preview_callback,
-                )
+                try:
+                    # 손잡이를 실행 스레드에 묶는다 - ComfyUI 대기가 중단을 본다.
+                    stored = await asyncio.to_thread(
+                        run_bound, cancel_handle,
+                        generation_service(context).execute_request, request,
+                        preview_callback,
+                    )
+                finally:
+                    # 이 장은 끝났다 - 아래 성공 · 실패 · 중단 알림이 싣는 queue_state 에 active 가 남지 않게 **먼저** 푼다
+                    # (남으면 마지막 장 뒤 Queue 패널이 '도는 장' 을 단 채 떠 있다).
+                    cancel_registry.end(cancel_handle)
+            except GenerationCancelled as exc:
+                # 사용자가 멈췄다 - 실패가 아니다(오류 토스트 · 자동 재시도 · 연속 실패 수에 넣지 않는다). 다음 대기 장으로 간다.
+                await _broadcast_generation_cancelled(context, clients, request, str(exc))
+                continue
             except Exception as exc:
                 _release_auto_gen_prefetch(context)  # 생성 실패 → 이번 예약 홀더 폐기(stale 방지)
                 await _broadcast_generation_error(context, clients, request, str(exc), exc)
+                from core.generation_access_policy import GenerationBlocked
+                if isinstance(exc, GenerationBlocked):
+                    for accessor in ("_sequence_run_service", "_inpaint_sequence_run_service"):
+                        service = getattr(context, accessor)()
+                        if service.is_running():
+                            await broadcast_json(clients, service.stop())
+                    continue
                 # 실패한 시퀀스 프레임도 라운드 카운트를 진전시켜야 연속 루프가 멈추지 않는다(Codex).
                 # ⚠️ 사용량 판정을 **여기서도** 낸다. 아래 성공 완료 경로만 이 답을 세워 두는데,
                 #    라운드 마지막 프레임이 넘어지면 완료 알림을 안 거치고 곳장 아래
@@ -523,14 +607,29 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
                     await _advance_sequence_run(context, clients, request)
                 except Exception:
                     pass
+                try:
+                    await _resume_auto_generation_after_transient_error(context, clients, request, exc)
+                except Exception as resume_exc:
+                    print(f"[AutoGen] resume after transient error failed: {ascii(str(resume_exc))}", flush=True)
                 continue
+            finally:
+                if request_params.get("_session_pool_character"):
+                    # Draw accounting happens inside execute_request, even if the
+                    # provider subsequently fails. Refresh the pool's pick counts.
+                    try:
+                        await broadcast_json(clients, context.module_state_payload("character"))
+                    except Exception as exc:
+                        print(f"[CharacterViewer] session pool broadcast failed: {ascii(str(exc))}")
+
             img2img_completed = bool(
                 img2img_service
                 and img2img_service.record_generation_completed(request_params, request.request_id)
             )
             auto_save_result = await _auto_save_generated_history_item(context, stored.item)
+            history_limit_stopped = await _stop_generation_for_history_limit(context, clients, stored)
 
             context.is_generating = False
+            context._auto_gen_transient_streak = 0   # 연속 일시 오류 수 - 한 장이라도 나오면 처음부터 센다
             # ⚠️ 완료 알림은 **모든 클라이언트에게** 간다. 지금까지 알맹이가 없어서, 탭 두
             #    개가 각자 V5 연속 생성을 돌리면 서로의 완료를 자기 것으로 세고 각자 다음
             #    컷을 냈다 - 시키지 않은 그림에 돈이 나간다(Codex 리뷰 BLOCK).
@@ -550,6 +649,7 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
                 "message": "completed",
                 "v5_scene_run": str((request_params or {}).get("v5_scene_run") or ""),
                 "quota_exhausted": bool(context._auto_gen_quota_stop),
+                "history_limit_stopped": history_limit_stopped,
             })
             # ComfyUI 서버가 생성 이미지에 메타데이터를 남기지 않아(예: --disable-metadata)
             # NAIA가 자체 메타데이터를 삽입한 경우, 세션당 한 번만 경고 토스트로 알린다.
@@ -570,6 +670,12 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
                 await _broadcast_prompt_preset_thumbnail_update(context, clients, stored, params)
             if params.get("character_viewer_request"):
                 await _save_character_viewer_thumbnail(context, stored, params)
+            if params.get("character_instant_request"):
+                # ⚠️ **결과를 빼돌리지 않는다.** 위에서 이미 저장·히스토리·Result 를
+                #    다 탔다. 여기서는 프리뷰 창에 **한 번 더** 띄울 뿐이다 -
+                #    사용자 제보 2026-09-02: "캐릭터 모듈은 Result 윈도우를 덮으므로,
+                #    프리뷰가 보여야 합니다."
+                await _broadcast_character_instant_preview(clients, stored, params)
             if params.get("artist_thumb_request"):
                 await _save_artist_thumbnail(context, stored, params)
             if params.get("character_asset_request"):
@@ -658,17 +764,24 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
             # Sequence Use Vibe: 라운드 첫 이미지(캡처 stamp)가 완료되면 그 결과를 인코딩(2 Anlas)
             # 해 이후 프레임에 적용할 임시 vibe 로 보관한다. 다음 프레임 dequeue 전(같은 루프 반복
             # 안에서 await)이라 두 번째 컷부터 곧바로 주입된다. 비NAI/이미 인코딩됨/실패는 no-op.
-            await _capture_sequence_vibe(context, clients, request, stored)
+            if not history_limit_stopped:
+                await _capture_sequence_vibe(context, clients, request, stored)
             # I.Sequence 캔버스 연쇄 — 다음 컷을 지금 넣는다. `_advance_sequence_run`
             # 보다 **먼저**여야 한다: 그쪽은 큐가 비어 있어야 다음 그룹으로 넘어가므로,
             # 뒤에 두면 라운드가 안 끝났는데 새 그룹이 시작될 수 있다.
-            await _chain_inpaint_sequence_frame(context, clients, request, stored)
+            if not history_limit_stopped:
+                await _chain_inpaint_sequence_frame(context, clients, request, stored)
             # Guard the auto-continue (prompt gen / PE persist / enqueue) so a raised
             # exception after a story page was counted still cleans up the cycle
             # (_broadcast_generation_error fails the stamped story) instead of leaving the
             # freeze + Auto Gen armed.
             try:
-                await _maybe_continue_auto_generation(context, clients, request)
+                if cancel_handle.cancelled:
+                    # 중단을 받아 줬는데(accepted) 이 장은 그 사이 끝나 버렸다 — 결과는 살리되 **다음 장은 부르지 않는다**.
+                    # 안 그러면 Stop 을 누르고 '중단을 요청했습니다' 를 본 뒤에도 Auto Gen 이 계속 돈다(Codex 리뷰 11-12).
+                    await _stop_loops_after_late_cancel(context, clients, request)
+                elif not history_limit_stopped:
+                    await _maybe_continue_auto_generation(context, clients, request)
             except Exception as exc:
                 await _broadcast_generation_error(context, clients, request, str(exc), exc)
             await broadcast_json(clients, context.queue_state_payload())
@@ -684,6 +797,8 @@ async def run_generation_queue(context: WebSessionContext, clients: set[WebSocke
     finally:
         context.is_generating = False
         context.headless_generation_runner_active = False
+        # 손잡이를 세운 뒤 실행 전에 러너가 넘어졌으면 남아 있다 - 도는 장이 없는데 active 가 실리지 않게 비운다.
+        registry_for(context).reset()
         # 큐 루프 종료(정상/중단/예외) — 남은 예약 홀더는 폐기(detached task 누수·stale 방지).
         _release_auto_gen_prefetch(context)
 
@@ -1150,7 +1265,12 @@ async def _maybe_continue_auto_generation(
     clients: set[WebSocket],
     request,
 ) -> bool:
+    from core.temporary_search import search_transition_pending
+    if search_transition_pending(context):
+        return False
     params = getattr(request, "params", {}) or {}
+    if params.get("_session_pool_character") or params.get("_temporary_character"):
+        return False  # This manual selection is exactly one image.
 
     # Sequence 연속 생성(Auto Gen): 시퀀스 프레임이면 _advance_sequence_run 이 라운드 카운트를
     # 진전시키고(완료 시 다음 랜덤 그룹 연속 또는 종료) True 를 돌려준다. 시퀀스는 '그룹 전체'를
@@ -1211,7 +1331,11 @@ async def _maybe_continue_auto_generation(
             _release_auto_gen_prefetch(context)  # Automation 종료/카운트 소진 → 예약 홀더 폐기
             return False
         delay_seconds = float(policy.get("delay_seconds") or 0.0)
-        if delay_seconds > 0:
+        # ⚠️ **큐에 기다리는 장이 있으면 쉬지 않는다.** 사람이 생성 중에 Generate 를 더 쌓을 수
+        #    있게 되면서(사용자 지정 2026-09-23) 이 딜레이가 사람 장 사이마다 러너를 재웠다 -
+        #    연속은 어차피 아래 `_should_continue_auto_generation` 이 큐가 빌 때까지 미룬다.
+        #    쉬는 것도 그때(마지막 장이 끝날 때) 한 번이면 된다(Fable 검토).
+        if delay_seconds > 0 and context.generation_queue_manager.is_empty():
             context._automation_service().begin_delay(automation_run_id, delay_seconds)
             await _broadcast_automation_state(context, clients)
             if not await _wait_for_automation_delay(context, automation_run_id, delay_seconds):
@@ -1334,6 +1458,14 @@ async def _maybe_continue_auto_generation(
 
     request_id = f"auto-{uuid.uuid4().hex}"
     prompt = str(params.get("input") or params.get("_raw_input") or context.prompt_text or "")
+    from core.event_map.draft import active
+    if active(context):
+        prompt = str(context.prompt_text or "")
+    # 관리형 ANIMA 참조의 캐릭터 문장은 snapshot 이 그 생성에 붙인 것이다 - 다음 생성은 지금의 칸으로 다시 싣는다
+    # (그대로 두면 칸을 바꿨을 때 옛 문장과 새 문장이 함께 · 참조를 끄면 옛 문장이 남는다 - Codex 재리뷰 2026-11-06)
+    if isinstance(params.get("_anima_reference"), dict):
+        from core.anima_engine.reference import strip_appended
+        prompt = strip_appended(prompt, params["_anima_reference"])
     negative = base_negative
 
     # Storyteller 다음 페이지의 스텝별 해상도 계획. carry(의상/배경 유지)는 더 이상
@@ -1370,8 +1502,12 @@ async def _maybe_continue_auto_generation(
     if effective_prompt_fixed or story_run_id or is_special_request(params, context._coerce_bool):
         _release_auto_gen_prefetch(context)
     if not effective_prompt_fixed:
+        if getattr(context, "manual_random_inflight", "") and not story_run_id and not automation_run_id:
+            # 수동 Random 이 도는 중이다 — 그쪽이 미리 만든 컷을 쓰거나 새로 뽑아 보여 주고, Auto Gen 이
+            # 켜져 있으면 스스로 큐에 넣는다. 여기서 또 뽑으면 한 번에 두 장이 나가거나 화면과 생성이 어긋난다.
+            return False
         result = None
-        # Ollama Auto Boost 오버랩 소비 — 유효한 예약행+boost가 있으면 그대로 사용(이미지
+        # Auto Boost 오버랩 소비 — 미리 만든 다음 컷(부스트 포함)이 유효하면 그대로 사용(이미지
         # 생성과 겹쳐 이미 계산됨 → 지연 0). 일반 Auto Gen/Automation만. Story(고정 정체성)는
         # 시도 안 하고, Preset/특수는 위 _should_continue_auto_generation이 이미 차단.
         if not story_run_id and not is_special_request(params, context._coerce_bool):
@@ -1408,6 +1544,8 @@ async def _maybe_continue_auto_generation(
         # Use Vibe 인코딩(2 Anlas)이 이 페이지 전진에서 일어났다면 잔액 차감 즉시 반영
         # (자동 사이클 continuation 경로).
         await broadcast_anlas_if_vibe_encoded(context, clients)
+        from core.event_map.random_link import reject_stale_result
+        reject_stale_result(context, result)
         payload = result.websocket_payload()
         if not result.success:
             await broadcast_json(clients, payload)
@@ -1471,8 +1609,15 @@ async def _maybe_continue_auto_generation(
                 height=overrides.get("height"),
             )
 
+    if not effective_prompt_fixed:
+        from core.event_map.random_link import result_is_current
+        if not result_is_current(context, result):
+            return False
+        if getattr(result, "event_map_revision", None) is not None:
+            overrides["wildcard_standalone"] = False
+
     # ⚠️ **여기서 한 번 더 본다.** 위쪽 `_should_continue_auto_generation` 검사와 이
-    #    줄 사이에 프롬프트 생성(`to_thread`)·Ollama boost·broadcast 가 여럿 끼어
+    #    줄 사이에 프롬프트 생성(`to_thread`)·Auto Boost·broadcast 가 여럿 끼어
     #    있어서, 그 사이에 인페인트 세션이 열리거나 사용자가 Auto Gen 을 꺼도 이
     #    한 장은 그대로 유료로 나갔다(Codex HIGH 2026-08-28).
     #    판정은 순수 읽기라 두 번 불러도 부작용이 없다 - 값이 나가는 **마지막 한 줄**
@@ -1513,6 +1658,74 @@ async def _maybe_continue_auto_generation(
     return True
 
 
+def _transient_failure_keeps_auto_gen(context: WebSessionContext, request, exc: BaseException) -> bool:
+    """이 실패 뒤에 Auto Gen 을 이어 가도 되는가 - 일반 Auto Gen 이 일시 오류로 넘어졌을 때만."""
+    from core.headless_generation_service import TransientGenerationError
+
+    if not isinstance(exc, TransientGenerationError):
+        return False
+    params = getattr(request, "params", {}) or {}
+    # Storyteller · Automation 은 실패하면 `_broadcast_generation_error` 가 런을 끝낸다(그쪽 사양 그대로).
+    # 시퀀스 프레임은 실패 분기의 `_advance_sequence_run` 이 라운드를 맡는다 - 여기서 또 이으면 두 번 넣는다.
+    if params.get("event_stream_run_id") or params.get("automation_run_id"):
+        return False
+    if _sequence_kind_for(request) is not None:
+        return False
+    return _should_continue_auto_generation(context, request)
+
+
+async def _wait_before_auto_gen_retry(context: WebSessionContext, request, delay_seconds: float) -> bool:
+    """쉬는 동안 Auto Gen 이 꺼지거나 큐에 다른 장이 들어오면 바로 그만둔다(그 장이 먼저 나간다)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, delay_seconds)
+    while True:
+        if not _should_continue_auto_generation(context, request):
+            return False
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return True
+        await asyncio.sleep(min(0.5, remaining))
+
+
+async def _resume_auto_generation_after_transient_error(
+    context: WebSessionContext,
+    clients: set[WebSocket],
+    request,
+    exc: BaseException,
+) -> bool:
+    """일시 오류로 넘어진 Auto Gen 을 잠시 쉬었다가 이어 간다. 이었으면 True.
+
+    다음 장은 성공 완료와 같은 길(`_maybe_continue_auto_generation`)로 넣는다 - 프롬프트 고정이 아니면
+    새 프롬프트다(Dev0714 의 자동 재시도와 같다). 넘어진 장을 다시 보내지는 않는다.
+    """
+    if not _transient_failure_keeps_auto_gen(context, request, exc):
+        context._auto_gen_transient_streak = 0
+        return False
+    streak = int(getattr(context, "_auto_gen_transient_streak", 0) or 0) + 1
+    if streak >= AUTO_GEN_TRANSIENT_FAILURE_LIMIT:
+        context._auto_gen_transient_streak = 0
+        context.set_option("auto_generate", False)
+        await broadcast_json(clients, {"type": "options", **context.get_options()})
+        await broadcast_json(clients, context._toast(
+            f"연결 오류가 {streak}번 이어져 Auto Gen 을 멈췄습니다. 네트워크 · 보안 프로그램 · VPN 을 확인해 주세요.",
+            level="error",
+        ))
+        return False
+    context._auto_gen_transient_streak = streak
+    delay = AUTO_GEN_TRANSIENT_RETRY_DELAY_S * streak
+    await broadcast_json(clients, context._toast(
+        f"연결 오류 - {delay:g}초 뒤 Auto Gen 을 이어 갑니다 (재시도 {streak}/{AUTO_GEN_TRANSIENT_FAILURE_LIMIT - 1})",
+        level="warning",
+    ))
+    if not await _wait_before_auto_gen_retry(context, request, delay):
+        context._auto_gen_transient_streak = 0
+        return False
+    continued = await _maybe_continue_auto_generation(context, clients, request)
+    if not continued:
+        context._auto_gen_transient_streak = 0
+    return continued
+
+
 def _automation_should_bind(context: WebSessionContext, request) -> bool:
     """Whether a completed request should count against the running Automation.
 
@@ -1525,6 +1738,8 @@ def _automation_should_bind(context: WebSessionContext, request) -> bool:
     params = getattr(request, "params", {}) or {}
     if not isinstance(params, dict):
         return False
+    if params.get("_session_pool_character") or params.get("_temporary_character"):
+        return False  # This manual selection is exactly one image.
     if any(
         context._coerce_bool(params.get(key, False))
         for key in AUTO_GENERATE_SUPPRESSED_FLAGS
@@ -1541,9 +1756,14 @@ def _automation_should_bind(context: WebSessionContext, request) -> bool:
 
 
 def _should_continue_auto_generation(context: WebSessionContext, request) -> bool:
+    from core.temporary_search import search_transition_pending
+    if search_transition_pending(context):
+        return False
     params = getattr(request, "params", {}) or {}
     if not isinstance(params, dict):
         return False
+    if params.get("_session_pool_character") or params.get("_temporary_character"):
+        return False  # This manual selection is exactly one image.
     automation_run_id = str(params.get("automation_run_id") or "")
     if automation_run_id:
         if not context._automation_service().is_running(automation_run_id):
@@ -1677,6 +1897,33 @@ async def _wait_for_automation_delay(
         await asyncio.sleep(min(1.0, max(0.05, remaining)))
 
 
+
+async def _broadcast_character_instant_preview(clients, stored, params) -> None:
+    """캐릭터 즉시 생성 결과를 결과 창에도 띄운다(메시지 이름은 옛 V4.5 프리뷰 시절 그대로다).
+
+    ⚠️ 결과 저장소에서 **빼지 않는다.** 이 그림은 평소 생성이라
+       히스토리에 남아야 한다 - 여기서 빼면 사용자가 Results 에서 못 찾는다.
+    """
+    import base64
+
+    item = stored.item
+    executed = getattr(item, "generation_params", None) or {}
+    await broadcast_json(clients, {
+        "type": "nai_preview_result",
+        "requestId": str(params.get("character_instant_request_id") or ""),
+        # 지금 화면은 이 값을 안 읽는다(이 창에 오는 것은 즉시 생성의 결과뿐이다). **지우지 않는다** - 이미 열려
+        # 있는 옛 화면이 이 값으로 캐릭터 잠금을 푼다.
+        "kind": "character",
+        "title": str(params.get("nai_preview_title") or ""),
+        "width": int(params.get("width") or 0),
+        "height": int(params.get("height") or 0),
+        "steps": int(params.get("steps") or 0),
+        "model": str(params.get("model") or ""),
+        "characters": [str(c) for c in (executed.get("_executed_characters") or [])],
+        "image": base64.b64encode(item.webp_bytes).decode("ascii"),
+    })
+
+
 async def _auto_save_generated_history_item(context: WebSessionContext, item):
     if not context._coerce_bool(context.auto_save_state.get("auto_save", True)):
         return None
@@ -1684,6 +1931,17 @@ async def _auto_save_generated_history_item(context: WebSessionContext, item):
         return await asyncio.to_thread(context.save_history_item, item)
     except Exception as exc:
         return {"error": str(exc)}
+
+
+async def _stop_generation_for_history_limit(context, clients, stored) -> bool:
+    reason = getattr(stored, "history_limit_stop_reason", "")
+    if not reason:
+        return False
+    messages = await stop_all_generation_loops(context, clients)
+    messages.append(context._toast(reason, level="warning"))
+    for message in messages:
+        await broadcast_json(clients, message)
+    return True
 
 
 _COMFYUI_MODE_LABELS = {"eps": "EPS", "v_prediction": "V-Pred", "anima": "ANIMA"}
@@ -1762,10 +2020,7 @@ async def _broadcast_generation_error(
 
     model_unknown = isinstance(error, UnknownNaiModelError)
     if model_unknown:
-        stale = getattr(error, "model_key", "")
-        message = "모델을 다시 골라 주세요 - 저장된 모델을 알 수 없습니다"
-        if stale:
-            message = f"{message} ({stale})"
+        message = error.reselect_message
     params = getattr(request, "params", {}) or {}
     img2img_service = _img2img_lifecycle_service(context)
     img2img_failed = bool(
@@ -1799,6 +2054,74 @@ async def _broadcast_generation_error(
         await _broadcast_automation_state(context, clients)
         for extra_message in failure.get("messages", []):
             await broadcast_json(clients, extra_message)
+    await _broadcast_waiting_window_failure(clients, request, params, message)
+    await broadcast_json(clients, context.queue_state_payload())
+    if img2img_failed:
+        await _broadcast_img2img_generation_state(context, clients)
+
+
+async def _broadcast_generation_cancelled(
+    context: WebSessionContext,
+    clients: set[WebSocket],
+    request,
+    message: str,
+) -> None:
+    """사용자가 멈춘 로컬 생성 한 장의 마무리(core/local_generation_cancel.py). **실패가 아니다.**
+
+    - 오류 토스트 · ``generation_error`` 를 보내지 않는다. status 는 ``"cancelled"`` - 화면은 ``completed`` 가 아니면
+      다음 장을 예약하지 않고(Interactive · V5 Scene 의 lastGenerationOk) 생성 중 표시를 내린다(Generate 잠금이 풀린다).
+    - 자동 재시도 · Auto Gen 연속 일시 오류 수(_auto_gen_transient_streak)에 넣지 않는다.
+    - 스스로 다음 장을 부르는 것(Auto Gen · Storyteller · Automation · Sequence)이 있으면 **함께 멈춘다** - 멈춘 장 뒤로
+      다음 장이 곧바로 또 나가면 중단이 안 먹은 것처럼 보인다(stop_all_generation_loops: 루프 표식이 있는 대기 프레임만
+      걷는다). 사용자가 손수 쌓은 Generate 는 그대로 다음 차례로 간다.
+    - 결과를 기다리는 창(Enhance · 프리셋 · 시퀀스 · 캐릭터 에셋 · img2img)에는 실패와 같은 통로로 끝을 알린다 -
+      안 알리면 그 창이 잠긴 채 남는다(core/CLAUDE.md '새 특수 요청 타입' 규칙).
+    """
+    context.is_generating = False
+    _release_auto_gen_prefetch(context)
+    params = getattr(request, "params", {}) or {}
+    img2img_service = _img2img_lifecycle_service(context)
+    img2img_failed = bool(
+        img2img_service
+        and img2img_service.record_generation_failed(params, request.request_id, "Generation cancelled")
+    )
+    loops_stopped = _auto_gen_loop_engaged(context, request)
+    loop_messages = await stop_all_generation_loops(context, clients) if loops_stopped else []
+    print(f"[CANCEL] generation cancelled id={request.request_id[:8]} loops_stopped={loops_stopped}", flush=True)
+    # character_viewer_request_id: 멈춘 장이 캐릭터 퀵 패널 Find [생성] 이면 그 기다림을 푼다(app.js status - 결과 ·
+    # generation_error 가 안 온다). 필드만 더한다(새 WS 타입은 웹 스모크 계약을 깬다).
+    await broadcast_json(clients, {"type": "status", "is_generating": False, "message": "cancelled",
+                                  "v5_scene_run": str(params.get("v5_scene_run") or ""),
+                                  "character_viewer_request_id": str(params.get("character_viewer_request_id") or "")})
+    await _broadcast_waiting_window_failure(clients, request, params, message)
+    for extra_message in loop_messages:
+        await broadcast_json(clients, extra_message)
+    await broadcast_json(clients, context._toast(
+        f"{message} - 자동 생성도 멈췄습니다" if loops_stopped else message, level="info",
+    ))
+    await broadcast_json(clients, context.queue_state_payload())
+    if img2img_failed:
+        await _broadcast_img2img_generation_state(context, clients)
+
+
+async def _stop_loops_after_late_cancel(context: WebSessionContext, clients: set[WebSocket], request) -> None:
+    """중단이 받아들여졌지만 그 장이 먼저 끝났다 — 스스로 다음 장을 부르는 것(Auto Gen · Storyteller · Automation ·
+    Sequence)만 멈춘다. 끝난 그림은 정상 결과로 남고, 손수 쌓은 Generate 는 그대로 간다(_broadcast_generation_cancelled 와 같다)."""
+    if not _auto_gen_loop_engaged(context, request):
+        return
+    for extra_message in await stop_all_generation_loops(context, clients):
+        await broadcast_json(clients, extra_message)
+    print(f"[CANCEL] late cancel id={request.request_id[:8]} - image kept, loops stopped", flush=True)
+    await broadcast_json(clients, context._toast("이 장은 이미 끝났습니다 - 자동 생성을 멈췄습니다", level="info"))
+
+
+async def _broadcast_waiting_window_failure(
+    clients: set[WebSocket],
+    request,
+    params: dict,
+    message: str,
+) -> None:
+    """결과를 기다리던 창에 '이 요청은 끝났다(결과 없음)' 를 알린다 - 실패와 중단이 함께 쓴다."""
     if params.get("result_enhance_request"):
         await broadcast_json(clients, {
             "type": "result_enhance_state",
@@ -1843,9 +2166,13 @@ async def _broadcast_generation_error(
             "candidate": params.get("character_asset_candidate"),
             "message": message,
         })
-    await broadcast_json(clients, context.queue_state_payload())
-    if img2img_failed:
-        await _broadcast_img2img_generation_state(context, clients)
+    if params.get("preset_bench_request"):
+        await broadcast_json(clients, {
+            "type": "preset_bench_generation_error",
+            "requestId": str(params.get("preset_bench_request_id") or ""),
+            "candidate": params.get("preset_bench_candidate"),
+            "message": message,
+        })
 
 
 async def _save_artist_thumbnail(context: WebSessionContext, stored, params: dict) -> None:
@@ -1862,6 +2189,26 @@ async def _save_artist_thumbnail(context: WebSessionContext, stored, params: dic
     artist = str(params.get("artist_thumb_artist") or params.get("_remote_queue_label") or "").strip()
     image = getattr(getattr(stored, "item", None), "image", None)
     if not artist or image is None:
+        return
+    # 그룹 보기(벤치)의 결과는 **그 보기 칸**에만 남긴다 - 기본 썸네일(사용자 생성)을 덮으면
+    # '보기를 끄면 원래 그림' 이 깨진다. 표식도 따로 둔다: `artist_thumb_url` 을 채우면 탭이
+    # 격자 카드의 그림을 벤치 결과로 바꿔 버린다.
+    view_id = str(params.get("artist_thumb_view") or "").strip()
+    if view_id:
+        saved_view = None
+        try:
+            saved_view = await asyncio.to_thread(
+                artist_thumbnail_service(context).save_view_thumbnail, image, artist, view_id,
+            )
+        except Exception as exc:   # noqa: BLE001
+            print(f"[artist-thumb] view thumbnail save failed: {exc}", flush=True)
+        meta = stored.image_meta if isinstance(stored.image_meta, dict) else {}
+        meta.update({
+            "artist_thumb_saved": False,
+            "artist_thumb_url": "",
+            "artist_thumb_view": view_id,
+            "artist_thumb_view_url": str(saved_view.get("url") or "") if isinstance(saved_view, dict) else "",
+        })
         return
     # ⚠️ **모델(폴더) 단위로 저장한다**(사용자 지정). 프레임에 baking 된 모델을 먼저
     #    본다 - 생성이 끝난 뒤 사용자가 모델을 바꿨어도 이 그림은 그때 그 모델의 것이다.

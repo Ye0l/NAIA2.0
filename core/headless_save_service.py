@@ -58,12 +58,79 @@ SAVE_DIRECTORY_FILENAME_OPTIONS = [
 SAVE_DIRECTORY_CLASSIFICATION_OPTIONS = [
     {"value": "none", "label": "분류 없음"},
     {"value": "prompt_recognition", "label": "프롬프트 인식"},
+    # 사용자 요청 2026-11-18: 할당량 때문에 4.5 와 5 를 오가며 만든 그림을 모델별로 가른다.
+    # 모델 폴더는 NAI 그림만 만든다(ComfyUI · WebUI 는 나누지 않음 - 사용자 지정).
+    {"value": "model_type", "label": "모델 종류 (V5 · V4.5 …)"},
+    {"value": "model_type_prompt", "label": "모델 종류 → 프롬프트 인식"},
 ]
+# NAI 모델 계열 -> 저장 하위 폴더 이름. 계열은 nai_model_contract 의 spec.family 다.
+NAI_FAMILY_FOLDERS = {
+    "v5": "V5",
+    "v4.5": "V4.5",
+    "v4.0": "V4",
+    "v4": "V4",
+    "v3": "V3",
+}
 
 
 class HeadlessSaveService:
     def __init__(self, context: Any):
         self.context = context
+
+    def enforce_history_limit(self) -> tuple[list[Any], str]:
+        """Apply the live/restored policy at insertion, under pool -> commit -> store locks.
+
+        Never drop unsaved bytes if saving fails. Stop mode retains completed
+        results (including manual/in-flight results beyond the limit); the
+        generation runner stops loops before announcing completion.
+        """
+        context = self.context
+        state = context.auto_save_state
+        if not context._coerce_bool(state.get("history_limit_enabled", False)):
+            return [], ""
+        limit = context._coerce_int(state.get("max_history_length"), default=2000,
+                                    minimum=100, maximum=10000)
+        action = context._coerce_int(state.get("memory_action"), default=1, minimum=1, maximum=3)
+        store = context.result_store
+        with store.history_mutation():
+            if action == 3:
+                reason = (f"히스토리가 설정한 {limit}장에 도달하여 자동 생성을 중단했습니다."
+                          if store.history_total() >= limit else "")
+                return [], reason
+            evicted = []
+            while store.history_total() > limit:
+                oldest = store._items[-1]
+                if action == 1:
+                    try:
+                        context.save_history_item(oldest)
+                    except Exception as exc:
+                        return evicted, f"히스토리 자동 저장 실패: {exc}. 이미지를 유지하고 자동 생성을 중단했습니다."
+                # Only release the in-memory entry. Saved files stay on disk.
+                store.remove_item(oldest)
+                evicted.append(oldest)
+            return evicted, ""
+
+    def history_limit_notice(self) -> str:
+        """히스토리 큐 제한이 켜져 있을 때 **자동 생성 중에 무슨 일이 일어나는지** 한 줄. 꺼져 있으면 빈 글.
+
+        Auto Gen 을 켜는 순간에 보여 준다(사용자 지정 2026-10-06). 제한은 설정 창 안에 있고 한 번 켜 두면
+        잊기 쉬운데, 그 결과(멈춤 · 삭제)는 한참 뒤 자리를 비운 사이에 온다.
+        """
+        context = self.context
+        state = context.auto_save_state
+        if not context._coerce_bool(state.get("history_limit_enabled", False)):
+            return ""
+        limit = context._coerce_int(state.get("max_history_length"), default=2000, minimum=100, maximum=10000)
+        action = context._coerce_int(state.get("memory_action"), default=1, minimum=1, maximum=3)
+        total = context.result_store.history_total()
+        head = f"히스토리 큐 제한이 켜져 있습니다({limit}장 · 지금 {total}장)"
+        if action == 3:
+            if total >= limit:
+                return f"{head} — 이미 한도에 닿아 다음 한 장 뒤에 자동 생성이 멈춥니다."
+            return f"{head} — {limit}장에 도달하면 자동 생성이 멈춥니다."
+        if action == 2:
+            return f"{head} — {limit}장을 넘으면 오래된 그림부터 저장 없이 지웁니다."
+        return f"{head} — {limit}장을 넘으면 오래된 그림부터 저장한 뒤 히스토리에서 내립니다."
 
     def auto_save_state_payload(self) -> dict[str, Any]:
         context = self.context
@@ -326,13 +393,17 @@ class HeadlessSaveService:
                         "directory": str(directory)}
             if mode == "move":
                 shutil.move(str(src), str(target))
-                # 히스토리가 옛 경로를 가리키면 뷰어가 깨진다. 새 경로로 돌린다.
                 try:
-                    item.filepath = str(target)
+                    service = getattr(context, "_output_index_service", None)
+                    if service is not None:
+                        service.forget_paths([src])
                 except Exception:
                     pass
+                # 히스토리가 옛 경로를 가리키면 뷰어가 깨진다. 새 경로로 돌린다.
+                context.result_store.mark_saved(item, target)
             else:
                 shutil.copy2(str(src), str(target))
+            self._note_index_saved(target)
             self._remember_quicksave(item, target)
             return {"ok": True, "path": str(target), "mode": mode,
                     "directory": str(directory)}
@@ -350,21 +421,31 @@ class HeadlessSaveService:
         stem = Path(str(getattr(item, "filename", "") or "image")).stem or "image"
         target = directory / self.quicksave_filename(stem + extension)
         if save_as_webp:
-            target.write_bytes(item.webp_bytes)
+            from core.output_index.webp_exif import webp_bytes_for_disk
+
+            target.write_bytes(webp_bytes_for_disk(item))
         else:
             png_bytes, _ = result_images.history_item_png_payload(item, label=item.filename)
             target.write_bytes(png_bytes)
+        self._note_index_saved(target)
         self._remember_quicksave(item, target)
         return {"ok": True, "path": str(target), "mode": "write",
                 "directory": str(directory)}
 
-    @staticmethod
-    def _remember_quicksave(item: Any, target: Path) -> None:
+    def _note_index_saved(self, target: Path) -> None:
+        try:
+            from core.output_index.service import output_index_service
+            output_index_service(self.context).note_saved(target)
+        except Exception:
+            pass
+
+    def _remember_quicksave(self, item: Any, target: Path) -> None:
         """이 항목을 어디에 빠른 저장했는지 기억한다(중복 저장/재이동 방지)."""
         try:
             item.quicksave_path = str(target)
         except Exception:
             pass
+        self.context.result_store.remember_saved_path(item, target)
 
     def save_history_items(
         self,
@@ -492,17 +573,61 @@ class HeadlessSaveService:
         method = str(context.save_directory_state.get("classification_method") or "none")
         if method == "none":
             return None
-        rules = str(context.save_directory_state.get("classification_rules") or "")
-        # 분류는 켰지만 규칙이 비어/공백이면 분류하지 않는다(no-op). 안 그러면 빈 규칙에서
-        # classify가 "misc"를 돌려줘 모든 이미지가 misc/ 로 쏠리는 footgun이 된다(Codex MEDIUM).
-        # 규칙 없는 활성은 기존처럼 베이스 폴더에 저장.
-        if not rules.strip():
+        parts: list[str] = []
+        if method in {"model_type", "model_type_prompt"}:
+            # 모델을 모르는 그림(NAI 가 아닌 것 · 바깥에서 들여온 것)은 모델 폴더 없이 간다.
+            model_folder = self._item_model_folder(item)
+            if model_folder:
+                parts.append(model_folder)
+        if method in {"prompt_recognition", "model_type_prompt"}:
+            rules = str(context.save_directory_state.get("classification_rules") or "")
+            # 분류는 켰지만 규칙이 비어/공백이면 분류하지 않는다(no-op). 안 그러면 빈 규칙에서
+            # classify가 "misc"를 돌려줘 모든 이미지가 misc/ 로 쏠리는 footgun이 된다(Codex MEDIUM).
+            # 규칙 없는 활성은 기존처럼 베이스 폴더에 저장.
+            if rules.strip():
+                prompt_folder = image_classification.classify(
+                    self._item_classification_tags(item),
+                    "prompt_recognition",
+                    rules,
+                )
+                if prompt_folder:
+                    parts.append(prompt_folder)
+        return "/".join(parts) if parts else None
+
+    def _item_model_folder(self, item: Any) -> str | None:
+        """이 그림을 **만든** NAI 모델의 계열 폴더(V5 · V4.5 …). NAI 가 아니거나 모르면 None.
+
+        ⚠️ 지금 고른 모델이 아니라 그림에 남은 모델을 본다 - 4.5 로 만든 뒤 V5 로 바꾸고
+           일괄 저장해도 V4.5 로 가야 한다.
+        ⚠️ 인페인트 wire 이름(`nai-diffusion-5-full-inpainting`)도 같은 계열로 묶는다 -
+           `nai_key_from_exact_name` 이 정확히 아는 이름만 키로 바꾼다(부분 문자열 매칭 금지).
+        """
+        params = getattr(item, "generation_params", {}) or {}
+        if not isinstance(params, dict):
             return None
-        return image_classification.classify(
-            self._item_classification_tags(item),
-            method,
-            rules,
-        )
+        api_mode = str(params.get("api_mode") or "").strip().upper()
+        if api_mode and api_mode != "NAI":
+            return None
+        raw_model = str(params.get("model") or "").strip()
+        if not raw_model:
+            return None
+        from core.nai_model_contract import nai_key_from_exact_name, nai_model_badge
+
+        def family_of(key: str) -> str:
+            try:
+                return str(nai_model_badge(key, self.context).get("family") or "")
+            except Exception:
+                return ""
+
+        # 적힌 키 그대로 먼저 본다(내장 키 · 사용자 등록 키). 업데이트 전에 `NAID5.0F` 같은 옛 별칭 이름으로
+        # 등록한 사용자 모델이 있으면 생성도 그 모델로 갔다 - 별칭 번역을 먼저 하면 다른 계열 폴더로 간다(Codex 리뷰).
+        family = family_of(raw_model)
+        if not family:
+            # wire 이름(`nai-diffusion-5-full-inpainting`) · 옛 별칭 · 표시 라벨 -> 정확히 아는 이름만 키로 바꾼다.
+            exact = nai_key_from_exact_name(raw_model)
+            if exact:
+                family = family_of(exact)
+        return NAI_FAMILY_FOLDERS.get(family)
 
     @staticmethod
     def _item_classification_tags(item: Any) -> str:
@@ -545,10 +670,13 @@ class HeadlessSaveService:
         filename = self.next_save_filename(item, extension)
         target = self.unique_output_path(directory / filename)
         if save_as_webp:
-            target.write_bytes(item.webp_bytes)
+            from core.output_index.webp_exif import webp_bytes_for_disk
+
+            target.write_bytes(webp_bytes_for_disk(item))
         else:
             png_bytes, _ = result_images.history_item_png_payload(item, label=item.filename)
             target.write_bytes(png_bytes)
+        self._note_index_saved(target)
         context.result_store.mark_saved(item, target)
         context.save_remote_ui_state()
         return target

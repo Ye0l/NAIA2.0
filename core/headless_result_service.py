@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 import io
+import math
+import re
 from pathlib import Path
 import threading
 import uuid
@@ -14,7 +17,9 @@ from typing import Any, Optional
 from PIL import Image
 
 from core import result_image_payload_service as result_images
+from core import character_session_history as pool_history
 from core.event_stream_vibe import strip_event_stream_vibe_params
+from core.generation_request import strip_session_pool_controls
 
 
 HISTORY_ITEM_PREFIX = "__history_item__/"
@@ -69,6 +74,7 @@ class HeadlessStoredResult:
     # {from, to, from_workflow_type, to_workflow_type}. The caller commits the swap
     # to the UI flags + remote_params and shows a yellow warning toast.
     comfyui_mode_swap: Optional[dict[str, Any]] = None
+    history_limit_stop_reason: str = ""
 
 
 class HeadlessResultStore:
@@ -79,14 +85,18 @@ class HeadlessResultStore:
     # 없으면 훅은 조용히 아무것도 하지 않는다.
     _context = None
 
-    def __init__(self, max_items: int = 200):
-        self.max_items = max(1, int(max_items))
+    def __init__(self, max_items: int | None = None):
+        # Production retention is owned by Auto Save settings. An explicit cap
+        # remains available for standalone stores; None means no hidden cap.
+        self.max_items = max(1, int(max_items)) if max_items is not None else None
         self._items: list[HeadlessHistoryItem] = []
+        self._history_search_cache: dict[str, dict[str, Any]] = {}
         # _items 와 latest_* 는 항상 같은 것을 가리켜야 한다. 생성 워커(add_api_result),
         # 외부 이미지 삽입, 삭제, 히스토리 초기화가 서로 다른 스레드에서 들어오므로
         # **목록을 바꾸는 구간만** 직렬화한다(이미지 인코딩 같은 무거운 작업은 락 밖).
         # 재진입 가능해야 한다 — 변형 메서드가 서로를 부른다.
         self._mutation_lock = threading.RLock()
+        self._history_mutation_state = threading.local()
         # 히스토리를 비울 때마다 올라간다. 항목 추가와 브로드캐스트 사이에는 락이
         # 없으므로(브로드캐스트는 async I/O), 그 틈에 초기화가 끼면 방금 지운 항목이
         # 새-이미지 알림으로 되살아난다. 알림에 세대를 실어 보내면 프론트가 낡은
@@ -95,6 +105,32 @@ class HeadlessResultStore:
         self.latest_item: HeadlessHistoryItem | None = None
         self.latest_webp: bytes | None = None
         self.latest_metadata_payload: dict[str, Any] | None = None
+
+    @contextmanager
+    def history_mutation(self):
+        """Pool -> commit -> store, including reentrant save-before-evict calls.
+
+        Callers must not enter this guard while holding only _mutation_lock.
+        Standalone stores without a character service retain their original lock.
+        """
+        # SESSION_POOL_LOCK is deliberately non-reentrant. Nested retention,
+        # save and removal calls reuse only this thread's already-held guard.
+        if getattr(self._history_mutation_state, "active", False):
+            yield
+            return
+        character_service = getattr(self._context, "_character_service", None)
+        if character_service is None:
+            with self._mutation_lock:
+                yield
+            return
+        from core.character_settings import SESSION_POOL_LOCK
+
+        with SESSION_POOL_LOCK, character_service()._commit_lock, self._mutation_lock:
+            self._history_mutation_state.active = True
+            try:
+                yield
+            finally:
+                self._history_mutation_state.active = False
 
     def _attach_interactive_snapshot_thumb(self, request, image_bytes: bytes) -> None:
         """Interactive 에셋에 결과 썸네일을 붙인다(있을 때만).
@@ -132,6 +168,26 @@ class HeadlessResultStore:
         except Exception as exc:                     # 썸네일 실패가 생성을 막지 않는다
             print(f"[interactive-assets] thumb attach skipped: {exc}")
 
+    @staticmethod
+    def _resolve_executed_seed(api_result: dict[str, Any], params: dict[str, Any]) -> int | None:
+        """요청 시드가 -1(백엔드에 맡김)이었고 백엔드가 실제 시드를 알려 줬으면 params 에 적고 그 값을 돌려준다.
+
+        WEBUI 는 Seed Fix OFF 일 때 seed=-1 로 나가 실제 시드를 응답 info 로만 알려 준다
+        (api_service 가 `actual_seed` 로 꺼내 둔다). 요청 시드를 그대로 저장하면 메타데이터 보기 ·
+        히스토리 · 시드 고정 · Enhance 가 전부 -1 을 본다. NAI 는 처음부터 구체 시드라 해당 없다.
+        """
+        actual = api_result.get("actual_seed")
+        if isinstance(actual, bool) or not isinstance(actual, int) or actual < 0:
+            return None
+        try:
+            requested = int(params.get("seed", -1))
+        except (TypeError, ValueError):
+            requested = -1
+        if requested >= 0:
+            return None
+        params["seed"] = actual
+        return actual
+
     def add_api_result(self, api_result: dict[str, Any], request) -> HeadlessStoredResult:
         image = self._coerce_image(api_result)
         raw_bytes = self._coerce_raw_bytes(api_result, image)
@@ -151,6 +207,8 @@ class HeadlessResultStore:
         self._attach_interactive_snapshot_thumb(request, raw_bytes or webp_bytes)
         params = dict(getattr(request, "params", {}) or {})
         params.pop("credential", None)
+        strip_session_pool_controls(params)
+        executed_seed = self._resolve_executed_seed(api_result, params)
         # Storyteller Use Vibe: 스트림 발급 vibe는 휘발성 — 히스토리 메타/리플레이에
         # 남기지 않는다(마커로 그 1장만 정밀 제거, 일반 vibe refs는 리플레이 의미 보존).
         strip_event_stream_vibe_params(params)
@@ -182,12 +240,24 @@ class HeadlessResultStore:
                 value = executed.get(key)
                 if isinstance(value, list) and value:
                     params[key] = list(value)
+            # 세션 풀 줄 동작으로 만든 그림인지 - 이 그림의 파생 요청만 실행본 캐릭터로 묶는다
+            # (restore_executed_character_params). 리플레이 원본에 남은 값은 실행본 기준으로 재설정.
+            params.pop("_session_pool_executed", None)
+            if executed.get("_session_pool_executed"):
+                params["_session_pool_executed"] = True
+            # 레퍼런스 기록(우클릭 '레퍼런스 정보') - CR 모듈 칸 · ref: 호출. 그림 base64 는 없다.
+            for key in ("_executed_reference_slots", "ref_prompt_picks"):
+                params.pop(key, None)
+                value = executed.get(key)
+                if isinstance(value, list) and value:
+                    params[key] = [dict(entry) for entry in value if isinstance(entry, dict)]
         # WEBUI custom payload is a LIVE editor/session setting (remote_params), not a per-image
         # baked param. Never persist it into a stored result, so EVERY replay path (Result Enhance,
         # history replay/reopen, queue 'original', and any future one) injects the user's CURRENT
         # payload from remote_params instead of resurrecting a stale enabled/disabled state.
         params.pop("webui_custom_payload", None)
         params.pop("webui_custom_payload_enabled", None)
+        params.pop("webui_custom_payload_disabled", None)
         # NOTE: input image/mask bytes (image_bytes/mask_bytes/init_image_bytes/...) are KEPT here
         # on purpose. "큐 앞/뒤에 추가 → 원본 프롬프트 유지"(queue_mode='original') replays the stored
         # params directly, and APIService picks img2img/inpaint from those byte fields. Stripping them
@@ -240,6 +310,16 @@ class HeadlessResultStore:
                 or api_result.get("source_node_id")
             )
         )
+        item_api_metadata = dict(api_result.get("api_metadata", {}) or {})
+        # 이 장을 실제로 만든 엔진. 관리형(ANIMA) 표식은 실행본 params 에만 붙고 요청 원본(= 히스토리 params)은
+        # COMFYUI 로만 보인다 - 모드 문(core/generation_mode.py)이 읽게 이번 실행의 api_metadata 에 적는다.
+        # 아래 PNG 보강보다 먼저 만든다 - 보강한 저장본의 naia_api_metadata 에도 실려야 디스크 · 색인에서
+        # 읽어도 ANIMA 다(Codex 리뷰 2차 H1).
+        # params 에 적지 않는다: 리플레이 요청에 실려 다른 엔진의 그림에 ANIMA 가 박힌다.
+        executed_params = api_result.get("generation_params")
+        if isinstance(executed_params, dict) and (
+                executed_params.get("_anima_meta") or executed_params.get("_comfyui_workflow_mode") == "managed"):
+            item_api_metadata["generation_mode"] = "ANIMA"
         if is_comfyui_generation:
             from utils.comfyui_png_metadata import (
                 enrich_comfyui_png_bytes,
@@ -273,7 +353,7 @@ class HeadlessResultStore:
                         workflow_ui=api_result.get("workflow_ui") or params.get("_comfyui_workflow_ui"),
                         generation_params=params,
                         prompt_context=prompt_context,
-                        api_metadata=dict(api_result.get("api_metadata", {}) or {}) or {"backend": "COMFYUI"},
+                        api_metadata=item_api_metadata or {"backend": "COMFYUI"},
                     )
                     if raw_is_png:
                         raw_bytes = enriched_bytes              # PNG: in-place(원본도 PNG라 무손실)
@@ -291,25 +371,154 @@ class HeadlessResultStore:
             generation_params=params,
             prompt_context=prompt_context,
             source_row=getattr(request, "source_row", None),
-            api_metadata=dict(api_result.get("api_metadata", {}) or {}),
+            api_metadata=item_api_metadata,
             png_payload_override=comfyui_png_override,
         )
-        with self._mutation_lock:
+        with self.history_mutation():
             item.epoch = self._epoch
             self._items.insert(0, item)
-            evicted = self._items[self.max_items:]
-            del self._items[self.max_items:]
+            pool_history.record_result(self._context, item)
+            evicted = []
+            history_limit_stop_reason = ""
+            if self.max_items is not None:
+                evicted = self._items[self.max_items:]
+                del self._items[self.max_items:]
+                for removed in evicted:
+                    self._history_search_cache.pop(removed.history_id, None)
+                    pool_history.record_removed(self._context, removed.history_id)
+            elif self._context is not None:
+                evicted, history_limit_stop_reason = self._context._save_service().enforce_history_limit()
             image_meta = self._set_latest_item(item) or {}
             metadata_payload = self.latest_metadata_payload or {}
             # Build removal payloads AFTER eviction so their `total` reflects the capped count.
             evicted_payloads = [self.viewer_removed_payload(ev) for ev in evicted]
+        if executed_seed is not None:
+            # 화면이 시드 박스·좌하단 알약·고정 값을 이 시드로 맞추라는 신호. **새 결과 방송분에만** 싣는다 -
+            # 재접속·히스토리 열람 때 다시 만드는 메타(`_build_image_meta`)에 있으면 그때마다 시드 박스를 덮는다.
+            # ⚠️ 새 WS 메시지 타입이 아니라 image_meta 의 필드다(웹 스모크 계약이 타입 순서를 센다).
+            image_meta = {
+                **image_meta,
+                "executed_seed_sync": {
+                    "seed": executed_seed,
+                    # 그림 크기가 아니라 **요청 해상도**다(디스패치 경로와 같은 값). hires-fix 를 켜면
+                    # 그림은 이미 확대된 크기라, 그걸 고정하면 다음 장이 또 확대된다.
+                    "width": params.get("width"),
+                    "height": params.get("height"),
+                    "interactive_mode_request": bool(params.get("interactive_mode_request")),
+                },
+            }
         return HeadlessStoredResult(
             item=item,
             image_meta=image_meta,
             metadata_payload=metadata_payload,
             evicted_payloads=evicted_payloads,
             comfyui_metadata_injected=comfyui_metadata_injected,
+            history_limit_stop_reason=history_limit_stop_reason,
         )
+
+    @staticmethod
+    def _mix_prompt_artists(prompt: str) -> dict[str, list[float]]:
+        """쉼표 토큰의 NAI/SD 껍데기를 읽는다. NAI 묶음 가중치는 닫힐 때까지 유지한다."""
+        found: dict[str, list[float]] = {}
+        stack: list[float] = []
+        number = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
+        for raw in str(prompt or "").split(","):
+            token = raw.strip()
+            while head := re.match(rf"^({number})::\s*", token):
+                stack.append(float(head[1]))
+                token = token[head.end():]
+            weight = math.prod(stack)
+            while token.endswith("::"):
+                token = token[:-2].rstrip()
+                if stack:
+                    stack.pop()
+            sd = re.fullmatch(rf"\((.*):\s*({number})\)", token)
+            if sd:
+                token, weight = sd[1].strip(), float(sd[2]) * weight
+            name = " ".join(token.split()).casefold()
+            if name.startswith("artist:"):
+                name = name[7:].strip()
+            if name:
+                found.setdefault(name, []).append(round(weight, 2))
+        return found
+
+    def mix_candidates(self, artists: Any, limit: Any = 24) -> list[dict]:
+        if not isinstance(artists, list):
+            raise ValueError("artists list is required")
+        wanted: dict[str, list[float]] = {}
+        for row in artists[:400]:
+            if not isinstance(row, dict) or row.get("enabled") is False:
+                continue
+            name = " ".join(str(row.get("artist") or "").split()).casefold()
+            if name.startswith("artist:"):
+                name = name[7:].strip()
+            if not name:
+                continue
+            weight = float(row.get("weight", 1))
+            if not math.isfinite(weight):
+                raise ValueError("artist weight must be finite")
+            wanted.setdefault(name, []).append(round(weight, 2))
+        if not wanted:
+            return []
+        count = max(1, min(24, int(limit)))
+        with self._mutation_lock:
+            items = list(self._items)
+        candidates = []
+        for item in items:
+            found = self._mix_prompt_artists(item.generation_params.get("input", ""))
+            if not all(name in found for name in wanted):
+                continue
+            exact = True
+            for name, weights in wanted.items():
+                available = list(found[name])
+                for weight in weights:
+                    if weight in available:
+                        available.remove(weight)
+                    else:
+                        exact = False
+            candidates.append({"history_id": item.history_id,
+                               "thumb_url": f"/api/history/thumb/{item.history_id}",
+                               "exact_weights": exact, "created_at": item.created_at.isoformat()})
+        candidates.sort(key=lambda row: (row["exact_weights"], row["created_at"]), reverse=True)
+        return candidates[:count]
+
+    def lora_candidates(self, name: Any, limit: Any = None) -> list[dict]:
+        """LoRA 창 PNG 칸의 [히스토리] 후보 - 그 LoRA 를 켜고 만든 그림이 앞, 그다음 다른 그림(각각 새것부터).
+
+        켰는지는 생성이 큐에 들어갈 때 요청에 박힌 체인(`_anima_lora_chain`)으로 본다 - 지금 창의 체인이 아니다.
+        프롬프트의 lora:예약어(09-30)로 켠 것은 엔진이 실제로 쓴 목록(`_anima_meta.loras`)에 있다.
+        """
+        name = str(name or "").strip()
+        with self._mutation_lock:
+            items = list(self._items)
+        rows = []
+        for item in items:
+            params = item.generation_params or {}
+            chain = params.get("_anima_lora_chain")
+            applied = (params.get("_anima_meta") or {}).get("loras") if isinstance(params.get("_anima_meta"), dict) else None
+            used = bool(name) and (isinstance(chain, list) and any(
+                isinstance(entry, dict) and entry.get("name") == name and entry.get("enabled", True) is not False
+                for entry in chain) or isinstance(applied, list) and any(
+                isinstance(entry, dict) and entry.get("name") == name for entry in applied))
+            rows.append({"history_id": item.history_id, "thumb_url": f"/api/history/thumb/{item.history_id}",
+                         "zoom_url": f"/api/history/thumb/{item.history_id}?size=640", "used": used,
+                         "created_at": item.created_at.isoformat()})
+        rows.sort(key=lambda row: row["used"], reverse=True)   # 안정 정렬 - 각 무리 안은 새것부터 그대로
+        # 기본은 전부 - 36장에서 자르면 이 LoRA 로 만든 그림이 많을 때 '다른 그림' 이 통째로 사라졌다(Codex 09-30).
+        # 세션 히스토리가 곧 상한(max_items)이다.
+        return rows if limit is None else rows[:max(1, int(limit))]
+
+    def webui_lora_candidates(self, name: str) -> list[dict]:
+        prefix = f"<lora:{name}:".casefold()
+        with self._mutation_lock:
+            items = list(self._items)
+        rows = []
+        for item in items:
+            url = f"/api/history/thumb/{item.history_id}"
+            prompt = str(item.generation_params.get("input") or "")
+            rows.append({"history_id": item.history_id, "thumb_url": url, "zoom_url": url + "?size=640",
+                         "used": prefix in prompt.casefold()})
+        return sorted(rows, key=lambda row: row["used"], reverse=True)
 
     def get_item(self, history_id: str) -> HeadlessHistoryItem | None:
         history_id = str(history_id or "")
@@ -361,19 +570,32 @@ class HeadlessResultStore:
         return len(self.unsaved_items())
 
     def mark_saved(self, item: HeadlessHistoryItem, filepath: str | Path) -> None:
-        item.filepath = str(filepath)
+        with self.history_mutation():
+            item.filepath = str(filepath)
+            pool_history.record_saved(self._context, item, filepath)
 
-    def remove_item(self, item_or_history_id: HeadlessHistoryItem | str) -> HeadlessHistoryItem | None:
+    def remember_saved_path(self, item: HeadlessHistoryItem, filepath: str | Path) -> None:
+        # Copy/export leaves Auto Save's unsaved count untouched. A saved
+        # original remains authoritative; only memory-only images need the copy.
+        with self.history_mutation():
+            original = str(getattr(item, "filepath", "") or "")
+            target = original if original and Path(original).is_file() else filepath
+            pool_history.record_saved(self._context, item, target)
+
+    def remove_item(self, item_or_history_id: HeadlessHistoryItem | str,
+                    *, deleted: bool = False) -> HeadlessHistoryItem | None:
         history_id = (
             item_or_history_id.history_id
             if isinstance(item_or_history_id, HeadlessHistoryItem)
             else str(item_or_history_id or "")
         )
-        with self._mutation_lock:
+        with self.history_mutation():
+            pool_history.record_removed(self._context, history_id, deleted=deleted)
             for index, item in enumerate(self._items):
                 if item.history_id != history_id:
                     continue
                 removed = self._items.pop(index)
+                self._history_search_cache.pop(history_id, None)
                 if self.latest_item and self.latest_item.history_id == history_id:
                     self._set_latest_item(self._items[0] if self._items else None)
                 return removed
@@ -382,10 +604,13 @@ class HeadlessResultStore:
     def clear_history(self) -> dict[str, int]:
         """메모리 히스토리를 통째로 비운다(Ctrl+S/자동저장으로 이미 디스크에
         내려간 파일은 건드리지 않는다 — 사라지는 것은 미저장분뿐이다)."""
-        with self._mutation_lock:
+        with self.history_mutation():
             total = len(self._items)
             unsaved = self.unsaved_history_count()
+            for item in self._items:
+                pool_history.record_removed(self._context, item.history_id, deleted=True)
             self._items.clear()
+            self._history_search_cache.clear()
             self._set_latest_item(None)
             self._epoch += 1
             epoch = self._epoch
@@ -419,9 +644,15 @@ class HeadlessResultStore:
 
     def history_summary(self, item: HeadlessHistoryItem, index: int = 0) -> dict[str, Any]:
         mtime = item.created_at.timestamp()
+        # 그림의 크기. 화면이 썸네일 칸의 **자리를 미리** 잡는 데 쓴다 - 자리가 없으면 아직 안 불러온 썸네일은
+        # 높이가 0 이라 수백 장이 전부 '화면 안' 으로 읽히고, 접어 둔 히스토리를 펼치는 순간 한꺼번에 불러온다
+        # (히스토리가 200장에서 잘리지 않게 되면서 1천 장 단위가 됐다 - 사용자 지적 2026-10-06).
+        width, height = (getattr(item.image, "size", None) or (0, 0))[:2]
         return {
             "rel_path": item.rel_path,
             "history_id": item.history_id,
+            "width": int(width or 0),
+            "height": int(height or 0),
             "filename": item.filename,
             "file_path": item.filepath,
             "source": "file" if item.filepath else "memory",
@@ -433,7 +664,113 @@ class HeadlessResultStore:
             "image_url": f"/api/history/image/{item.history_id}",
             "metadata_url": f"/api/history/meta/{item.history_id}",
             **self._history_pipeline_ids(item),
+            **self._history_linked_artist(item),
         }
+
+    def history_snapshot(self) -> list[HeadlessHistoryItem]:
+        with self._mutation_lock:
+            return list(self._items)
+
+    @classmethod
+    def _history_search_data(cls, item: HeadlessHistoryItem) -> dict[str, Any]:
+        # 그림 하나의 메타가 깨져 있어도 찾기 전체가 500 이 되지 않게 - 그 그림은 태그 없이 남는다.
+        try:
+            return cls._history_search_data_unsafe(item)
+        except Exception:
+            return {"tags": frozenset(), "prompt": "", "text": "", "seed": None, "model": None, "api_mode": None}
+
+    @staticmethod
+    def _history_search_data_unsafe(item: HeadlessHistoryItem) -> dict[str, Any]:
+        from core.output_index.tags import prompt_tags
+        from utils.image_info import character_prompts_from_embedded
+
+        meta = result_images.history_item_meta_payload(item, include_full=True)
+        params = item.generation_params if isinstance(item.generation_params, dict) else {}
+        context = item.prompt_context if isinstance(item.prompt_context, dict) else {}
+        characters, negatives = [], []
+        for values in (meta.get("characters"), context.get("character_prompts"),
+                       params.get("_executed_characters"), params.get("character_prompts")):
+            for value in values if isinstance(values, list) else []:
+                if isinstance(value, str):
+                    characters.append(value)
+                elif isinstance(value, dict):
+                    characters.append(str(value.get("prompt") or value.get("char_caption") or ""))
+                    negatives.append(str(value.get("uc") or value.get("negative_prompt") or ""))
+        for source in (params, meta.get("raw", {}).get("extracted_metadata", {})):
+            for slot in character_prompts_from_embedded(source):
+                characters.append(slot["prompt"])
+                negatives.append(slot["uc"])
+        negatives.extend(v for v in params.get("_executed_characters_uc", []) if isinstance(v, str))
+        prompt = meta.get("prompt", "")
+        summary = meta.get("summary", {})
+        return {"tags": frozenset(prompt_tags(prompt, characters)), "prompt": prompt,
+                "text": "\n".join([prompt, meta.get("negative", ""), *characters, *negatives]).casefold(),
+                "seed": params.get("seed", summary.get("seed")),
+                "model": params.get("model", summary.get("model")),
+                "api_mode": params.get("api_mode") or (item.api_metadata or {}).get("source")}
+
+    def _history_search_snapshot(self):
+        with self._mutation_lock:
+            items = list(self._items)
+            cached = dict(self._history_search_cache)
+            unsaved = self.unsaved_history_count()
+        data = {item.history_id: cached.get(item.history_id) or self._history_search_data(item)
+                for item in items}
+        with self._mutation_lock:
+            live = {item.history_id for item in self._items}
+            self._history_search_cache.update({key: value for key, value in data.items() if key in live})
+        return items, data, unsaved
+
+    @staticmethod
+    def _history_conditions(data, include, exclude):
+        from core.output_index.tags import normalize_tag
+
+        vocabulary = set().union(*(value["tags"] for value in data.values()))
+        matched, positive, negative = set(), [], []
+        for chips, groups in ((include, positive), (exclude, negative)):
+            for chip in chips:
+                exact = chip.startswith("*")
+                text = normalize_tag(chip[1:] if exact else chip)
+                names = {text} & vocabulary if exact else {tag for tag in vocabulary if text in tag}
+                groups.append(names)
+                if not exact:
+                    matched.update(names)
+        keep = {key for key, value in data.items()
+                if all(value["tags"] & names for names in positive)
+                and not any(value["tags"] & names for names in negative)}
+        return keep, sorted(matched)
+
+    def history_query(self, *, include=(), exclude=(), text="", sort="mtime_desc", offset=0, limit=80):
+        items, data, unsaved = self._history_search_snapshot()
+        keep, matched = self._history_conditions(data, include, exclude)
+        selected = [(index, item) for index, item in enumerate(items)
+                    if item.history_id in keep and text.casefold() in data[item.history_id]["text"]]
+        if sort == "mtime_asc":
+            selected.reverse()
+        result = []
+        for index, item in selected[offset:offset + limit]:
+            entry = data[item.history_id]
+            summary = {**self.history_summary(item, index), "prompt": entry["prompt"][:300],
+                       "seed": entry["seed"], "model": entry["model"], "saved": bool(item.filepath)}
+            if entry["api_mode"]:
+                summary["api_mode"] = entry["api_mode"]
+            result.append(summary)
+        return {"count": len(selected), "total": len(items), "unsaved": unsaved,
+                "matched": matched[:200], "matched_total": len(matched), "items": result}
+
+    def history_suggest(self, q="", limit=20, include=(), exclude=()):
+        from collections import Counter
+
+        _, data, _ = self._history_search_snapshot()
+        keep, _ = self._history_conditions(data, include, exclude)
+        counts, conditions = Counter(), Counter()
+        for key, value in data.items():
+            tags = [tag for tag in value["tags"] if q.casefold() in tag]
+            counts.update(tags)
+            if key in keep:
+                conditions.update(tags)
+        tags = sorted(counts, key=lambda tag: (-conditions[tag], tag))[:limit]
+        return {"items": [{"tag": tag, "count": counts[tag], "condition_count": conditions[tag]} for tag in tags]}
 
     def history_list(self, page: int = 0, per_page: int = 30) -> dict[str, Any]:
         page = max(0, int(page or 0))
@@ -488,6 +825,7 @@ class HeadlessResultStore:
             metadata_json_safe=json_safe_generation_params,
         )
         payload.update(self._history_pipeline_ids(item))
+        payload.update(self._history_linked_artist(item))
         return payload
 
     def viewer_new_image_payload(self, item: HeadlessHistoryItem) -> dict[str, Any]:
@@ -525,6 +863,7 @@ class HeadlessResultStore:
             "remote_queue_source": str(params.get("_remote_queue_source") or ""),
             "prompt_run_id": str(params.get("prompt_run_id") or ""),
             "generation_request_id": str(params.get("generation_request_id") or ""),
+            **self._history_linked_artist(item),
         }
         for key, value in params.items():
             if str(key).startswith("artist_thumb_"):
@@ -533,9 +872,9 @@ class HeadlessResultStore:
                 payload[key] = value
             elif str(key).startswith("remote_preset_"):
                 payload[key] = value
-            elif str(key).startswith("character_asset_"):
+            elif str(key).startswith(("character_asset_", "preset_bench_")):
                 payload[key] = value
-        if payload.get("character_asset_request"):
+        if payload.get("character_asset_request") or payload.get("preset_bench_request"):
             payload["history_id"] = str(getattr(item, "history_id", "") or "")
         if payload.get("artist_thumb_request") and not payload.get("artist_thumb_artist"):
             payload["artist_thumb_artist"] = str(params.get("_remote_queue_label") or "")
@@ -547,7 +886,20 @@ class HeadlessResultStore:
         return {
             "prompt_run_id": str(params.get("prompt_run_id") or ""),
             "generation_request_id": str(params.get("generation_request_id") or ""),
+            # Sequence 로 만든 그림의 이야기 번호 - 화면이 히스토리에서 고른 그림의 이야기를 Sequence 칸에 띄운다
+            # (사용자 2026-10-18 · 히스토리가 메모리에 있는 이번 서버 세션만).
+            "sequence_group_id": str(params.get("sequence_preset_group_id") or ""),
         }
+
+    @staticmethod
+    def _history_linked_artist(item: HeadlessHistoryItem) -> dict[str, Any]:
+        """[메인 랜덤 버튼 연결] 이 이 그림에 붙인 작가 - 결과 화면의 작가 패널이 **보이는 그림의** 작가를 다룬다.
+        붙인 작가가 없으면 빈 dict(키 없음)."""
+        params = item.generation_params if isinstance(item.generation_params, dict) else {}
+        linked = params.get("_linked_artist")
+        if not isinstance(linked, dict) or not str(linked.get("artist") or "").strip():
+            return {}
+        return {"linked_artist": {"artist": str(linked["artist"]), "weight": linked.get("weight")}}
 
     def _build_metadata_payload(self, item: HeadlessHistoryItem, image_meta: dict[str, Any]) -> dict[str, Any]:
         summary = {
@@ -576,38 +928,35 @@ class HeadlessResultStore:
             "api_metadata": item.api_metadata,
             "image_meta": image_meta,
         }
-        # External images (imported into history) have no naia_* params; recover
-        # prompt/params from the embedded PNG metadata so the viewer is not limited
-        # to in-session generations. Only runs when there is no in-app prompt, so
-        # normal generated results never pay the extraction cost.
-        if not summary["prompt"]:
-            from utils.image_info import extract_embedded_metadata
+        mode, extracted = result_images.history_generation_metadata(item, need_prompt=not summary["prompt"])
+        if extracted:
+            raw["extracted_metadata"] = extracted
+            summary["prompt"] = summary["prompt"] or str(extracted.get("prompt") or "")
+            summary["negative"] = summary["negative"] or str(
+                extracted.get("negative") or extracted.get("uc") or ""
+            )
+            ext_params = extracted.get("parameters") if isinstance(extracted.get("parameters"), dict) else {}
+            for key in ("seed", "steps", "sampler", "cfg_scale", "scale", "model"):
+                if summary.get(key) in ("", None):
+                    value = extracted.get(key)
+                    if value in ("", None):
+                        value = ext_params.get(key)
+                    if value not in ("", None):
+                        summary[key] = value
 
-            extracted = extract_embedded_metadata(getattr(item, "raw_bytes", None))
-            if extracted:
-                raw["extracted_metadata"] = extracted
-                summary["prompt"] = summary["prompt"] or str(extracted.get("prompt") or "")
-                summary["negative"] = summary["negative"] or str(
-                    extracted.get("negative") or extracted.get("uc") or ""
-                )
-                ext_params = extracted.get("parameters") if isinstance(extracted.get("parameters"), dict) else {}
-                for key in ("seed", "steps", "sampler", "cfg_scale", "scale", "model"):
-                    if summary.get(key) in ("", None):
-                        value = extracted.get(key)
-                        if value in ("", None):
-                            value = ext_params.get(key)
-                        if value not in ("", None):
-                            summary[key] = value
         # img2img/inpaint params는 리플레이용 원시 bytes(image_bytes/mask_bytes)를
         # 보존한다(add_api_result NOTE) — 응답 경계에서 자리표시자로 치환하지 않으면
         # FastAPI의 strict UTF-8 bytes 디코드가 /api/result/metadata를 500으로 만든다.
         # 저장본(item.generation_params)은 사본 변환이라 영향 없다.
         from utils.image_info import json_safe_generation_params
 
+        summary = {key: value for key, value in summary.items() if value not in ("", None)}
+        summary["generation_mode"] = mode
         return {
             "source": "current",
             "label": "Current Result",
-            "summary": {key: value for key, value in summary.items() if value not in ("", None)},
+            "generation_mode": mode,
+            "summary": summary,
             "raw": json_safe_generation_params(raw),
             "has_metadata": True,
         }

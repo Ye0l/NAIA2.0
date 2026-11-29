@@ -213,19 +213,21 @@ export function createImageModulePanels({
     return new FileCtor([blob], filename, {type: blob.type || 'image/png'});
   }
 
-  async function pasteImage(moduleId) {
+  async function pasteImage(moduleId, options = {}) {
     try {
       const blob = await readClipboardImageBlob();
-      uploadImage(moduleId, fileFromClipboardBlob(blob, 'clipboard.png'));
+      uploadImage(moduleId, fileFromClipboardBlob(blob, 'clipboard.png'), options);
     } catch (error) {
       console.error('Image clipboard paste failed', error);
       showToast(error.message || 'Clipboard access denied', 'error');
     }
   }
 
-  function uploadImage(moduleId, file) {
+  // `quiet` = 모듈 팝업 밖(REF & VIBE 창)에서 부른다 - 'Uploading...' 표시를 팝업 본문에 붙이지 않는다
+  //  (닫힌 팝업에 붙으면 다음에 그 본문을 다시 그릴 때까지 쌓인다).
+  function uploadImage(moduleId, file, options = {}) {
     if (!file || !file.type.startsWith('image/')) return;
-    const body = document.getElementById('modulePopupBody') || moduleBody;
+    const body = options.quiet ? null : (document.getElementById('modulePopupBody') || moduleBody);
     if (body) {
       const indicator = document.createElement('div');
       indicator.className = 'mod-upload-indicator';
@@ -559,10 +561,24 @@ export function createImageModulePanels({
     };
   }
 
+  // V5 Precise Reference(2026-11-25) - 유형 6종(옷 유형은 V5 만) · Strength 상한 = 모델.
+  function crMax(profile) { return Math.max(1, Number(profile?.strength_max) || 1); }
+  function crTypeOptions(current, profile) {
+    const outfit = !!profile?.outfit;
+    const list = [['character&style', 'Char & Style'], ['character', 'Character'], ['style', 'Style']];
+    if (outfit) {
+      list.splice(1, 0, ['character&style_anyoutfit', 'Char & Style (아무 옷)']);
+      list.splice(3, 0, ['character_mainoutfit', 'Character (같은 옷)']);
+      list.push(['costume', 'Outfit']);
+    }
+    if (!list.some(([value]) => value === current)) list.push([current, `${current} (V5 전용)`]);
+    return list.map(([value, label]) => `<option value="${escHtml(value)}"${value === current ? ' selected' : ''}>${escHtml(label)}</option>`).join('');
+  }
+
   function renderCharacterReference(message) {
     if (!message.is_naid45) {
-      // V5 도 여기로 온다 - 스키마엔 필드가 있으나 라이브 미검증이라 계약에서 껐다.
-      moduleBody.innerHTML = '<div class="mod-notice">Character Reference는 NAID4.5 모델에서만 사용할 수 있습니다</div>';
+      // V4.0 · V3 이 여기로 온다(V5 는 2026-11-19 부터 4.5F 사양으로 쓴다 - 계약 supports_character_reference).
+      moduleBody.innerHTML = '<div class="mod-notice">Character Reference는 NAID4.5 · V5 모델에서만 사용할 수 있습니다</div>';
       return;
     }
     const frames = (message.frames || []).map((frame, index) => `
@@ -578,19 +594,17 @@ export function createImageModulePanels({
             </label>
             <select class="mod-select-sm"
               onchange="setModuleParam('character_reference','ref_type_${index}',this.value)">
-              <option value="character&style" ${frame.reference_type==='character&style'?'selected':''}>Char & Style</option>
-              <option value="character" ${frame.reference_type==='character'?'selected':''}>Character</option>
-              <option value="style" ${frame.reference_type==='style'?'selected':''}>Style</option>
+              ${crTypeOptions(frame.reference_type, message.cr_profile)}
             </select>
             <button class="mod-btn-sm mod-btn-danger" onclick="setModuleParam('character_reference','remove_frame_${index}','')">Remove</button>
           </div>
           <div class="mod-slider-row">
             <span class="mod-slider-label">Strength</span>
-            <input type="range" min="0" max="20" step="1" value="${Math.round(frame.strength*20)}"
+            <input type="range" min="0" max="${Math.round(crMax(message.cr_profile)*20)}" step="1" value="${Math.round(Math.min(crMax(message.cr_profile), frame.strength)*20)}"
               oninput="this.nextElementSibling.textContent=(this.value/20).toFixed(2);onModSlider('character_reference','strength_${index}',(this.value/20).toFixed(2))">
-            <span class="mod-slider-value">${frame.strength.toFixed(2)}</span>
+            <span class="mod-slider-value">${Math.min(crMax(message.cr_profile), frame.strength).toFixed(2)}</span>
           </div>
-          <div class="mod-slider-row">
+          <div class="mod-slider-row"${message.cr_profile && !message.cr_profile.fidelity ? ' hidden' : ''}>
             <span class="mod-slider-label">Fidelity</span>
             <input type="range" min="0" max="20" step="1" value="${Math.round(frame.fidelity*20)}"
               oninput="this.nextElementSibling.textContent=(this.value/20).toFixed(2);onModSlider('character_reference','fidelity_${index}',(this.value/20).toFixed(2))">

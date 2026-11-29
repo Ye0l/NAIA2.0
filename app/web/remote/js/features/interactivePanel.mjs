@@ -19,7 +19,7 @@ import {
   OBJ_SECTIONS, ANI_SECTIONS, FX_SECTIONS,
   CLOTH_COMBO, CLOTH_COMBO_REV, COLOR_SWATCH, AXIS_COLOR_TAGS, ADULT_SECTIONS, GLOSS_TAGS,
   VIEW_SECTIONS, META_SECTIONS, VIEW_GLOBAL_TAGS, GAZE_TARGETS,
-} from './interactiveAxes.mjs?v=20260804-ax138';
+} from './interactiveAxes.mjs?v=20260913-gap3385';
 
 // 구도(meta)는 실제 구도 태그와 보조 효과가 섞여 있어(Codex 조사) 두 섹션으로 나눈다.
 // '구도'=PRIMARY subgroup 만, '효과'=나머지. 두 슬롯 모두 meta 축이라 프롬프트엔 함께 나간다.
@@ -325,9 +325,13 @@ function defaultFieldsFor(slotKey) {
 }
 
 const MAX_CHIPS = 6;
-// NAI char_captions 상한. core/generation_request.py NAICharacterData 가 5 초과를 거부하므로
-// 슬롯도 5 로 맞춘다(6 을 허용하면 생성 시 조용히 하나가 드롭된다).
-const MAX_NAI_CHARACTERS = 5;
+// NAI char_captions 상한. **V5 에서 NAI 가 개수 제한을 풀었다**(사용자 지정 2026-09-01).
+//
+// ⚠️  의 NAICharacterData 와 **같은 값이어야 한다.** 거기서
+//    던지는 예외를 호출부가 삼켜  이 되므로, 프론트만 올리면
+//    캐릭터가 하나 드롭되는 것이 아니라 **통째로 사라진 채** 생성된다(실측).
+//    (옛 주석은 "조용히 하나가 드롭된다" 라고 적혀 있었는데 사실이 아니었다.)
+const MAX_NAI_CHARACTERS = 25;
 
 export function createInteractivePanel({
   document,
@@ -1494,7 +1498,12 @@ export function createInteractivePanel({
 
   // 팝업의 CSS 기본 top. 버튼 줄은 여기에 깔고 팝업을 그 아래로 내린다.
   const PANEL_TOP = 46;
-  const PANEL_LEFT = 494;   // .ia-panel 의 CSS 기본 left
+  // .ia-panel 의 CSS 기본 left = 왼쪽 칸 끝 + 14. 왼쪽 칸 폭이 화면에 따라 줄어서(--left-col,
+  // 2026-11-06) 고정 494 가 아니라 그때그때 잰다. 넓은 PC 에서는 494 그대로다.
+  const panelLeft = () => {
+    const rect = document.querySelector('.control-panel')?.getBoundingClientRect();
+    return rect && rect.width ? Math.round(rect.right) + 14 : 494;
+  };
   // 팝업 가로. **CSS 가 아니라 여기가 실제로 정한다** — positionPopup/
   // positionPresetPanel 이 인라인 width 를 넣으므로 style.css 의 width 는 초기값일
   // 뿐이다(CSS 만 380 으로 줄였더니 화면은 560 그대로였다).
@@ -2248,7 +2257,7 @@ export function createInteractivePanel({
     // 컬럼 여백을 파고든다(실측: 컬럼 바깥 끝 480). `.ia-panel` 의 CSS 기본
     // left(494)가 이미 그 여백을 감안한 값이라 하한으로 쓴다.
     const box = blocksMount.getBoundingClientRect();
-    const left = Math.max(Math.round(box.right + 12), PANEL_LEFT);
+    const left = Math.max(Math.round(box.right + 12), panelLeft());
     host.style.left = left + 'px';
     host.style.top = PANEL_TOP + 'px';
     // 오른쪽 끝은 **히스토리 레일 앞**까지다. 예전에는 `window.innerWidth` 에서
@@ -4409,7 +4418,7 @@ export function createInteractivePanel({
     }
     const W = Math.min(PANEL_W, vw - 32);
     const host = blocksMount.getBoundingClientRect();
-    let left = Math.max(host.right + 12, PANEL_LEFT);
+    let left = Math.max(host.right + 12, panelLeft());
     if (left + W > vw - 12) left = Math.max(12, vw - 12 - W);
     presetPanel.style.width = W + 'px';
     presetPanel.style.left = left + 'px';
@@ -6420,7 +6429,7 @@ export function createInteractivePanel({
     // 오른쪽 반투명 패널이 받으므로 역시 좁다(사용자 결정 2026-08-17).
     const wide = !!openThumbAxis;
     const host = blocksMount.getBoundingClientRect();
-    let left = Math.max(host.right + 12, PANEL_LEFT);
+    let left = Math.max(host.right + 12, panelLeft());
     let W = Math.min(wide ? PANEL_W : PANEL_W_IDLE, vw - 32);
     // ⚠️ **잴 수 없으면 넓히기'만' 건너뛴다.** 다른 탭(Metadata·Studio…)이 떠 있으면
     // 결과 판이 `display:none` 이라 뷰어 폭이 0 이다. 그 0 으로 `spare` 를 구하면 항상

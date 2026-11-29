@@ -40,6 +40,22 @@ class NaiModelSpec:
     selectable: bool = True
     api_parameter_overrides: Mapping[str, Any] = field(default_factory=dict)
     api_parameter_removals: tuple[str, ...] = ()
+    # **서버가 고정하는** 생성 파라미터(NAIA 의 파라미터 키 -> 값). 비어 있으면 고정 없음.
+    #
+    # V5 Full Medium 이 그렇다(라이브 실측 2026-10-09, 같은 시드 픽셀 대조):
+    # steps · sampler · cfg_rescale 은 무엇을 보내도 서버가 14 / k_euler_ancestral / 0 으로
+    # **고쳐서** 메타데이터에 적고, scheduler 는 보낸 이름을 적기만 하고 그림은 같다.
+    # 그림을 바꾸는 것은 CFG scale · 시드 · 해상도뿐이었다.
+    # 화면은 이 칸들을 잠그고, 생성 · 비용 판정은 저장된 값 대신 이 값을 쓴다
+    # (`apply_nai_fixed_params`) - 저장된 사용자 값은 건드리지 않는다.
+    fixed_params: Mapping[str, Any] = field(default_factory=dict)
+    # 네거티브 프롬프트를 그림에 반영하는가. Medium 은 안 한다 - 메인 · 캐릭터 네거티브를
+    # 비우거나 필드를 통째로 빼도 같은 시드에서 픽셀이 같았다(실측 2026-10-09).
+    supports_negative_prompt: bool = True
+    # 모델 고르는 칸에 키 대신 보일 이름. 비면 키를 그대로 쓴다.
+    # 키는 대문자 · 짧은 식별자라(`NAID5FM`) 사람이 읽기엔 뜻이 안 보일 때가 있다 - 그때만 준다.
+    # ⚠️ 표시 전용이다. 저장 · 전송 · 메타데이터 되찾기는 전부 키로 한다.
+    option_label: str = ""
 
     @property
     def uses_v4_payload(self) -> bool:
@@ -65,9 +81,15 @@ class NaiModelSpec:
     def supports_character_reference(self) -> bool:
         """Character Reference 를 쓸 수 있는 모델인가.
 
-        ⚠️ V5 는 뺀다 - 위 `supports_vibe` 와 같은 이유(스키마엔 있으나 라이브 미검증).
+        V4.5 와 V5(Curated · Full) 다. **V5 Full Medium 은 못 쓴다**(NAI 웹 2026-11-25 출시 사양).
+        - 모델마다 갈라진 사양(유형 · Strength 상한 · Fidelity · 그림 맞춤 · 인페인트)은
+          `core/nai_character_reference_spec.py` 가 쥔다 - 요청 목에서 `adapt_payload` 가 한 번 맞춘다.
+        - Vibe 는 여전히 V5 에서 꺼져 있다(`supports_vibe`) - REFERENCE 창은 ANIMA 처럼 Char Ref 탭만 보인다.
+        - V4.0 · V3 은 그대로 못 쓴다.
         """
-        return self.payload_profile == "v4.5"
+        from core.nai_character_reference_spec import cr_profile
+
+        return cr_profile(self) is not None
 
     @property
     def uses_legacy_smea(self) -> bool:
@@ -111,12 +133,15 @@ class NaiModelSpec:
             "selectable": self.selectable,
             "api_parameter_overrides": copy.deepcopy(dict(self.api_parameter_overrides)),
             "api_parameter_removals": list(self.api_parameter_removals),
+            "fixed_params": copy.deepcopy(dict(self.fixed_params)),
+            "option_label": self.option_label,
             "capabilities": {
                 "v4_payload": self.uses_v4_payload,
                 "vibe": self.supports_vibe,
                 "character_reference": self.supports_character_reference,
                 "legacy_smea": self.uses_legacy_smea,
                 "inpainting": bool(self.inpainting_api_model),
+                "negative_prompt": self.supports_negative_prompt,
             },
         }
 
@@ -131,6 +156,9 @@ def _builtin(
     family: str,
     selectable: bool = True,
     inpainting_is_substitute: bool = False,
+    fixed_params: Mapping[str, Any] | None = None,
+    supports_negative_prompt: bool = True,
+    option_label: str = "",
 ) -> NaiModelSpec:
     return NaiModelSpec(
         key=key,
@@ -142,6 +170,9 @@ def _builtin(
         family=family,
         source="builtin",
         selectable=selectable,
+        fixed_params=dict(fixed_params or {}),
+        supports_negative_prompt=supports_negative_prompt,
+        option_label=option_label,
     )
 
 
@@ -157,6 +188,32 @@ BUILTIN_NAI_MODEL_SPECS: dict[str, NaiModelSpec] = {
         "v5",
         inpainting_api_model="nai-diffusion-5-full-inpainting",
         family="v5",
+    ),
+    # V5 Full Medium (2026-10 · 사용자 제보: 웹이 `nai-diffusion-5-full-medium` 을 보낸다).
+    # 흔히 말하는 turbo 계열이다 - 14스텝 고정, 네거티브를 안 받고, 대신 빠르고 싸다.
+    # Full 에만 있다(Curated Medium 은 없다 - 사용자 확인).
+    #
+    # 라이브 실측 2026-10-09(계정 토큰 · 같은 시드 · 픽셀 대조):
+    #   - t2i · i2i(`action: img2img`) · 스트리밍(`generate-image-stream`) 모두 200.
+    #   - 인페인트는 **전용 모델이 따로 있다**: `nai-diffusion-5-full-medium-inpainting`.
+    #     제 이름에 `action: infill` 을 보내면 400("doesn't support action infill").
+    #   - 고정값 · 네거티브 무시는 `NaiModelSpec.fixed_params` 주석 참조.
+    "NAID5FM": _builtin(
+        "NAID5FM",
+        "NovelAI Diffusion V5 Full Medium",
+        "nai-diffusion-5-full-medium",
+        "v5",
+        inpainting_api_model="nai-diffusion-5-full-medium-inpainting",
+        family="v5",
+        fixed_params={
+            "steps": 14,
+            "sampler": "k_euler_ancestral",
+            "scheduler": "karras",
+            "cfg_rescale": 0.0,
+        },
+        supports_negative_prompt=False,
+        # 사용자 지정 2026-10-09: 고르는 칸에는 `NAID5F-medium (Opus Limit)` 로 보인다.
+        option_label="NAID5F-medium",
     ),
     "NAID5C": _builtin(
         "NAID5C",
@@ -240,6 +297,24 @@ BUILTIN_NAI_MODEL_SPECS: dict[str, NaiModelSpec] = {
     ),
 }
 
+# 옛 계보가 쓰던 키 -> 지금 키. **글자가 정확히 같을 때만** 번역한다.
+#
+# Dev0714(데스크톱 계보)는 V5 를 `NAID5.0F` / `NAID5.0C` 로 붙였다(`de2de4f7` - 이 계보는
+# 점 없는 `NAID5F` / `NAID5C`). 그 계보의 프리셋 · 설정 · 메타데이터가 넘어오면 그 글자가
+# 키 자리에 그대로 앉아 `등록되지 않은 NAI 모델 키입니다: NAID5.0F` 로 생성이 막혔다
+# (사용자 제보 2026-10-21 - 커뮤니티 질문글). 라벨 · wire 이름만 되돌리던 번역이 못 잡았다.
+#
+# ⚠️ 이 이름들은 공백이 없어 **커스텀 키 문법에 맞는다.** 그래서 레지스트리가 새 커스텀
+#    모델이 이 이름을 못 쓰게 막는다 - 안 막으면 지운 커스텀 모델이 이 번역을 타고 V5 로
+#    둔갑해 다른 모델로 돈이 나간다(wire 이름 충돌과 같은 이유).
+#    기존 저장본의 동명 커스텀은 보존한다. 레지스트리를 아는 호출부는 그 키를 먼저 확인한다.
+# ⚠️ 프런트에 사본이 있다(`app.js` 의 `NAI_LEGACY_MODEL_KEY_ALIASES`) - 같이 고칠 것.
+#    `tests/test_nai_legacy_model_keys.py` 가 둘이 어긋나면 잡는다.
+NAI_LEGACY_KEY_ALIASES: dict[str, str] = {
+    "NAID5.0F": "NAID5F",
+    "NAID5.0C": "NAID5C",
+}
+
 DEFAULT_NAI_MODEL_SPEC = BUILTIN_NAI_MODEL_SPECS[DEFAULT_NAI_MODEL_KEY]
 NAI_REMOTE_MODEL_KEYS = tuple(
     spec.key for spec in BUILTIN_NAI_MODEL_SPECS.values() if spec.selectable
@@ -311,6 +386,9 @@ NAI_VALID_SAMPLERS: frozenset[str] = frozenset(NAI_SAMPLER_OPTIONS) | {"ddim_v3"
 # `NAID4.5` 처럼 접미사가 없는 키가 있어 규칙이 한 줄로 안 떨어진다.
 NAI_MODEL_SHORT_LABELS: dict[str, str] = {
     "NAID5F": "NAI5.0F",
+    # 배지는 좁은 목록의 이름 앞에 붙는다 - `NAI5.0FM` 은 가장 길어서 M 하나로 줄였다
+    # (사용자 결정 2026-10-09). Full 과는 밝기(variant)로도 갈린다.
+    "NAID5FM": "NAI5.0M",
     "NAID5C": "NAI5.0C",
     "NAID4.5F": "NAI4.5F",
     "NAID4.5C": "NAI4.5C",
@@ -367,13 +445,17 @@ def nai_model_badge(model_key: Any, context: Any = None) -> dict[str, str]:
 
 
 def nai_model_variant(spec: Any) -> str:
-    """Full / Curated 판정. 화면이 같은 세대 안에서 둘을 색으로 가른다.
+    """Full / Curated / Medium 판정. 화면이 같은 세대 안에서 셋을 밝기로 가른다.
 
     ⚠️ **키나 짧은 라벨의 끝 글자로 자르지 않는다.** `NAID4.5` 처럼 접미사가 없는
     키가 있고, 사용자 등록 모델은 이름을 마음대로 짓는다. 실제 구분은 API 모델
     이름에 있다(`nai-diffusion-5-full` / `nai-diffusion-5-curated`).
     """
     api_model = str(getattr(spec, "api_model", "") or "").lower()
+    # ⚠️ Medium 을 **먼저** 본다 - 이름이 `...-5-full-medium` 이라 뒤에 두면 Full 로 떨어져
+    #    프리셋 목록에서 Full 프리셋과 배지 색이 같아진다(같은 NAI5 칸에 섞여 있다).
+    if "medium" in api_model:
+        return "medium"
     if "curated" in api_model:
         return "curated"
     if "full" in api_model:
@@ -396,7 +478,18 @@ def resolve_nai_model_spec(
         custom = custom_models.get(normalized)
         if isinstance(custom, NaiModelSpec):
             return custom
+    # 옛 계보 키(`NAID5.0F`)는 '모르는 키' 가 아니다 - 기본값(4.5)이 아니라 그 모델로 간다.
+    normalized = NAI_LEGACY_KEY_ALIASES.get(normalized, normalized)
     return BUILTIN_NAI_MODEL_SPECS.get(normalized, DEFAULT_NAI_MODEL_SPEC)
+
+
+def inpaint_position_policy(
+    model_key: Any,
+    custom_models: Mapping[str, NaiModelSpec] | None = None,
+) -> str:
+    """Character placement for an inpaint request; never changes stored positions."""
+    family = resolve_nai_model_spec(model_key, custom_models).family
+    return "continuous" if family == "v5" else "grid5" if family in {"v4", "v4.0", "v4.5"} else "none"
 
 
 def resolve_nai_model_for_context(context: Any, model_key: Any) -> NaiModelSpec:
@@ -410,11 +503,54 @@ def resolve_nai_model_for_context(context: Any, model_key: Any) -> NaiModelSpec:
     return resolve_nai_model_spec(model_key)
 
 
+def nai_fixed_params_for(context: Any, model_key: Any) -> dict[str, Any]:
+    """이 모델이 서버에서 고정하는 생성 파라미터. 없거나 모델을 모르면 `{}`.
+
+    ⚠️ **모르면 빈 값이다.** 여기는 '덧씌울 것이 있는가' 만 답한다 - 모르는 키를 막는
+       일은 생성 직전의 엄격한 판정(`resolve_nai_model_for_context`)이 한다. 여기서
+       예외를 내면 비용 표시 · 파라미터 조립이 모델 키 하나 때문에 통째로 죽는다.
+    ⚠️ 폴백 스펙을 믿지 않는다. 레지스트리가 없는 자리의 `resolve_nai_model_spec` 은
+       모르는 키를 기본 모델로 돌려주므로, **키가 같을 때만** 그 스펙의 고정값을 쓴다.
+    """
+    key = normalize_nai_model_key(model_key)
+    if not key:
+        return {}
+    try:
+        spec = resolve_nai_model_for_context(context, key)
+    except Exception:   # noqa: BLE001 - 모르는 키 · 조회 실패는 '고정 없음' 이다
+        return {}
+    if normalize_nai_model_key(getattr(spec, "key", "")) != key:
+        return {}
+    return copy.deepcopy(dict(getattr(spec, "fixed_params", None) or {}))
+
+
+def apply_nai_fixed_params(context: Any, params: dict[str, Any] | None,
+                           model_key: Any = None) -> dict[str, Any]:
+    """고른 모델의 고정값을 `params` 에 **덧씌운다**(제자리). 덧씌운 키 -> 값을 돌려준다.
+
+    모델은 `model_key` -> `params["model"]` 순으로 본다.
+
+    ⚠️ 저장소(`remote_params` · 프리셋)에 쓰는 자리에서 부르지 마라. 이것은 **이번에
+       나갈 값**을 맞추는 것이다 - 저장된 사용자 값(예: steps 28)은 그대로 둬야 다른
+       모델로 돌아갔을 때 되살아난다.
+    """
+    if not isinstance(params, dict):
+        return {}
+    fixed = nai_fixed_params_for(context, model_key if model_key is not None else params.get("model"))
+    if fixed:
+        params.update(fixed)
+    return fixed
+
+
 # NAI 가 PNG `Source`/`Comment.model_hash` 에 남기는 모델 해시 -> 키.
 # ⚠️ V4 는 Full/Curated 의 **표시 라벨이 같다**(`NovelAI Diffusion V4`) - 해시가
 # 유일한 구분자다. 실측으로 확인된 것만 넣는다.
 NAI_SOURCE_HASHES: dict[str, str] = {
     "0ADF9AB7": "NAID5F",      # 실측 2026-08-22 (사용자 V5 Full 생성물)
+    "657484A5": "NAID5F",      # 실측 2026-10-09 (`nai-diffusion-5-full-inpainting` 생성물)
+    # ⚠️ Medium 은 `model_name` 이 Full 과 **같다**(`NovelAI Diffusion V5`) - 해시가 유일한 구분자다.
+    "70AB5786": "NAID5FM",     # 실측 2026-10-09 (t2i · i2i)
+    "93F4BD30": "NAID5FM",     # 실측 2026-10-09 (`...-medium-inpainting`)
     "4BDE2A90": "NAID4.5F",
     "C02D4F98": "NAID4.5C",
     "7ABFFA2A": "NAID4.0C",
@@ -445,6 +581,9 @@ def nai_key_from_display_name(value: Any) -> str:
 
     그래서 사용자 **선택**을 다루는 자리(파라미터 목·시작 시 치유)는 이 함수를 쓰고,
     메타데이터에서 온 값을 다루는 자리만 `nai_key_from_exact_name` 을 쓴다.
+
+    옛 계보 키(`NAID5.0F`)도 되돌린다. 기존 저장본에 동명 커스텀이 있을 수 있으므로
+    레지스트리를 아는 호출부는 등록된 키를 먼저 확인하고, 없는 키만 이 함수에 넘긴다.
     """
     text = str(value or "").strip()
     if not text:
@@ -452,6 +591,8 @@ def nai_key_from_display_name(value: Any) -> str:
     upper = text.upper()
     if upper in BUILTIN_NAI_MODEL_SPECS:
         return upper
+    if upper in NAI_LEGACY_KEY_ALIASES:
+        return NAI_LEGACY_KEY_ALIASES[upper]
     lowered = text.lower()
     for spec in BUILTIN_NAI_MODEL_SPECS.values():
         if spec.label and spec.label.lower() == lowered:
@@ -469,8 +610,8 @@ def nai_key_from_exact_name(value: Any) -> str:
        (Codex 리뷰 BLOCK, 재현됨). 사용자가 고른 모델을 바꾸는 판단은 **정확히 아는
        이름일 때만** 해야 한다.
 
-    맞춰 보는 것: canonical 키 · wire 이름(제 인페인팅 이름 포함) · 표시 라벨 ·
-    계열 이름(`NovelAI Diffusion V5` - NAI 가 PNG 에 실제로 쓰는 형태다).
+    맞춰 보는 것: canonical 키 · 옛 계보 키(`NAID5.0F`) · wire 이름(제 인페인팅 이름
+    포함) · 표시 라벨 · 계열 이름(`NovelAI Diffusion V5` - NAI 가 PNG 에 실제로 쓰는 형태다).
     """
     text = str(value or "").strip()
     if not text:
@@ -478,6 +619,8 @@ def nai_key_from_exact_name(value: Any) -> str:
     upper = text.upper()
     if upper in BUILTIN_NAI_MODEL_SPECS:
         return upper
+    if upper in NAI_LEGACY_KEY_ALIASES:
+        return NAI_LEGACY_KEY_ALIASES[upper]
     lowered = text.lower()
     for spec in BUILTIN_NAI_MODEL_SPECS.values():
         names = [spec.api_model, spec.label]
@@ -521,6 +664,8 @@ def nai_key_from_metadata(model_value: Any = "", source_value: Any = "") -> str:
     raw = str(model_value or "").strip()
     if raw.upper() in BUILTIN_NAI_MODEL_SPECS:
         return raw.upper()
+    if raw.upper() in NAI_LEGACY_KEY_ALIASES:
+        return NAI_LEGACY_KEY_ALIASES[raw.upper()]
 
     lowered = haystack.lower()
 

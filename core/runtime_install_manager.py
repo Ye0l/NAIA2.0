@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
+import json
+import re
 from datetime import datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, Callable
+import os
+import shutil
 import ssl
 import time
 import urllib.error
@@ -12,6 +18,16 @@ import urllib.request
 import zipfile
 
 from app.backend.runtime import RuntimePaths
+from core.character_preview_index import PreviewKeyIndex, character_pack_fingerprint
+from core.preset_thumbs import (
+    PRESET_THUMBS_APPROX_MB, PRESET_THUMBS_INDEX_NAME, PRESET_THUMBS_NAME,
+    installed_signature, mark_corrupt, open_preset_thumbs, preset_thumbs_path,
+    read_metadata as read_preset_thumbs_metadata,
+)
+from core.style_variants import (
+    STYLE_VARIANTS_APPROX_MB, STYLE_VARIANTS_INDEX_NAME, STYLE_VARIANTS_NAME,
+    open_variants, style_variants_path,
+)
 
 
 TAG_ARCHIVE_URL = "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/naia_tags.zip"
@@ -33,12 +49,51 @@ TAG_INCREMENT_ARCHIVE_URL = (
 )
 TAG_INCREMENT_MARKER = "tags_174.parquet"
 
+# 신규 설치가 갖춰야 하는 태그 데이터 = 베이스 + 증분. 순서가 의미다(베이스 없이 증분만
+# 받으면 반쪽 코퍼스가 된다). ⚠️ 이걸 한 아카이브로 합치지 말 것 - 두 파일이 같은
+# `tags/` 를 공유하고, 합치면 기존 사용자가 1.4GB 를 다시 받는다.
+TAG_DATA_CHAIN = ("tag_archive", "tag_archive_increment")
+
 # Event Corpus (Interactive 모드의 태그 공기 추천). Dev0714 QuickSearchBlock 이 쓰던 것과
 # 동일한 아카이브다. Dev0714 는 zip_ref.extractall() 을 그대로 써서 traversal 에 무방비였는데,
 # 여기서는 아래 _extract_archive 의 basename 평탄화 + 확장자 화이트리스트를 그대로 태운다.
 CORPUS_ARCHIVE_URL = (
     "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/NAIA/naia-tag-events.zip"
 )
+
+# 이벤트 맵 색인(Ctrl+E). 다른 셋과 달리 **zip 이 아니라 파일 하나**다 - 자체 포맷이 이미
+# 촘촘한 uint32 본문이라 압축이 거의 안 먹고(≈0.52 는 옛 v2 기준), 880MB 를 한 번 더
+# 풀어 쓰는 동안 디스크에 두 벌이 놓인다. 그래서 받은 파일을 그대로 제자리에 놓는다.
+#
+# ⚠️ 같은 URL 에 **다른 내용을 덮어 올리면 안 된다.** 다운로더가 Range 로 이어받으므로
+#    중간까지 받아 둔 사용자의 임시 파일이 조용히 깨진다. 판이 바뀌면 파일 이름을 바꾼다.
+# 현재 올려 둔 것 = `full-min5-20260912`(921,765,311 바이트, min_posts=5).
+EVENT_MAP_INDEX_URL = (
+    "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/NAIA/2026/"
+    "NAIA_event_map_260912.naiamap"
+)
+EVENT_MAP_INDEX_NAME = "event_map.naiamap"
+# 시작 전 고지용 근사치(실제 크기는 응답의 Content-Length 가 준다).
+EVENT_MAP_INDEX_APPROX_MB = 879
+
+# 캐릭터 썸네일 확장 팩(사용자 결정 2026-10-22 · HF lazy download · 사용자가 직접 올린다 · 번들과 같은 JSON · V5 18,235장 · 419MB).
+#    판이 바뀌면 **이름을 바꿔** 올리고 여기도 바꾼다 - 받은 파일 옆 `character_pack.source` 와 다르면 새 판을 받는다.
+#    시험 · 개발에서는 `NAIA_CHARACTER_PACK_URL` 로 가리킬 수 있다(빈 값 = 받지 않음 · tests/conftest.py 가 빈 값으로 둔다).
+CHARACTER_PACK_URL = os.environ.get(
+    "NAIA_CHARACTER_PACK_URL",
+    "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/NAIA/2026/NAIA_character_pack_261022.json",
+).strip()
+
+STYLE_VARIANTS_URL = os.environ.get(
+    "NAIA_STYLE_VARIANTS_URL",
+    "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/NAIA/2026/NAIA_style_variants_261026.json",
+).strip()
+
+
+PRESET_THUMBS_URL = os.environ.get(
+    "NAIA_PRESET_THUMBS_URL",
+    "https://huggingface.co/baqu2213/PoemForSmallFThings/resolve/main/NAIA/NAIA_preset_thumbs_261119.json",
+).strip()
 
 
 @dataclass(frozen=True)
@@ -59,6 +114,8 @@ class ArchiveSpec:
     expected_count: int = 0
     required_names: tuple[str, ...] = ()       # 반드시 존재해야 하는 파일명
     min_count: int = 1
+    # 압축이 아니라 파일 하나를 그대로 놓는 아카이브면 그 **최종 파일명**. 비어 있으면 zip 이다.
+    raw_name: str = ""
 
 
 # ⚠️ 이 목록과 taglist/*.json 은 **앱 소유 사전**이다. 앱 어디에서도 쓰지 않는
@@ -192,14 +249,48 @@ class RuntimeInstallManager:
         tag_increment_archive_url: str = TAG_INCREMENT_ARCHIVE_URL,
         corpus_archive_url: str = CORPUS_ARCHIVE_URL,
         on_corpus_archive_complete: Callable[[], None] | None = None,
+        event_map_url: str = EVENT_MAP_INDEX_URL,
+        on_event_map_complete: Callable[[], None] | None = None,
+        character_pack_url: str | None = None,       # None = 모듈의 CHARACTER_PACK_URL(만들 때 읽는다)
+        on_character_pack_complete: Callable[[], None] | None = None,
+        character_pack_replace_guard: Callable[[], Any] | None = None,
+        character_pack_lock: Callable[[], Any] | None = None,
+        preset_thumbs_url: str | None = None,
+        preset_thumbs_lock: Callable[[], Any] | None = None,
+        style_variants_url: str | None = None,
+        style_variants_lock: Callable[[], Any] | None = None,
     ):
         self.runtime_paths = runtime_paths
+        if character_pack_url is None:
+            character_pack_url = CHARACTER_PACK_URL
+        if style_variants_url is None:
+            style_variants_url = STYLE_VARIANTS_URL
+        if preset_thumbs_url is None:
+            preset_thumbs_url = PRESET_THUMBS_URL
+        thumbs_lock = RLock()
+        self._preset_thumbs_lock = preset_thumbs_lock or (lambda: thumbs_lock)
+        self._preset_thumbs_ready_cache = None
+        self._preset_thumbs_metadata_cache = None
+        variants_lock = RLock()
+        self._style_variants_lock = style_variants_lock or (lambda: variants_lock)
+        self._style_variants_ready_cache = None
         self.tag_archive_url = tag_archive_url
         self.expected_tag_files = int(expected_tag_files or 0)
         self._on_tag_archive_complete = on_tag_archive_complete
         self.tag_increment_archive_url = tag_increment_archive_url
         self.corpus_archive_url = corpus_archive_url
         self._on_corpus_archive_complete = on_corpus_archive_complete
+        self.event_map_url = event_map_url
+        self._on_event_map_complete = on_event_map_complete
+        self._character_pack_replace_guard = character_pack_replace_guard
+        pack_lock = RLock()
+        self._character_pack_lock = character_pack_lock or (lambda: pack_lock)
+        self._character_pack_ready_cache = None
+        self._character_pack_auto_requested = False
+        self._character_pack_queued = False
+        self._downloads: dict[str, dict[str, Any]] = {}
+        self._download_done_at: dict[str, float] = {}
+        self._download_results: dict[str, dict[str, Any]] = {}
         self._specs: dict[str, ArchiveSpec] = {
             "tag_archive": ArchiveSpec(
                 key="tag_archive",
@@ -235,14 +326,51 @@ class RuntimeInstallManager:
                 required_names=("metadata.tgpm",),
                 min_count=1,
             ),
+            # 이벤트 맵 색인. 서비스가 찾는 자리(`<user-data>/data/event_map/event_map.naiamap`)와
+            # 같은 곳에 놓으므로 받자마자 Ctrl+E 가 연다(완료 훅이 캐시를 버린다).
+            "event_map": ArchiveSpec(
+                key="event_map",
+                url=event_map_url,
+                subdir="event_map",
+                suffixes=(".naiamap",),
+                label="이벤트 맵 색인",
+                temp_name="naia_event_map.naiamap.download_tmp",
+                count_glob="*.naiamap",
+                required_names=(EVENT_MAP_INDEX_NAME,),
+                min_count=1,
+                raw_name=EVENT_MAP_INDEX_NAME,
+            ),
         }
+        self._specs["character_pack"] = ArchiveSpec(
+            key="character_pack", url=character_pack_url, subdir="character_preview",
+            suffixes=(".json",), label="캐릭터 썸네일 확장 팩",
+            # A different URL must never resume bytes from the preceding edition.
+            temp_name="character_pack_" + hashlib.sha256(character_pack_url.encode()).hexdigest()[:16] + ".download_tmp",
+            count_glob="character_pack.json", required_names=("character_pack.json",),
+            raw_name="character_pack.json",
+        )
         self._completion_hooks: dict[str, Callable[[], None] | None] = {
+            "character_pack": on_character_pack_complete,
             "tag_archive": on_tag_archive_complete,
             # 증분도 베이스와 같은 후처리를 탄다 - 새 parquet 이 생겼다는 사실은
             # 같고, 검색·자동완성이 목록을 다시 잡아야 한다.
             "tag_archive_increment": on_tag_archive_complete,
             "corpus_archive": on_corpus_archive_complete,
+            "event_map": on_event_map_complete,
         }
+        self._specs["preset_thumbs"] = ArchiveSpec(
+            key="preset_thumbs", url=preset_thumbs_url, subdir="preset_thumbs",
+            suffixes=(".json",), label="프리셋 썸네일",
+            temp_name="preset_thumbs_" + hashlib.sha256(preset_thumbs_url.encode()).hexdigest()[:16] + ".download_tmp",
+            count_glob=PRESET_THUMBS_NAME, required_names=(PRESET_THUMBS_NAME,), raw_name=PRESET_THUMBS_NAME,
+        )
+        self._specs["style_variants"] = ArchiveSpec(
+            key="style_variants", url=style_variants_url, subdir="style_variants",
+            suffixes=(".json",), label="스타일 변형 그림",
+            temp_name="style_variants_" + hashlib.sha256(style_variants_url.encode()).hexdigest()[:16] + ".download_tmp",
+            count_glob=STYLE_VARIANTS_NAME, required_names=(STYLE_VARIANTS_NAME,),
+            raw_name=STYLE_VARIANTS_NAME,
+        )
         self._lock = RLock()
         self._cancel = Event()
         self._thread: Thread | None = None
@@ -278,6 +406,8 @@ class RuntimeInstallManager:
         return spec
 
     def _archive_dir(self, spec: ArchiveSpec) -> Path:
+        if spec.key == "style_variants":
+            return style_variants_path(self.runtime_paths).parent
         return self.runtime_paths.data_dir / spec.subdir
 
     def _archive_file_count(self, spec: ArchiveSpec) -> int:
@@ -286,7 +416,125 @@ class RuntimeInstallManager:
             return 0
         return len([path for path in target.glob(spec.count_glob) if path.is_file()])
 
-    def _archive_ready(self, spec: ArchiveSpec, count: int | None = None) -> bool:
+    def _character_pack_ready_cheap(self, spec: ArchiveSpec) -> bool:
+        """설치된 것처럼 보이는가(손상 표시 없음 · 같은 주소 · 본문과 설치 영수증이 있다). 정확한 검증은 wait=True 쪽."""
+        try:
+            target = self._archive_dir(spec)
+            if (target / "character_pack.corrupt").exists():
+                return False
+            if (target / "character_pack.source").read_text(encoding="utf-8").strip() != spec.url:
+                return False
+            return (target / spec.raw_name).is_file() and (target / "character_pack.sha256").is_file()
+        except OSError:
+            return False
+
+    def _character_pack_ready_locked(self, spec: ArchiveSpec) -> bool:
+        try:
+            target = self._archive_dir(spec)
+            if (target / "character_pack.corrupt").exists():
+                self._character_pack_ready_cache = None
+                return False
+            if (target / "character_pack.source").read_text(encoding="utf-8").strip() != spec.url:
+                self._character_pack_ready_cache = None
+                return False
+            path = target / spec.raw_name
+            fingerprint = character_pack_fingerprint(path)
+            stat = path.stat()
+            generation = (fingerprint, stat.st_size, stat.st_mtime_ns, spec.url)
+            if fingerprint is not None and self._character_pack_ready_cache == generation:
+                return True
+            self._character_pack_manifest(path, source_fingerprint=fingerprint)
+            self._character_pack_ready_cache = generation if fingerprint is not None else None
+            return True
+        except OSError:
+            # 없거나(설치 전) 잠깐 못 읽었다(백신 · 권한) - 손상이 아니다. 표시를 남기면 정상 팩이 영영 다시 받는 대상이 된다(3차 리뷰 P1).
+            self._character_pack_ready_cache = None
+            return False
+        except (ValueError, KeyError, TypeError):
+            self._character_pack_ready_cache = None
+            # 본문 · 주소 · 영수증은 있는데 **내용** 검증이 실패했다 = 손상. 표시를 남겨 상태 조회(가벼운 판정)도 '설치 안 됨' 으로 본다
+            # - 안 남기면 영수증만 보는 판정이 계속 '설치됨' 이라 [재시도]가 안 뜬다. 새 설치가 표시를 지운다.
+            try:
+                target = self._archive_dir(spec)
+                # 주소가 다른 것(새 판)은 손상이 아니다 - 같은 주소의 본문 · 영수증이 다 있는데 검증이 실패할 때만.
+                if (all((target / name).is_file() for name in (spec.raw_name, "character_pack.source", "character_pack.sha256"))
+                        and (target / "character_pack.source").read_text(encoding="utf-8").strip() == spec.url):
+                    (target / "character_pack.corrupt").write_text("verification failed\n", encoding="utf-8")
+            except OSError:
+                pass
+            return False
+
+    def _style_variants_ready(self, spec: ArchiveSpec, *, wait: bool) -> bool:
+        path = style_variants_path(self.runtime_paths)
+        try:
+            if path.with_suffix(".corrupt").exists():
+                return False
+            if path.with_suffix(".source").read_text(encoding="utf-8").strip() != spec.url:
+                return False
+            fingerprint = character_pack_fingerprint(path)
+            if fingerprint is None or not path.is_file():
+                return False
+            if not wait:
+                return True  # Polling never scans the large pack or waits for readers.
+            with self._style_variants_lock():
+                stat = path.stat()
+                generation = (fingerprint, stat.st_size, stat.st_mtime_ns, spec.url)
+                if self._style_variants_ready_cache != generation:
+                    open_variants(path)
+                    self._style_variants_ready_cache = generation
+            return True
+        except OSError:
+            return False  # Missing files/transient access failures are not corruption.
+        except (ValueError, KeyError, TypeError):
+            self._style_variants_ready_cache = None
+            try:
+                path.with_suffix(".corrupt").write_text("verification failed\n", encoding="utf-8", newline="\n")
+            except OSError:
+                pass
+            return False
+
+    def _preset_thumbs_ready(self, spec: ArchiveSpec, *, wait: bool) -> bool:
+        path = preset_thumbs_path(self.runtime_paths)
+        with self._preset_thumbs_lock():
+            signature = installed_signature(path)
+            if signature is None:
+                return False
+            try:
+                if path.with_suffix(".source").read_text(encoding="utf-8").strip() != spec.url:
+                    return False
+                generation = (*signature, spec.url)
+                if wait and self._preset_thumbs_ready_cache != generation:
+                    metadata, _ = open_preset_thumbs(path)
+                    self._preset_thumbs_metadata_cache = (signature, metadata)
+                    self._preset_thumbs_ready_cache = generation
+                return True
+            except OSError:
+                return False
+            except (ValueError, KeyError, TypeError):
+                mark_corrupt(path, signature)
+                return False
+
+    def _archive_ready(self, spec: ArchiveSpec, count: int | None = None, *, wait: bool = False) -> bool:
+        if spec.key == "style_variants":
+            return self._style_variants_ready(spec, wait=wait)
+        if spec.key == "preset_thumbs":
+            return self._preset_thumbs_ready(spec, wait=wait)
+        if spec.key == "character_pack":
+            # Same pure lock as service reads and installation; never invalidate
+            # the service simply because a snapshot asks whether the pack is ready.
+            # ⚠️ 상태 조회(snapshot · initialize)는 이 잠금을 **기다리지 않는다**(2026-10-22 포터블 시작 시간 초과).
+            #    서비스가 색인을 만드는 동안 쥐고 있으면 몇 초씩 걸려 화면의 initialize 가 시간 초과로 죽었다.
+            #    바쁘면 마지막으로 확인한 값을 돌려준다. 받기 · 설치처럼 정확해야 하는 쪽만 wait=True(잠금 밖 일꾼 스레드).
+            if not wait:
+                # 상태 조회 · initialize: 잠금도 전수 검사도 없이 파일 · 영수증만 본다(업데이트 호환 리뷰 P1 -
+                # 색인 사이드카가 없으면 419MB 를 검사하느라 initialize 가 10초를 넘을 수 있었다).
+                return self._character_pack_ready_cheap(spec)
+            lock = self._character_pack_lock()
+            lock.acquire()
+            try:
+                return self._character_pack_ready_locked(spec)
+            finally:
+                lock.release()
         found = self._archive_file_count(spec) if count is None else count
         target = self._archive_dir(spec)
         for name in spec.required_names:
@@ -295,6 +543,52 @@ class RuntimeInstallManager:
         if spec.expected_count:
             return found >= spec.expected_count
         return found >= spec.min_count
+
+    @staticmethod
+    def _character_pack_manifest(path: Path, *, cache_write: bool = True,
+                                 source_fingerprint: str | None = None,
+                                 staging_target: Path | None = None) -> dict:
+        if path.stat().st_size < 1024 * 1024:
+            raise ValueError("다운로드된 캐릭터 썸네일 확장 팩 파일이 너무 작습니다.")
+        # Metadata and image validation stay bounded; an installed generation
+        # can reuse its verified sidecar without decoding image pixels.
+        with path.open("rb") as handle:
+            head = handle.read(64 * 1024)
+        match = re.search(rb',\s*"thumbs"\s*:\s*\{', head)
+        if match is None:
+            raise ValueError("캐릭터 썸네일 확장 팩 JSON 형식이 올바르지 않습니다.")
+        metadata = json.loads(head[:match.start()] + b"}")
+        if (list(metadata) != ["note", "size", "quality", "count"]
+                or not isinstance(metadata["note"], list)
+                or metadata["size"] != 384 or metadata["quality"] != 72
+                or type(metadata["count"]) is not int or metadata["count"] <= 0):
+            raise ValueError("캐릭터 썸네일 확장 팩 메타데이터가 올바르지 않습니다.")
+        staging = staging_target is not None
+        index = PreviewKeyIndex(path, None if staging else path.parent / "ext-key-index.json",
+                                cache_write=cache_write, extension=True,
+                                source_fingerprint=source_fingerprint, validate_images=staging)
+        if len(index) != metadata["count"]:
+            raise ValueError("캐릭터 썸네일 확장 팩 개수가 맞지 않습니다.")
+        if staging and cache_write:
+            # Rename preserves size/mtime. Prepare the destination signature outside
+            # the service lock, and publish this index with the same SHA-256 receipt.
+            index._save(path.parent / "ext-key-index.json.install_tmp",
+                        signature=[str(staging_target.resolve()), *index.signature[1:]], strict=True)
+        return metadata
+
+    def _download_entry(self, spec: ArchiveSpec, state: str) -> None:
+        self._downloads[spec.key] = {
+            "key": spec.key, "phase": spec.key, "label": spec.label, "state": state,
+            "bytes": 0, "total": 0, "percent": 0, "error": "", "retryable": False,
+        }
+        self._download_done_at.pop(spec.key, None)
+        self._download_results.pop(spec.key, None)
+
+    def _downloads_snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            now = time.monotonic()
+            return [dict(row) for key, row in self._downloads.items()
+                    if row["state"] != "done" or now - self._download_done_at.get(key, now) < 10]
 
     def _archive_snapshot(self, spec: ArchiveSpec, download: dict[str, Any]) -> dict[str, Any]:
         count = self._archive_file_count(spec)
@@ -308,20 +602,61 @@ class RuntimeInstallManager:
             "url": spec.url,
             "label": spec.label,
             "download": download,
+            "last_download": self._last_download_result(spec.key),
         }
+
+    def _last_download_result(self, key: str) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._download_results.get(key, {}))
 
     def initialize(self) -> dict[str, Any]:
         self.runtime_paths.ensure_writable_dirs()
         self._copy_bootstrap_data_files()
         self.tag_dir.mkdir(parents=True, exist_ok=True)
-        return self.snapshot()
+        return self.snapshot(read_preset_metadata=False)
 
-    def snapshot(self) -> dict[str, Any]:
+    def _preset_thumbs_snapshot(self, download, *, read_metadata):
+        spec = self._spec("preset_thumbs")
+        archive = self._archive_snapshot(spec, download)
+        path = preset_thumbs_path(self.runtime_paths)
+        metadata = {}
+        installed = False
+        # The bootstrap initialize path may stat the pack and read receipts, never its body.
+        with self._preset_thumbs_lock():
+            signature = installed_signature(path)
+            if signature is not None:
+                try:
+                    cached = self._preset_thumbs_metadata_cache
+                    if cached and cached[0] == signature:
+                        metadata = cached[1]
+                    elif read_metadata:
+                        metadata = read_preset_thumbs_metadata(path)
+                        self._preset_thumbs_metadata_cache = (signature, metadata)
+                    installed = True
+                except ValueError:
+                    mark_corrupt(path, signature)
+                    archive["ready"] = False
+                except OSError:
+                    archive["ready"] = False
+        downloading = bool(download.get("active") and download.get("phase") == spec.key)
+        return dict(archive, approx_mb=PRESET_THUMBS_APPROX_MB, installed=installed, name=path.name,
+                    count=metadata.get("count", 0), kinds=metadata.get("kinds", {}),
+                    template_version=metadata.get("template_version"), quality=metadata.get("quality"),
+                    downloading=downloading, progress=download.get("percent", 0) if downloading else (100 if installed else 0))
+
+    def snapshot(self, *, read_preset_metadata: bool = True) -> dict[str, Any]:
         self.runtime_paths.ensure_writable_dirs()
         count = self._tag_file_count()
         ready = self._tag_archive_ready(count)
         with self._lock:
             download = dict(self._download_state)
+        # `tag_archive.download` 는 Electron 의 첫 실행 태그 게이트 · 웹 첫 실행 패널이 **태그 상태**로 읽는다(진행률 · 오류 ·
+        # 선택 화면 여부). 진행 상태는 하나뿐이라 확장 팩 체인이 여기 비치면 선택 화면이 사라지고 팩 오류가 태그 오류가 된다
+        # (사용자 제보 2026-10-22). 확장 팩만 받는 체인이면 이 칸에는 쉬는 상태를 준다 - `character_pack` · `downloads` 는 그대로.
+        tag_download = download
+        if set(download.get("chain") or [download.get("phase")]) in ({"character_pack"}, {"style_variants"}, {"preset_thumbs"}):
+            tag_download = {"active": False, "phase": "idle", "percent": 0, "downloaded_mb": 0.0, "total_mb": 0.0,
+                            "message": "", "error": "", "done": False, "updated_at": download.get("updated_at", "")}
         return {
             "ok": True,
             "runtime": {
@@ -341,7 +676,8 @@ class RuntimeInstallManager:
                 "target": str(self.tag_dir),
                 "downloadable": bool(self.tag_archive_url),
                 "url": self.tag_archive_url,
-                "download": download,
+                "download": tag_download,
+                "last_download": self._last_download_result("tag_archive"),
             },
             # 증분은 **베이스가 준비된 뒤에만** 의미가 있다. 베이스가 없는 사용자에게
             # 권하면 1.4GB 를 건너뛰고 275MB 를 받아 반쪽 코퍼스가 된다.
@@ -350,11 +686,22 @@ class RuntimeInstallManager:
                 "base_ready": ready,
             },
             "corpus_archive": self._archive_snapshot(self._spec("corpus_archive"), download),
+            "event_map": {
+                **self._archive_snapshot(self._spec("event_map"), download),
+                "approx_mb": EVENT_MAP_INDEX_APPROX_MB,
+            },
             "samples": {
                 "app_data_template": str(self.runtime_paths.resource_path("app_data_template")),
                 "release_samples": str(self.runtime_paths.resource_path("release_assets/samples")),
             },
             "bootstrap_data": dict(self._bootstrap_state),
+            "character_pack": self._archive_snapshot(self._spec("character_pack"), download),
+            "style_variants": {
+                **self._archive_snapshot(self._spec("style_variants"), download),
+                "approx_mb": STYLE_VARIANTS_APPROX_MB,
+            },
+            "preset_thumbs": self._preset_thumbs_snapshot(download, read_metadata=read_preset_metadata),
+            "downloads": self._downloads_snapshot(),
         }
 
     def start_tag_archive_download(self, *, blocking: bool = False) -> dict[str, Any]:
@@ -363,26 +710,100 @@ class RuntimeInstallManager:
     def start_tag_increment_download(self, *, blocking: bool = False) -> dict[str, Any]:
         return self.start_archive_download("tag_archive_increment", blocking=blocking)
 
+    def start_tag_data_install(self, *, blocking: bool = False) -> dict[str, Any]:
+        """신규 설치용. 베이스(150) 뒤에 증분(150~174)까지 이어 받아 **175개**로 끝낸다.
+
+        이미 있는 것은 건너뛴다. 그래서 150개만 가진 기존 사용자가 이걸 불러도 275MB 만
+        받고, 175개를 갖춘 사용자는 아무것도 받지 않는다.
+        ⚠️ `start_archive_download("tag_archive")` 와 다르다 - 그쪽은 베이스 하나만 받는다.
+        """
+        return self.start_archive_chain(TAG_DATA_CHAIN, blocking=blocking)
+
     def cancel_tag_archive_download(self) -> dict[str, Any]:
         return self.cancel_archive_download()
 
     def start_corpus_archive_download(self, *, blocking: bool = False) -> dict[str, Any]:
         return self.start_archive_download("corpus_archive", blocking=blocking)
 
+    def start_event_map_download(self, *, blocking: bool = False) -> dict[str, Any]:
+        return self.start_archive_download("event_map", blocking=blocking)
+
+    def start_preset_thumbs_download(self, *, blocking: bool = False) -> dict[str, Any]:
+        return self.start_archive_download("preset_thumbs", blocking=blocking)
+
+    def start_style_variants_download(self, *, blocking: bool = False) -> dict[str, Any]:
+        return self.start_archive_download("style_variants", blocking=blocking)
+
+    def auto_start_character_pack(self) -> dict[str, Any]:
+        """화면이 다 뜬 뒤 한 번 부른다(사용자 지시 2026-10-22 - 앱 시작 경로에서 받지 않는다). 폴링이 다시 부르지 않는다."""
+        with self._lock:
+            if self._character_pack_auto_requested or self._downloads.get("character_pack", {}).get("state") == "error":
+                return dict(self._download_state)
+            # 첫 설치(태그 없음)에는 받지 않는다 - 요청 표시도 남기지 않아 태그가 준비된 뒤의 요청(app.js)이 받는다.
+            # 사용자 제보(2026-10-22 · v2.0.61 드래프트): 태그 선택 화면에서 서버의 자동 시작이 팩을 받아 공용 진행 상태가
+            # 'character_pack' -> 'complete 100%' 가 되자 Electron 이 그것을 태그 상태로 읽어 [다운로드 | 가져오기] 선택이 사라졌다.
+            # 받기는 단일 비행이라 팩을 받는 동안 고른 태그 다운로드는 아예 시작되지도 않는다.
+            if not self._tag_archive_ready():
+                return dict(self._download_state)
+            self._character_pack_auto_requested = True
+        return self.start_character_pack_download()
+
+    def start_character_pack_download(self, *, blocking: bool = False) -> dict[str, Any]:
+        spec = self._spec("character_pack")
+        # 준비 판정은 관리자 잠금 **밖에서** 기다린다 - 안에서 기다리면 그동안 상태 조회 · initialize 가 막힌다.
+        ready = (not spec.url) or self._archive_ready(spec, wait=True)
+        with self._lock:
+            if ready:
+                self._character_pack_queued = False
+                if self._downloads.get(spec.key, {}).get("state") == "queued":
+                    self._downloads.pop(spec.key, None)
+                return dict(self._download_state)
+            if self._download_state.get("active"):
+                if self._download_state.get("phase") != spec.key:
+                    self._character_pack_queued = True
+                    self._download_entry(spec, "queued")
+                return dict(self._download_state)
+            self._character_pack_queued = False
+        # 체인 시작(initialize · 준비 판정 포함)은 관리자 잠금 밖에서 - 체인이 제 잠금으로 '이미 받는 중' 을 다시 거른다.
+        return self.start_archive_chain((spec.key,), blocking=blocking)
+
     def start_archive_download(self, key: str, *, blocking: bool = False) -> dict[str, Any]:
-        spec = self._spec(key)
+        """아카이브 **하나**를 받는다. 여러 개를 이어 받으려면 `start_archive_chain`."""
+        return self.start_archive_chain((key,), blocking=blocking)
+
+    def start_archive_chain(self, keys, *, blocking: bool = False) -> dict[str, Any]:
+        """`keys` 순서대로, **아직 없는 것만** 이어 받는다.
+
+        진행률 상태(`_download_state`)는 하나뿐이라 여러 아카이브를 동시에 받을 수 없다.
+        그래서 워커 하나가 순서대로 돈다 - 받는 동안 `active` 가 계속 True 라 화면의
+        폴링이 끊기지 않는다(부트스트랩 패널이 `active` 로 폴링을 멈춘다).
+        """
+        specs = [self._spec(str(key)) for key in keys]
+        if not specs:
+            raise ValueError("체인이 비어 있다")
+        # Do not let an already-ready request overwrite another active worker's state.
+        with self._lock:
+            if self._download_state.get("active"):
+                return dict(self._download_state)
         self.initialize()
-        if self._archive_ready(spec):
-            return self._set_state(
-                active=False,
-                phase="complete",
-                percent=100,
-                downloaded_mb=0.0,
-                total_mb=0.0,
-                message=f"{spec.label}가 이미 설치되어 있습니다.",
-                error="",
-                done=True,
-            )
+        # 받을지 정하는 자리라 정밀 판정(wait=True) - 가벼운 판정은 영수증만 보고 '이미 설치됨' 이라 할 수 있다(업데이트 호환 재리뷰 P1).
+        pending = [spec for spec in specs if spec.url and not self._archive_ready(spec, wait=True)]
+        if not pending:
+            with self._lock:
+                if self._download_state.get("active"):
+                    return dict(self._download_state)
+                return self._set_state(
+                    active=False,
+                    phase="complete",
+                    chain=[item.key for item in specs],
+                    percent=100,
+                    downloaded_mb=0.0,
+                    total_mb=0.0,
+                    message=f"{specs[0].label}가 이미 설치되어 있습니다.",
+                    error="",
+                    done=True,
+                )
+        spec = pending[0]
 
         with self._lock:
             # 다운로더는 단일 비행이다. 2GB 태그 아카이브와 코퍼스를 동시에 받으면
@@ -390,9 +811,13 @@ class RuntimeInstallManager:
             if self._download_state.get("active"):
                 return dict(self._download_state)
             self._cancel.clear()
+            for queued_spec in pending:
+                self._download_entry(queued_spec, "queued")
+            self._downloads[spec.key]["state"] = "downloading"
             self._download_state.update({
                 "active": True,
                 "phase": spec.key,
+                "chain": [item.key for item in pending],
                 "percent": 0,
                 "downloaded_mb": 0.0,
                 "total_mb": 0.0,
@@ -403,8 +828,8 @@ class RuntimeInstallManager:
             })
             if not blocking:
                 worker = Thread(
-                    target=self._run_archive_download,
-                    args=(spec,),
+                    target=self._run_archive_chain,
+                    args=(pending,),
                     daemon=True,
                     name=f"runtime-{spec.key}-download",
                 )
@@ -412,35 +837,121 @@ class RuntimeInstallManager:
                 worker.start()
                 return dict(self._download_state)
 
-        self._run_archive_download(spec)
+        self._run_archive_chain(pending)
         with self._lock:
             return dict(self._download_state)
 
-    def cancel_archive_download(self) -> dict[str, Any]:
+    def cancel_archive_download(self, *, only_phase: str | None = None) -> dict[str, Any]:
+        """only_phase = 그 다운로드일 때만 취소한다(늦게 온 취소가 다음 다운로드를 끊지 않게)."""
         with self._lock:
             state = dict(self._download_state)
-        if state.get("active"):
-            self._cancel.set()
-            phase = str(state.get("phase") or "")
-            label = self._specs[phase].label if phase in self._specs else "데이터"
-            return self._set_state(message=f"{label} 다운로드 취소 중...")
-        return state
+            if only_phase is not None and state.get("phase") != only_phase:
+                return state
+            if state.get("active") and state.get("phase") != "character_pack":
+                self._cancel.set()
+                phase = str(state.get("phase") or "")
+                label = self._specs[phase].label if phase in self._specs else "데이터"
+                return self._set_state(message=f"{label} 다운로드 취소 중...")
+            return state
 
     def _run_archive_download(self, spec: ArchiveSpec) -> None:
+        self._run_archive_chain([spec])
+
+    def _run_archive_chain(self, specs: list[ArchiveSpec]) -> None:
+        try:
+            self._run_archive_chain_impl(specs)
+        finally:
+            with self._lock:
+                # A failed chain does not leave phantom queued entries behind.
+                for spec in specs:
+                    row = self._downloads.get(spec.key, {})
+                    if row.get("state") == "queued":
+                        self._downloads.pop(spec.key, None)
+                if self._character_pack_queued and not self._download_state.get("active"):
+                    self.start_character_pack_download()
+
+    def _run_archive_chain_impl(self, specs: list[ArchiveSpec]) -> None:
+        """체인을 순서대로 설치한다. 하나가 실패하면 **거기서 멈춘다**.
+
+        ⚠️ 앞의 것이 성공한 뒤 뒤의 것이 실패하면 "설치 실패" 로만 말하면 안 된다.
+           베이스 1.4GB 를 받아 놓고도 사용자는 전부 실패한 줄 안다. 어디까지 됐는지 적는다.
+        """
+        installed: list[str] = []
+        for index, spec in enumerate(specs):
+            if self._cancel.is_set():
+                self._set_state(phase=spec.key, active=False, error="다운로드가 취소되었습니다.", done=False)
+                return
+            if index:
+                # 다음 아카이브로 넘어간다. `active` 는 계속 True 라 폴링이 끊기지 않는다.
+                self._set_state(
+                    phase=spec.key,
+                    percent=0,
+                    downloaded_mb=0.0,
+                    total_mb=0.0,
+                    message=f"{spec.label} 다운로드 준비 중...",
+                )
+            try:
+                extracted = self._install_archive(spec)
+            except InterruptedError as exc:
+                self._set_state(active=False, message=str(exc), error=str(exc), done=False)
+                return
+            except urllib.error.HTTPError as exc:
+                self._fail_chain(spec, installed, f"HTTP 오류 {exc.code}: {exc.reason}")
+                return
+            except urllib.error.URLError as exc:
+                self._fail_chain(spec, installed, f"네트워크 오류: {exc.reason}")
+                return
+            except Exception as exc:
+                self._fail_chain(spec, installed, str(exc))
+                return
+            with self._lock:
+                row = self._downloads.get(spec.key)
+                if row is not None:
+                    row.update(state="done", percent=100, error="", retryable=False)
+                    self._download_done_at[spec.key] = time.monotonic()
+                self._download_results[spec.key] = {
+                    **self._download_state, "phase": spec.key, "active": False,
+                    "done": True, "percent": 100, "error": "",
+                    "message": f"{spec.label} 설치 완료 ({extracted}개)",
+                }
+            installed.append(f"{spec.label} {extracted}개")
+        self._set_state(
+            active=False,
+            phase="complete",
+            percent=100,
+            message="설치 완료 (%s)" % ", ".join(installed),
+            error="",
+            done=True,
+        )
+
+    def _fail_chain(self, spec: ArchiveSpec, installed: list[str], reason: str) -> None:
+        if installed:
+            message = "%s는 설치했지만 %s 설치에 실패했습니다: %s" % (
+                ", ".join(installed), spec.label, reason)
+        else:
+            message = f"{spec.label} 설치 실패: {reason}"
+        self._set_state(active=False, message=message,
+                        error=reason if spec.key == "character_pack" else message, done=False)
+
+    def _install_archive(self, spec: ArchiveSpec) -> int:
+        """아카이브 하나를 받아 풀고 검증한다. 성공하면 푼 파일 수를 돌려준다."""
         temp_zip = self.runtime_paths.downloads_dir / spec.temp_name
         target = self._archive_dir(spec)
+        download_complete = False
         try:
             self.runtime_paths.ensure_writable_dirs()
             target.mkdir(parents=True, exist_ok=True)
             self._download_archive(spec, temp_zip)
-            extracted = self._extract_archive(spec, temp_zip)
+            download_complete = True
+            extracted = (self._install_raw_file(spec, temp_zip) if spec.raw_name
+                         else self._extract_archive(spec, temp_zip))
             if spec.expected_count and extracted < spec.expected_count:
                 raise ValueError(
                     f"{spec.label} 파일이 부족합니다 ({extracted}/{spec.expected_count})"
                 )
             # 압축 해제 직후 실제 준비 상태를 다시 검증한다. 멤버 수만 세면 필수 파일
             # (코퍼스의 metadata.tgpm)이 빠진 아카이브도 성공으로 보고된다.
-            if not self._archive_ready(spec):
+            if not self._archive_ready(spec, wait=True):
                 missing = [
                     name for name in spec.required_names
                     if not (target / name).is_file()
@@ -450,28 +961,12 @@ class RuntimeInstallManager:
             hook = self._completion_hooks.get(spec.key)
             if hook is not None:
                 hook()
-            self._set_state(
-                active=False,
-                phase="complete",
-                percent=100,
-                message=f"{spec.label} 설치 완료 ({extracted}개 파일)",
-                error="",
-                done=True,
-            )
-        except InterruptedError as exc:
-            self._set_state(active=False, message=str(exc), error=str(exc), done=False)
-        except urllib.error.HTTPError as exc:
-            message = f"HTTP 오류 {exc.code}: {exc.reason}"
-            self._set_state(active=False, message=message, error=message, done=False)
-        except urllib.error.URLError as exc:
-            message = f"네트워크 오류: {exc.reason}"
-            self._set_state(active=False, message=message, error=message, done=False)
-        except Exception as exc:
-            message = f"{spec.label} 설치 실패: {exc}"
-            self._set_state(active=False, message=message, error=message, done=False)
+            return extracted
         finally:
             try:
-                temp_zip.unlink(missing_ok=True)
+                # Preserve interrupted extension downloads for the user's explicit retry.
+                if spec.key not in {"character_pack", "style_variants", "preset_thumbs"} or download_complete:
+                    temp_zip.unlink(missing_ok=True)
             except Exception:
                 pass
 
@@ -495,10 +990,11 @@ class RuntimeInstallManager:
         total_size = 0
         last_error: Exception | None = None
 
-        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+        attempts = 1 if spec.key == "character_pack" else _DOWNLOAD_ATTEMPTS
+        for attempt in range(1, attempts + 1):
             if self._cancel.is_set():
-                raise InterruptedError("태그 데이터 다운로드가 취소되었습니다.")
-            headers = {"User-Agent": "NAIA/2.0.42 RuntimeInstallManager"}
+                raise InterruptedError(f"{spec.label} 다운로드가 취소되었습니다.")
+            headers = {"User-Agent": "NAIA/2.0.74 RuntimeInstallManager"}
             if downloaded > 0:
                 headers["Range"] = f"bytes={downloaded}-"
             # ⚠️ `_set_state` 는 dict.update 라 None 을 넣으면 그 값이 None 이 된다.
@@ -532,6 +1028,8 @@ class RuntimeInstallManager:
                         downloaded = 0
                     body_size = int(response.headers.get("content-length", 0) or 0)
                     total_size = (downloaded + body_size) if body_size else total_size
+                    if spec.key == "character_pack":
+                        self._check_character_pack_space(total_size)
                     mode = "ab" if resuming else "wb"
                     downloaded = self._stream_to_file(
                         spec, response, temp_zip, mode, downloaded, total_size)
@@ -542,6 +1040,9 @@ class RuntimeInstallManager:
             except urllib.error.HTTPError as exc:
                 # 416 = 이미 다 받아 둔 상태에서 그 뒤를 또 달라고 한 것.
                 if exc.code == 416 and downloaded > 0:
+                    if spec.key == "character_pack":
+                        self._check_character_pack_space(downloaded)
+                        self._set_state(bytes=downloaded, total=downloaded)
                     last_error = None
                     break
                 raise
@@ -552,16 +1053,27 @@ class RuntimeInstallManager:
                 # Range 를 안 보내 이어받기가 통째로 무력화된다(테스트가 잡았다).
                 # 실제로 몇 바이트가 들어갔는지는 파일만이 안다.
                 downloaded = temp_zip.stat().st_size if temp_zip.exists() else 0
-                if attempt >= _DOWNLOAD_ATTEMPTS:
+                if attempt >= attempts:
                     break
                 # 취소에 즉시 반응해야 하므로 sleep 대신 이벤트 대기를 쓴다.
                 if self._cancel.wait(min(_DOWNLOAD_BACKOFF_CAP, 2 ** (attempt - 1))):
-                    raise InterruptedError("태그 데이터 다운로드가 취소되었습니다.")
+                    raise InterruptedError(f"{spec.label} 다운로드가 취소되었습니다.")
 
         if last_error is not None:
             raise last_error
-        if not temp_zip.exists() or temp_zip.stat().st_size < 1024:
-            raise ValueError(f"다운로드된 {spec.label} ZIP 파일이 너무 작습니다.")
+        minimum = 1024 * 1024 if spec.raw_name else 1024
+        if spec.key in {"style_variants", "preset_thumbs"}:
+            # Structural validation below is authoritative. Even tiny error
+            # responses must be retained as marked staging files for diagnosis.
+            minimum = 0
+        if not temp_zip.exists() or temp_zip.stat().st_size < minimum:
+            raise ValueError(f"다운로드된 {spec.label} 파일이 너무 작습니다.")
+
+    def _check_character_pack_space(self, total_size: int) -> None:
+        needed = (total_size or 400 * 1024 * 1024) * 2
+        roots = (self.runtime_paths.downloads_dir, self._archive_dir(self._spec("character_pack")))
+        if any(shutil.disk_usage(root).free < needed for root in roots):
+            raise OSError(f"디스크 공간 부족 (필요 약 {(needed + 1024**2 - 1) // 1024**2} MB)")
 
     def _stream_to_file(self, spec: ArchiveSpec, response: Any, temp_zip: Path,
                         mode: str, downloaded: int, total_size: int) -> int:
@@ -571,7 +1083,7 @@ class RuntimeInstallManager:
         with temp_zip.open(mode) as output:
             while True:
                 if self._cancel.is_set():
-                    raise InterruptedError("태그 데이터 다운로드가 취소되었습니다.")
+                    raise InterruptedError(f"{spec.label} 다운로드가 취소되었습니다.")
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
@@ -585,13 +1097,118 @@ class RuntimeInstallManager:
                         percent=percent,
                         downloaded_mb=downloaded_mb,
                         total_mb=total_mb,
+                        bytes=downloaded, total=total_size,
                         message=(
                             f"{spec.label} 다운로드 중... {percent}% ({downloaded_mb}/{total_mb} MB)"
                             if total_size else f"{spec.label} 다운로드 중... {downloaded_mb} MB"
                         ),
                     )
                     last_update = now
+        self._set_state(bytes=downloaded, total=total_size,
+                        downloaded_mb=round(downloaded / 1024**2, 1), total_mb=total_mb)
+        if spec.key in {"character_pack", "preset_thumbs"} and total_size and downloaded != total_size:
+            raise OSError("다운로드가 완료되기 전에 연결이 종료되었습니다.")
         return downloaded
+
+    def _install_raw_file(self, spec: ArchiveSpec, temp_file: Path) -> int:
+        """압축이 아닌 아카이브 - 받은 파일 하나를 그대로 제자리에 놓는다.
+
+        ⚠️ 목표 이름으로 **바로** 옮기면 안 된다. 옮기는 도중에 서비스가 열면 반쪽 색인을
+           연다. `.install_tmp` 로 옮긴 뒤 같은 폴더 안에서 rename(원자적) 한다.
+        ⚠️ 이름은 spec 이 정한다(서버가 준 Content-Disposition 을 쓰지 않는다) - 응답이
+           경로를 끼워 넣어도 다른 곳에 쓰지 못한다.
+        """
+        name = spec.raw_name
+        if not name.endswith(spec.suffixes) or Path(name).name != name:
+            raise ValueError(f"안전하지 않은 {spec.label} 파일명입니다: {name}")
+        self._set_state(percent=92, message=f"{spec.label} 설치 중...")
+        target = self._archive_dir(spec) / name
+        staging = target.with_name(target.name + ".install_tmp")
+        try:
+            staging.unlink(missing_ok=True)
+        except Exception:
+            pass
+        # downloads_dir 와 data_dir 가 다른 볼륨일 수 있다(사용자가 user-data 를 옮긴 경우).
+        shutil.move(str(temp_file), str(staging))
+        if spec.key in {"style_variants", "preset_thumbs"}:
+            self._install_thumbnail_pack(spec, staging, target)
+        elif spec.key == "character_pack":
+            digest = hashlib.sha256()
+            with staging.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+                    digest.update(chunk)
+            generation_sha256 = digest.hexdigest()
+            manifest = self._character_pack_manifest(
+                staging, source_fingerprint=generation_sha256, staging_target=target)
+            staged_stat = staging.stat()
+            fingerprint = target.with_suffix(".sha256")
+            fingerprint_tmp = fingerprint.with_suffix(".sha256.install_tmp")
+            fingerprint_tmp.write_text(generation_sha256 + "\n", encoding="ascii")
+            source = target.with_suffix(".source")
+            source_tmp = source.with_suffix(".source.install_tmp")
+            source_tmp.write_text(spec.url + "\n", encoding="utf-8")
+            guard = self._character_pack_replace_guard
+            with self._character_pack_lock(), guard() if guard is not None else nullcontext():
+                self._character_pack_ready_cache = None
+                # 서비스가 없는 설치 경로에서도 이전 판의 색인은 버린다.
+                (target.parent / "ext-key-index.json").unlink(missing_ok=True)
+                # Invalidate the old receipt first, so an interrupted replacement
+                # can never pair a new body with the preceding generation.
+                fingerprint.unlink(missing_ok=True)
+                os.replace(staging, target)
+                os.replace(target.parent / "ext-key-index.json.install_tmp",
+                           target.parent / "ext-key-index.json")
+                os.replace(fingerprint_tmp, fingerprint)
+                os.replace(source_tmp, source)
+                target.with_suffix(".corrupt").unlink(missing_ok=True)
+                self._character_pack_ready_cache = (
+                    generation_sha256, staged_stat.st_size, staged_stat.st_mtime_ns, spec.url)
+            with self._lock:
+                self._downloads[spec.key]["items"] = manifest["count"]
+        else:
+            os.replace(staging, target)
+        self._set_state(percent=99, message=f"{spec.label} 설치 중... 1/1")
+        return 1
+
+    def _install_thumbnail_pack(self, spec: ArchiveSpec, staging: Path, target: Path) -> None:
+        preset = spec.key == "preset_thumbs"
+        opener = open_preset_thumbs if preset else open_variants
+        lock = self._preset_thumbs_lock if preset else self._style_variants_lock
+        digest = hashlib.sha256()
+        with staging.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+                digest.update(chunk)
+        try:
+            metadata, index = opener(staging, cache_write=False, validate_images=True)
+        except (ValueError, KeyError, TypeError):
+            # Preserve rejected bytes for diagnosis; do not overwrite a valid old pack.
+            staging.with_suffix(staging.suffix + ".corrupt").write_text(
+                "verification failed\n", encoding="utf-8", newline="\n")
+            raise
+        stat = staging.stat()
+        cache = target.parent / (PRESET_THUMBS_INDEX_NAME if preset else STYLE_VARIANTS_INDEX_NAME)
+        cache_tmp = cache.with_suffix(".json.install_tmp")
+        index._save(cache_tmp, signature=[str(target.resolve()), stat.st_size, stat.st_mtime_ns], strict=True)
+        fingerprint = target.with_suffix(".sha256")
+        fingerprint_tmp = fingerprint.with_suffix(".sha256.install_tmp")
+        fingerprint_tmp.write_text(digest.hexdigest() + "\n", encoding="ascii", newline="\n")
+        source = target.with_suffix(".source")
+        source_tmp = source.with_suffix(".source.install_tmp")
+        source_tmp.write_text(spec.url + "\n", encoding="utf-8", newline="\n")
+        with lock():
+            fingerprint.unlink(missing_ok=True)
+            os.replace(staging, target)
+            os.replace(cache_tmp, cache)
+            os.replace(source_tmp, source)
+            os.replace(fingerprint_tmp, fingerprint)  # Publish the receipt only after body, index and origin.
+            target.with_suffix(".corrupt").unlink(missing_ok=True)
+            staging.with_suffix(staging.suffix + ".corrupt").unlink(missing_ok=True)
+            generation = (digest.hexdigest(), stat.st_size, stat.st_mtime_ns, spec.url)
+            if preset:
+                self._preset_thumbs_ready_cache = generation
+                self._preset_thumbs_metadata_cache = (generation[:3], metadata)
+            else:
+                self._style_variants_ready_cache = generation
 
     def _extract_archive(self, spec: ArchiveSpec, temp_zip: Path) -> int:
         self._set_state(percent=90, message=f"{spec.label} 압축 해제 중...")
@@ -608,7 +1225,7 @@ class RuntimeInstallManager:
                 )
             for index, info in enumerate(members, 1):
                 if self._cancel.is_set():
-                    raise InterruptedError("태그 데이터 설치가 취소되었습니다.")
+                    raise InterruptedError(f"{spec.label} 설치가 취소되었습니다.")
                 filename = Path(info.filename).name
                 # basename 평탄화 + 확장자 화이트리스트 = path traversal 차단.
                 if not filename or filename in seen_names or not filename.endswith(spec.suffixes):
@@ -643,12 +1260,30 @@ class RuntimeInstallManager:
     def _set_state(self, **updates: Any) -> dict[str, Any]:
         with self._lock:
             self._download_state.update(updates)
+            phase = self._download_state.get("phase")
+            row = self._downloads.get(phase)
+            if row is not None:
+                if updates.get("error"):
+                    row.update(state="error", error=str(updates["error"]), retryable=True)
+                elif self._download_state.get("active"):
+                    row["state"] = "installing" if self._download_state.get("percent", 0) >= 90 else "downloading"
+                for field in ("bytes", "total", "percent"):
+                    if field in updates:
+                        row[field] = updates[field]
             self._download_state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            # Keep terminal results across handoffs; shared progress still belongs
+            # to the current worker. A new request for this key clears its result.
+            if phase in self._specs and not self._download_state.get("active") and self._download_state.get("error"):
+                self._download_results[phase] = dict(self._download_state)
             return dict(self._download_state)
 
 
 __all__ = [
     "BOOTSTRAP_DATA_FILES",
+    "CHARACTER_PACK_URL",
+    "EVENT_MAP_INDEX_APPROX_MB",
+    "EVENT_MAP_INDEX_NAME",
+    "EVENT_MAP_INDEX_URL",
     "BOOTSTRAP_TAGLIST_GLOB",
     "RuntimeInstallManager",
     "TAG_ARCHIVE_EXPECTED_COUNT",

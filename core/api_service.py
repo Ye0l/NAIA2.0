@@ -1,17 +1,28 @@
 import requests
+from core.generation_access_policy import generation_operation
+from core.webui_prompt_tokens import protect_webui_tokens
+from core.webui_custom_payload import disabled_script_names, normalize_custom_payload
 import zipfile
 import io, time, re, json
+import socket
+import ssl
+import threading
+import contextlib
+from contextlib import contextmanager
 import base64
 import copy
 import math
 import numpy as np
-import gc
 import ipaddress
 from pathlib import Path
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 from typing import Dict, Any, List, Optional
 from core.comfyui_service import ComfyUIService
+from core import local_generation_timeout
+from core.wildcard_processor import request_character_overrides
+from core.anima_engine.prompt_loras import split_lora_lines
+from core.ref_prompt_resolver import RefPromptError
 from core.comfyui_workflow_manager import ComfyUIWorkflowManager
 from core.resolution_utils import (
     apply_resolution_to_comfyui_workflow,
@@ -24,6 +35,7 @@ from core.nai_transparent_background import (
 )
 from core.reference_inset_service import (
     REFERENCE_INSET_V5_TAGS,
+    REFERENCE_INSET_V5_VERTICAL_TAGS,
     inject_reference_inset_into_prompt,
     reference_inset_should_inject_params,
     reference_inset_tags_for,
@@ -32,15 +44,22 @@ from core.reference_inset_service import (
 from core.character_settings import (
     character_params_from_settings,
     conditional_character_override_active,
+    QUEUED_CHARACTER_CAPTURE_KEY,
+    live_snapshot_if_capture_current,
+    queued_resolution_lock,
     loaded_character_module_is_active,
+    queued_resolve_settings,
+    store_roll_if_capture_current,
     read_character_roll_snapshot,
     read_reroll_on_generate,
     store_character_roll_snapshot,
+    strip_character_comment_tags,
 )
 from core.nai_model_contract import (
     BUILTIN_NAI_MODEL_SPECS,
     DEFAULT_NAI_MODEL_SPEC,
     NaiModelSpec,
+    apply_nai_fixed_params,
     nai_img2img_fallback_key,
     nai_key_from_exact_name,
     nai_key_from_metadata,
@@ -158,6 +177,189 @@ def _resolve_nai_model_key_loosely(model_value: Any) -> str:
     return recovered or text
 
 
+# NAI 생성 한 번의 **총** 대기 상한(초). 넘으면 Connection Lost 로 판정한다(사용자 지정 2026-10-07).
+# ⚠️ **시도마다가 아니라 생성 한 번에** 건다(사용자 제보 2026-10-09: 299초 동안 Generate 가 안 풀렸다).
+#    `call_generation_api` 가 가드를 하나 만들어 재시도까지 같은 시계로 잰다. 시도마다 새로 재면
+#    상한 직전에 끝난 실패(아래 524)가 다시 보내질 때마다 상한만큼 더 기다린다.
+# ⚠️ `requests` 의 timeout 은 '한 번 읽을 때' 의 상한이지 총 시간이 아니다. 조금씩이라도 바이트가
+#    오면(스트리밍 SSE) 영영 안 끝나고, 응답 전체를 기다리는 경로도 읽기마다 상한이 다시 시작된다.
+#    그래서 아래 `_nai_deadline_guard` 가 벽시계로 재고, 시간이 다 되면 연결을 끊어 막힌 읽기를 깨운다.
+NAI_REQUEST_DEADLINE_S = 135.0
+NAI_CONNECT_TIMEOUT_S = 30.0
+# Cloudflare 가 '원본 서버가 제때 답하지 않았다' 며 끊는 코드. NAI 는 우리 상한보다 **먼저**(실측 약 125초)
+# 이걸로 끊는다 - 그래서 135초 읽기 상한은 실제로는 거의 안 걸리고, 이 응답이 '시간 초과' 의 실제 모습이다.
+# Connection Lost 와 같은 실패로 다룬다: 서버는 이미 생성(과금)했을 수 있으니 다시 보내지 않는다.
+NAI_ORIGIN_TIMEOUT_STATUS = 524
+
+
+class NaiConnectionLost(Exception):
+    """NAI 요청이 총 대기 상한(NAI_REQUEST_DEADLINE_S) 안에 끝나지 않았다.
+
+    재시도하지 않는다 - 서버는 이미 생성(과금)했을 수 있어 다시 보내면 Anlas 를 두 번 물 수 있고,
+    재시도마다 상한만큼 더 기다리게 된다(3회면 6분 남짓).
+    """
+
+    def __init__(self, seconds: float = NAI_REQUEST_DEADLINE_S, origin_timeout_status: int | None = None):
+        if origin_timeout_status:
+            reason = f"NovelAI 서버가 제때 응답하지 않았습니다(HTTP {int(origin_timeout_status)})."
+        else:
+            reason = f"{int(seconds)}초 동안 응답을 받지 못했습니다."
+        super().__init__(
+            f"NAI 연결 끊김(Connection Lost): {reason} "
+            "NovelAI 서버 상태나 네트워크를 확인한 뒤 다시 생성해 주세요."
+        )
+
+
+class _NaiDeadlineGuard:
+    """NAI 요청 하나의 벽시계 상한. 시간이 다 되면 응답 연결을 끊어 막혀 있는 읽기를 깨운다.
+
+    쓰는 법:
+        guard = _NaiDeadlineGuard()
+        response = session.post(..., timeout=guard.request_timeout(), stream=True)
+        with guard.watch(response):
+            ... response 를 읽는다 ...
+    `watch` 블록 안에서 읽기 오류가 나면 시간 초과 때문인지 보고 NaiConnectionLost 로 바꿔 던진다.
+    """
+
+    def __init__(self, deadline_s: float | None = None):
+        self.deadline_s = float(deadline_s if deadline_s is not None else NAI_REQUEST_DEADLINE_S)
+        self._deadline = time.monotonic() + self.deadline_s
+        self._expired = threading.Event()
+
+    def remaining(self) -> float:
+        return self._deadline - time.monotonic()
+
+    def request_timeout(self) -> tuple[float, float]:
+        """`requests` 의 (연결, 읽기) 상한. 응답 머리를 기다리는 동안은 이 읽기 상한이 지킨다."""
+        remaining = max(0.1, self.remaining())
+        return (min(NAI_CONNECT_TIMEOUT_S, remaining), remaining)
+
+    def _expire(self, response) -> None:
+        self._expired.set()
+        _force_close_response(response)
+
+    @contextmanager
+    def watch(self, response):
+        remaining = self.remaining()
+        if remaining <= 0:
+            self._expire(response)
+            raise NaiConnectionLost(self.deadline_s)
+        timer = threading.Timer(remaining, self._expire, args=(response,))
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        except Exception as exc:
+            if self._expired.is_set() or isinstance(exc, requests.exceptions.Timeout):
+                raise NaiConnectionLost(self.deadline_s) from exc
+            raise
+        finally:
+            timer.cancel()
+        if self._expired.is_set():
+            # 끊긴 연결에서 읽기가 조용히 끝난 경우(예외 없이 iter 가 멈춤)도 같은 판정이다
+            raise NaiConnectionLost(self.deadline_s)
+
+
+def _force_close_response(response) -> None:
+    """다른 스레드에서 막혀 있는 소켓 읽기를 깨운다.
+
+    소켓을 `close()` 만 하면 이미 recv 에서 기다리는 스레드가 깨지 않을 수 있다(Linux).
+    `shutdown()` 을 먼저 불러 읽기를 끝낸 뒤 응답을 닫는다.
+    """
+    try:
+        raw = getattr(response, "raw", None)
+        sock = None
+        connection = getattr(raw, "_connection", None) or getattr(raw, "connection", None)
+        sock = getattr(connection, "sock", None)
+        if sock is None:
+            fp = getattr(raw, "_fp", None)
+            sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _tls12_ssl_context(*, system_store: bool = False) -> ssl.SSLContext:
+    """TLS 1.2 상한 판. 목적지는 requests 처럼 certifi 묶음으로, HTTPS 프록시는 urllib3 기본처럼 시스템 저장소로 검증한다."""
+    context = None
+    if not system_store:
+        try:
+            import certifi
+            context = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            context = None
+    if context is None:
+        context = ssl.create_default_context()
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+class _Tls12HttpAdapter(requests.adapters.HTTPAdapter):
+    """TLS 1.2 까지만 쓰는 연결. NAI 요청이 TLS 오류로 넘어진 뒤의 재시도에만 쓴다.
+
+    `[SSL: INVALID_SESSION_ID]` 는 TLS 1.3 핸드셰이크에서 서버가 되돌려 준 세션 ID 가 보낸 것과
+    다를 때 난다. 서버(Cloudflare)는 그대로 돌려주므로, 사이에 낀 보안 프로그램 · VPN · 프록시가
+    응답을 바꾼 것이다(사용자 제보 2026-10-23, 간헐적). TLS 1.2 에는 그 대조가 없어 같은 길로도
+    지나간다(image.novelai.net 은 TLS 1.2 로도 잇는다 - 2026-10-23 핸드셰이크 확인).
+    시스템 프록시를 타는 연결도 같은 판을 쓰게 프록시 쪽에도 건다 - HTTPS 프록시면 프록시와의 TLS 구간까지
+    (그 구간에서 깨지는 경우도 있다, Codex 리뷰 2026-10-23 MEDIUM).
+    """
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = _tls12_ssl_context()
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs.setdefault("ssl_context", _tls12_ssl_context())
+        if str(proxy).lower().startswith("https://"):
+            proxy_kwargs.setdefault("proxy_ssl_context", _tls12_ssl_context(system_store=True))
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
+def _nai_failed_before_sending(exc: BaseException) -> tuple[bool, bool]:
+    """연결 오류가 **요청을 보내기 전**(소켓 연결 · TLS 핸드셰이크)에 났나, 그중 TLS 핸드셰이크였나.
+
+    보내기 전에 끊긴 것만 마음 놓고 다시 보낼 수 있다 - 응답을 받기 시작한 뒤의 실패는 서버가 이미
+    생성(과금)했을 수 있다(Codex 리뷰 2026-10-23 HIGH). requests 는 urllib3 오류를 겹겹이 싸서 넘기고
+    프록시 오류는 한 겹 더 싼다 - 원인 사슬(args · reason · __cause__ · __context__)을 따라 내려가 본다.
+      - urllib3 NewConnectionError(이름 풀기 실패 포함) = 소켓 연결 단계
+      - ssl.SSLError 가 `do_handshake` 안에서 났다 = TLS 핸드셰이크 단계(본문을 읽다 난 TLS 오류는 recv 쪽에서 난다)
+    실측(2026-10-23, 로컬 소켓): 핸드셰이크 실패의 ssl.SSLError traceback 끝은 `wrap_socket -> _create -> do_handshake`,
+    연결 거부는 `_validate_conn -> connect -> _new_conn` 의 NewConnectionError.
+    """
+    import urllib3.exceptions
+
+    before_send = tls_handshake = False
+    seen: set[int] = set()
+    stack: list[Any] = [exc]
+    while stack:
+        item = stack.pop()
+        if not isinstance(item, BaseException) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, urllib3.exceptions.NewConnectionError):
+            before_send = True
+        elif isinstance(item, ssl.SSLError) and _raised_in_tls_handshake(item):
+            before_send = tls_handshake = True
+        stack.extend(item.args)
+        stack.extend(getattr(item, name, None) for name in ("reason", "__cause__", "__context__"))
+    return before_send, tls_handshake
+
+
+def _raised_in_tls_handshake(error: BaseException) -> bool:
+    tb = error.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "do_handshake":
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _get_loaded_middle_module(app_context, class_name: str):
     controller = getattr(app_context, "middle_section_controller", None)
     if hasattr(controller, "get_loaded_module_instance"):
@@ -166,6 +368,64 @@ def _get_loaded_middle_module(app_context, class_name: str):
         if module.__class__.__name__ == class_name:
             return module
     return None
+
+def _embed_stealth_pnginfo(image: Image.Image, chunks: Dict[str, str]) -> Image.Image:
+    """NAI 의 숨은 생성 정보 사본(알파 LSB · `stealth_pngcomp`)을 ``chunks`` 로 다시 심는다(열 우선 · 254|bit).
+
+    읽는 쪽은 `utils.image_info.ImageMetadataExtractor._read_stealth_pnginfo`. 알파는 255 로 채운 뒤 앞부분에만 비트를 싣는다.
+    그림이 담기에 너무 작으면 알파를 떼고(RGB) 돌려준다 - 낡은 사본을 남기지 않는다. 읽는 쪽은 서명을 첫 열에서만 찾으므로
+    높이가 120 보다 작아도 못 읽는다(같이 뗀다).
+    """
+    import gzip
+
+    blob = gzip.compress(json.dumps(chunks, ensure_ascii=False).encode('utf-8'))
+    bits = ''.join(f"{byte:08b}" for byte in b"stealth_pngcomp") + f"{len(blob) * 8:032b}"
+    bits += ''.join(f"{byte:08b}" for byte in blob)
+    rgba = image.convert('RGBA')
+    width, height = rgba.size
+    if height < 120 or len(bits) > width * height:
+        return rgba.convert('RGB')
+    alpha = np.full((width, height), 255, dtype=np.uint8)      # [x, y] - 열 우선으로 펴기 위해
+    flat = alpha.reshape(-1)
+    flat[:len(bits)] = 254 | np.frombuffer(bits.encode('ascii'), dtype=np.uint8) - 48
+    rgba.putalpha(Image.fromarray(alpha.T.copy(), mode='L'))
+    return rgba
+
+
+# NAI 오류 본문에 실려 오는 긴 base64(보낸 그림을 통째로 되돌려 준다)를 줄인다.
+# 실측 2026-11-19: V5 에 CR 이미지를 JSON 안 base64 로 보냈더니 400 메시지가 그 PNG 전체를 담아
+# 1,187,062자였다 - 토스트 · 생성 오류 · 로그가 그대로 받아 잘려 보였다.
+_ERROR_BASE64_RUN = re.compile(r"[A-Za-z0-9+/]{200,}={0,2}")
+
+
+def _shorten_base64_in_error(text: str) -> str:
+    return _ERROR_BASE64_RUN.sub(lambda m: f"{m.group(0)[:16]}…(base64 {len(m.group(0)):,}자 생략)", str(text or ""))
+
+
+V5_CHARACTER_REFERENCE_UNSUPPORTED = "현재 V5 Character Reference 지원 상태가 아닙니다."
+
+
+def _nai_unsupported_director_reference_message(status_code: int, body: str) -> str:
+    """NAI 가 "이 모델은 director reference(Character Reference)를 안 받는다" 고 답했으면 띄울 글. 아니면 "".
+
+    V5 CRef 는 NovelAI 출시 전에 NAIA 에서 미리 켰다(사용자 지시 2026-11-19 · 4.5F 사양). 출시 전 응답(실측):
+      400 {"statusCode":400,"message":"Validation error: model nai-diffusion-5-full doesn't support director reference images"}
+    재시도 세 번은 같은 답을 세 번 받을 뿐이다 - 호출부가 no_retry 로 바로 돌려준다.
+    """
+    if int(status_code or 0) != 400:
+        return ""
+    text = str(body or "")
+    if "support director reference" not in text:
+        return ""
+    if "diffusion-5" in text:
+        return V5_CHARACTER_REFERENCE_UNSUPPORTED
+    match = re.search(r'"message"\s*:\s*"([^"]+)"', text)
+    return f"이 모델은 Character Reference 를 지원하지 않습니다: {match.group(1) if match else text}"
+
+
+# WEBUI 연결 단계의 한도(초). 생성 한도(Settings)와 따로 둔다 - Off 여도 꺼진 서버에 매달리지 않게.
+WEBUI_CONNECT_TIMEOUT_SECONDS = 30
+
 
 class APIService:
     def _nai_registry_knows(self, model_key: Any) -> bool:
@@ -217,8 +477,10 @@ class APIService:
             except Exception:
                 pass
 
-            # 가비지 컬렉션
-            gc.collect()
+            # ⚠️ 여기서 gc.collect() 를 부르지 않는다(2026-11-02 실측). 전체 GC 한 번이 생성 한 장마다
+            #    0.26 -> 0.9초(히스토리가 쌓일수록 늘어남)를 쓰고, 그동안 GIL 을 쥐어 이벤트 루프도 멈췄다.
+            #    클릭 -> 표시 중앙값 3.46 -> 2.46초(같은 서버 교대 A/B 20장). PyQt 시절 Dummy 스레드
+            #    대책이었고 headless 에는 필요 없다 - 순환 참조는 파이썬 자동 GC 가 치운다.
         except Exception:
             pass
 
@@ -472,7 +734,42 @@ class APIService:
         params.pop("workflow", None)  # 사전 빌드 워크플로우 무효화 → 새 모드로 재빌드
         return descriptor
 
+    @generation_operation
     def call_generation_api(self, parameters: Dict[str, Any], progress_callback=None, preview_callback=None) -> Dict[str, Any]:
+        if isinstance(parameters, dict):
+            # 히스토리에서 다시 보낸 요청에는 그 그림의 레퍼런스 기록이 실려 온다 - 이번 장 것만 남게 비운다
+            parameters.pop('_executed_reference_slots', None)
+            parameters.pop('ref_prompt_picks', None)
+        try:
+            return self._call_generation_api(parameters, progress_callback=progress_callback,
+                                             preview_callback=preview_callback)
+        finally:
+            self._finish_ref_prompt(parameters)
+
+    @staticmethod
+    def _finish_ref_prompt(parameters: Dict[str, Any]) -> None:
+        """`ref:` 호출을 마무리한다 - 해석한 칸(그림 base64)은 생성 정보에 남기지 않고 고른 것만 짧게 남긴다.
+        프롬프트에는 호출 글을 되돌려 둔다(히스토리 · 다시 생성 · 파생 요청이 같은 호출을 다시 푼다)."""
+        if not isinstance(parameters, dict):
+            return
+        from core.ref_prompt_resolver import finish_main_prompt, ref_picks
+
+        cache = parameters.pop('_ref_prompt_cache', None)
+        tokens = parameters.pop('_ref_prompt_tokens', None)
+        original = parameters.pop('_ref_prompt_original_input', None)
+        if tokens and isinstance(original, list) and parameters.get('input') == original[1]:
+            # NAI 아닌 모드: 걷은 글을 아무도 안 고쳤으면 걷기 전 글 그대로(호출 자리가 끝으로 옮겨지지 않게 ·
+            # Codex 리뷰 #7). 누가 고쳤으면 예전처럼 끝에 붙인다.
+            parameters['input'] = original[0]
+            tokens = None
+        if cache:
+            parameters['ref_prompt_picks'] = ref_picks(cache)
+            # NAI: 호출 글은 프롬프트에 제자리 그대로 있다 - 와일드카드 호출만 고른 그림으로 바꿔 둔다(다시 굴리지 않게)
+            parameters['input'] = finish_main_prompt(parameters.get('input'), cache)
+        if tokens and isinstance(parameters.get('input'), str):
+            parameters['input'] = ", ".join(filter(None, [parameters['input'].strip(), *tokens]))
+
+    def _call_generation_api(self, parameters: Dict[str, Any], progress_callback=None, preview_callback=None) -> Dict[str, Any]:
         """
         파라미터의 'api_mode'에 따라 적절한 API 호출 메서드로 분기합니다.
         최대 5회까지 예외 발생 시 재시도합니다.
@@ -486,14 +783,25 @@ class APIService:
                 전달되면 NAI generate-image-stream(SSE)을 사용해 중간 이미지를 받습니다.
                 워커 스레드에서 호출되므로 스레드 안전하게 처리해야 함
         """
+        restore_network_tokens = None
+        if parameters.get('api_mode') == 'WEBUI' and isinstance(parameters.get('input'), str):
+            parameters['input'], restore_network_tokens = protect_webui_tokens(parameters['input'])
+        # E621 template lines are separators. Keep other ingress cleanup unchanged.
+        if parameters.get("_remote_queue_source") == "E621":
+            from core.e621_prompt_composer import clean_prompt
+            parameters["input"] = clean_prompt(parameters.get("input", ""))
+
         # 입력 프롬프트에서 주석 및 개행문자 처리
         if 'input' in parameters and isinstance(parameters['input'], str):
             original_prompt = parameters['input']
             cleaned_tags = []
             for tag in original_prompt.split(','):
-                processed_tag = tag.replace('\n', '').strip()
-                if processed_tag and not processed_tag.startswith('#'):
-                    cleaned_tags.append(processed_tag)
+                # LoRA 예약어(lora:KW:강도)가 한 줄에 따로 있으면 그 조각은 줄마다 나눈다 - 개행을 지우기만 하면 앞뒤
+                # 태그에 붙어(1girllora:wc:0.8 · lora:wc:0.8smile) 못 읽거나 생성이 멈췄다(Codex 09-30). 다른 조각은 그대로.
+                for piece in split_lora_lines(tag):
+                    processed_tag = piece.replace('\n', '').strip()
+                    if processed_tag and not processed_tag.startswith('#'):
+                        cleaned_tags.append(processed_tag)
 
             cleaned_prompt = ', '.join(cleaned_tags)
             if original_prompt != cleaned_prompt:
@@ -516,7 +824,11 @@ class APIService:
                 elif "resolution:" in v and v.startswith("resolution:"):
                     try:
                         fix_res_value = [int(l) for l in v[11:].split('x')]  # "resolution:" 부분 제거
-                        if len(fix_res_value) == 2:
+                        # ⚠️ 레퍼런스 인셋은 **캔버스**가 치수다. 여기서 덮으면 그림과 마스크는 1216x832 인데
+                        #    요청은 832x1216 으로 나간다(Codex 리뷰 2026-10-09). 태그만 걷는다.
+                        # 프리셋 벤치에서 크기를 골랐으면 그 크기가 이긴다(_preset_bench_size_pin · Codex 리뷰 11-20).
+                        if (len(fix_res_value) == 2 and not parameters.get('_reference_inset_pin')
+                                and not parameters.get('_preset_bench_size_pin')):
                             parameters['width'] = fix_res_value[0]
                             parameters['height'] = fix_res_value[1]
                     except:
@@ -583,7 +895,22 @@ class APIService:
                 print(f"   - Steps: {parameters.get('steps', 'default')}")
                 print(f"   - 정리된 프롬프트: '{cleaned_tags_prompt[:100]}...'")
 
+        if restore_network_tokens:
+            parameters['input'] = restore_network_tokens(parameters['input'])
         api_mode = parameters.get('api_mode', 'NAI') # 기본값은 NAI
+
+        # `ref:폴더:이름` 호출(사용자 지시 2026-11-25 · core/ref_prompt_resolver.py). NAI 는 요청 목(_call_nai_api)에서
+        # **부른 자리에서** 풀어 쓴다(호출 프롬프트 · Character Reference 칸). 다른 모드는 글만 걷는다(그림도 글도 안 넣음).
+        if (api_mode != "NAI" and isinstance(parameters.get('input'), str)
+                and '_ref_prompt_tokens' not in parameters):
+            from core.ref_prompt_resolver import split_ref_tokens
+            _ref_before = parameters['input']
+            parameters['input'], _ref_tokens = split_ref_tokens(parameters['input'])
+            parameters['_ref_prompt_tokens'] = _ref_tokens
+            if _ref_tokens:
+                parameters['_ref_prompt_original_input'] = [_ref_before, parameters['input']]
+            if _ref_tokens:
+                print(f"[REF] {api_mode} 는 ref: 를 쓰지 않습니다 - 걷기만 했습니다: {_ref_tokens}")
 
         if (
             parameters.get('artist_thumb_request')
@@ -620,12 +947,32 @@ class APIService:
 
         max_retries = 3  # 5회에서 3회로 줄임
         last_exception = None
+        # NAI: 총 대기 상한은 **첫 시도부터** 잰다 - 재시도는 남은 시간 안에서만 한다(NAI_REQUEST_DEADLINE_S 설명 참고)
+        nai_guard = _NaiDeadlineGuard() if api_mode == "NAI" else None
+
+        # 러너가 실행 중인 로컬 생성(COMFYUI)이면 중단 손잡이가 이 스레드에 묶여 있다 - 재시도 사이에서도 멈춘다.
+        # 시도가 돌려준 {'status': 'cancelled'} 는 아래에서 'error' 만 다시 보내므로 그대로 위로 간다(오류 아님).
+        from core.local_generation_cancel import CANCELLED_MESSAGE, current_handle
+        cancel_handle = current_handle()
+        if cancel_handle is not None and not cancel_handle.cancellable:
+            cancel_handle = None
+
+        def _retry_wait(seconds: float) -> None:
+            if nai_guard is not None:
+                seconds = min(seconds, max(0.0, nai_guard.remaining()))
+            if seconds > 0:
+                if cancel_handle is not None:
+                    cancel_handle.wait(seconds)
+                else:
+                    time.sleep(seconds)
 
         # ComfyUI 자동 모드 스왑 자격: basic(내장) eps/anima 워크플로우만(스펙: EPS↔ANIMA).
         # custom/bypass/free 워크플로우·artist thumbnail·사전 빌드 workflow dict·v_prediction은 제외.
         # 2회 실패 시 마지막(3회차) 시도에서 EPS↔ANIMA 전환해 모드/모델 불일치를 복구한다.
+        from core.anima_engine import integration
         comfyui_swap_eligible = (
             api_mode == "COMFYUI"
+            and not integration.is_managed_credential(parameters.get("credential"))
             and not parameters.get("comfyui_workflow_has_custom")
             and not parameters.get("artist_thumb_request")
             and not isinstance(parameters.get("workflow"), dict)
@@ -634,14 +981,28 @@ class APIService:
             ).strip().lower() in {"eps", "anima"}
         )
         pending_swap: Optional[Dict[str, Any]] = None
+        # NAI 가 TLS 오류로 넘어지면 남은 시도는 TLS 1.2 로 잇는다(_Tls12HttpAdapter 설명 참고).
+        force_tls12 = False
+        # 모든 시도가 '보내기 전 연결 실패' 였나 - 한 번이라도 다른 실패(받는 중 끊김 등 이미 생성됐을 수 있는 것)가
+        # 섞였으면 최종 실패에 transient 를 달지 않는다(Codex 리뷰 2026-10-23 HIGH).
+        # ⚠️ 서버 오류(502/503/504/520)는 넣지 않는다 - 모든 사용자에게 똑같이 오는 서버 장애이고 504/520 은
+        #    서버가 이미 생성했을 수 있다. 그때 Auto Gen 이 멈추던 예전 동작을 그대로 둔다(사용자 지시 2026-10-23:
+        #    드문 경우를 위해 잘 쓰던 사람이 피해를 보면 안 된다).
+        all_attempts_transient = True
+        # 로컬 생성(ComfyUI · WEBUI)의 시간 초과를 Auto Gen 재시도 체크박스로 다시 보냈나 - 그러면 마지막 시도의
+        # EPS<->ANIMA 자동 전환을 하지 않는다(시간 초과는 모드가 틀려서가 아니다).
+        timed_out_attempts = 0
 
         result = None
         for attempt in range(1, max_retries + 1):
+            if cancel_handle is not None and cancel_handle.cancelled:
+                print(f"[CANCEL] generation stopped before attempt {attempt}/{max_retries}", flush=True)
+                return {'status': 'cancelled', 'message': CANCELLED_MESSAGE}
             if attempt > 1:
                 print(f"[RETRY] 재시도 {attempt}/{max_retries}...")
             # 2회 실패 후 마지막 시도에서만 EPS↔ANIMA 자동 전환. 성공 시에만 result에
             # 스왑 정보를 실어(호출부가 UI 확정 + 노란 경고 토스트 처리).
-            if comfyui_swap_eligible and attempt == max_retries and pending_swap is None:
+            if comfyui_swap_eligible and attempt == max_retries and pending_swap is None and not timed_out_attempts:
                 pending_swap = self._swap_comfyui_sampling_mode(parameters)
                 if pending_swap:
                     print(
@@ -651,7 +1012,15 @@ class APIService:
                     )
             try:
                 if api_mode == "NAI":
-                    result = self._call_nai_api(parameters, progress_callback=progress_callback, preview_callback=preview_callback)
+                    if attempt > 1 and nai_guard.remaining() <= 0:
+                        # 앞 시도들이 상한을 다 썼다 - 더 보내지 않는다
+                        lost = NaiConnectionLost(nai_guard.deadline_s)
+                        print(f"❌ {lost}")
+                        return {'status': 'error', 'message': str(lost)}
+                    result = self._call_nai_api(
+                        parameters, progress_callback=progress_callback, preview_callback=preview_callback,
+                        deadline_guard=nai_guard, force_tls12=force_tls12,
+                    )
                 elif api_mode == "WEBUI":
                     result = self._call_webui_api(parameters)
                 elif api_mode == "COMFYUI":  # 🆕 새로 추가
@@ -663,22 +1032,62 @@ class APIService:
                 if result and result.get('status') == 'error':
                     error_msg = result.get('message', 'Unknown error')
                     print(f"[WARNING] API 오류 응답 (시도 {attempt}/{max_retries}): {error_msg}")
+                    # 다시 보내면 안 되는 실패(NAI Connection Lost - 이미 과금됐을 수 있다)는 그대로 돌려준다
+                    if result.get('no_retry'):
+                        # 로컬 생성의 시간 초과만 예외 - Auto Gen 이 도는 중이고 Settings > 생성의 재시도 체크박스가
+                        # 켜져 있으면 같은 장을 다시 보낸다(사용자 지정 2026-11-24). NAI 는 timeout 표식을 달지 않는다.
+                        if (result.get('timeout') and api_mode in ("COMFYUI", "WEBUI")
+                                and local_generation_timeout.retry_timeout_in_auto_gen(self.app_context)):
+                            timed_out_attempts += 1
+                            all_attempts_transient = False
+                            if attempt < max_retries:
+                                print(f"[RETRY] local generation timeout - retry in Auto Gen ({attempt}/{max_retries})", flush=True)
+                                _retry_wait(1)
+                                continue
+                            return {'status': 'error', 'message': f"{error_msg} ({attempt}회 시도)"}
+                        return {'status': 'error', 'message': error_msg}
 
                     # HTTP 520 등 서버 오류는 재시도 가능
-                    if 'HTTP 520' in error_msg or 'HTTP 502' in error_msg or 'HTTP 503' in error_msg or 'HTTP 504' in error_msg:
+                    server_error = (
+                        'HTTP 520' in error_msg or 'HTTP 502' in error_msg
+                        or 'HTTP 503' in error_msg or 'HTTP 504' in error_msg
+                    )
+                    # NAI 연결 · TLS 단계 실패도 서버 오류처럼 간격을 두고 보낸다 - 1초 간격 세 번은
+                    # 같은 순간에 다 걸려 넘어졌다(사용자 제보 2026-10-23 INVALID_SESSION_ID).
+                    connection_error = bool(result.get('transient'))
+                    if not connection_error:
+                        all_attempts_transient = False
+                    if result.get('tls_error') and not force_tls12:
+                        force_tls12 = True
+                        print("[RETRY] TLS 오류 - 남은 시도는 TLS 1.2 로 잇습니다.")
+                    if server_error or connection_error:
                         if attempt < max_retries:
-                            print(f"[WAIT] 서버 오류 감지. {2 * attempt}초 후 재시도합니다...")
-                            time.sleep(2 * attempt)  # 점진적으로 대기 시간 증가
+                            kind = "연결" if connection_error else "서버"
+                            print(f"[WAIT] {kind} 오류 감지. {2 * attempt}초 후 재시도합니다...")
+                            _retry_wait(2 * attempt)  # 점진적으로 대기 시간 증가
                             continue
 
                     # 재시도할 수 없는 오류는 즉시 반환
                     last_exception = error_msg
                     if attempt < max_retries:
-                        time.sleep(1)  # 1초 대기 후 재시도
+                        _retry_wait(1)  # 1초 대기 후 재시도
                         continue
                     else:
                         # 마지막 시도에서도 실패하면 에러 반환
-                        return {'status': 'error', 'message': f"API 호출 실패 (최대 재시도 3회 초과): {error_msg}"}
+                        failure = {'status': 'error', 'message': f"API 호출 실패 (최대 재시도 3회 초과): {error_msg}"}
+                        # 일시 오류 표식(보내기 전 연결 실패뿐) - Auto Gen 은 이 한 번으로 끝나지 않고 잠시 뒤 이어 간다(generation_runner).
+                        if api_mode == "NAI" and all_attempts_transient:
+                            failure['transient'] = True
+                        return failure
+
+                # 레퍼런스 인셋: 결과에서 인셋 칸을 잘라 내고 그린 부분만 남긴다(사용자 지정 2026-10-09).
+                if result and result.get('status') == 'success' and parameters.get('_reference_inset_crop_left'):
+                    result = self._crop_reference_inset_result(result, parameters)
+
+                # 레퍼런스 인셋: 넣었던 인셋 태그(split screen 등)를 결과 그림의 메타데이터와 요청 파라미터(히스토리의 생성
+                # 정보)에서 걷는다(사용자 지시 2026-10-18 - Outpainting · Enhance 같은 후처리가 그 태그를 이어받아 부작용).
+                if parameters.get('_reference_inset_injected_tags'):
+                    result = self._strip_reference_inset_tags(result, parameters)
 
                 # Check if cropped_image_request is enabled
                 if result and result.get('status') == 'success' and parameters.get('cropped_image_request'):
@@ -694,8 +1103,9 @@ class APIService:
             except Exception as e:
                 print(f"[WARNING] API 호출 실패 (시도 {attempt}/{max_retries}): {e}")
                 last_exception = e
+                all_attempts_transient = False
                 if attempt < max_retries:
-                    time.sleep(1)  # 1초 대기 후 재시도 (필요에 따라 시간 조정 가능)
+                    _retry_wait(1)  # 1초 대기 후 재시도 (필요에 따라 시간 조정 가능)
                 else:
                     # 마지막 시도에서도 실패하면 에러 반환
                     return {'status': 'error', 'message': f"API 호출 실패 (최대 재시도 3회 초과): {e}"}
@@ -791,6 +1201,10 @@ class APIService:
     # V5 multipart 에서 **파트로 떼어 보내야 하는** parameters 필드.
     # 값은 base64 문자열이고, 떼어낸 뒤 JSON 에는 파트 이름만 남긴다.
     _NAI_MULTIPART_BLOB_FIELDS = ("image", "mask")
+    # 목록으로 오는 이미지 필드 - 장마다 파트 하나(`<필드>_<번호>`), JSON 목록에는 그 이름들이 남는다.
+    # Character Reference(director) 이미지가 그렇다. base64 그대로 두면 V5 가 위와 같은 400 을 준다
+    # (실측 2026-11-19 · V5FM + CR 1장 - V5 CRef 사전 활성화 시험).
+    _NAI_MULTIPART_BLOB_LIST_FIELDS = ("director_reference_images",)
 
     @staticmethod
     def _nai_request_body_kwargs(payload: Dict[str, Any], multipart: bool) -> Dict[str, Any]:
@@ -825,12 +1239,33 @@ class APIService:
                     continue                  # base64 가 아니면 이미 파트 이름일 수 있다
                 parameters[field] = field     # JSON 은 파트를 **이름으로** 가리킨다
                 parts[field] = (field, raw, "image/png")
+            for field in APIService._NAI_MULTIPART_BLOB_LIST_FIELDS:
+                values = parameters.get(field)
+                if not isinstance(values, list):
+                    continue
+                names = []
+                for index, encoded in enumerate(values):
+                    if not isinstance(encoded, str) or not encoded:
+                        names.append(encoded)
+                        continue
+                    try:
+                        raw = base64.b64decode(encoded, validate=True)
+                    except Exception:
+                        names.append(encoded)  # base64 가 아니면 이미 파트 이름일 수 있다
+                        continue
+                    name = f"{field}_{index}"
+                    names.append(name)
+                    parts[name] = (name, raw, "image/png")
+                parameters[field] = names
         body = json.dumps(payload, ensure_ascii=False)
         files: Dict[str, Any] = {"request": ("blob", body, "application/json")}
         files.update(parts)
         return {"files": files}
 
-    def _call_nai_api(self, params: Dict[str, Any], progress_callback=None, preview_callback=None) -> Dict[str, Any]:
+    @generation_operation
+    def _call_nai_api(self, params: Dict[str, Any], progress_callback=None, preview_callback=None,
+                      deadline_guard: "_NaiDeadlineGuard | None" = None,
+                      force_tls12: bool = False) -> Dict[str, Any]:
         """NovelAI 이미지 생성 API를 호출합니다.
 
         preview_callback이 전달되고 기본 txt2img(generate) 액션이면
@@ -838,6 +1273,10 @@ class APIService:
         """
         try:
             # 🆕 멀티 계정 지원: 라운드 로빈 토큰 선택
+            # 모델이 고정하는 값(Medium: 14스텝 등)을 **아래 유료 판정보다 먼저** 맞춘다 -
+            # 저장된 steps 40 이 실려 오면 실제로는 14스텝으로 나갈 요청을 유료로 보고
+            # 계정을 고른다. 여기서는 키를 아는 경우만 맞고, 정식 판정은 모델을 확정한 뒤 한 번 더 한다.
+            apply_nai_fixed_params(self.app_context, params)
             # ⚠️ 이번 생성이 Anlas 를 물면 동적 할당의 잣대를 Anlas 로 바꾼다 -
             #    V5 무료 사용량 % 는 유료 모드에서 안 움직여 균등화가 멎는다.
             #    판정은 `nai_free_usage` 한 곳이 한다(화면·집계와 같은 자).
@@ -877,6 +1316,13 @@ class APIService:
                 model_spec = resolve_nai_model_for_context(self.app_context, model_key)
             selected_model_spec = model_spec
             model_name = model_spec.api_model
+            # 서버가 고정하는 생성값을 **나가는 자리에서** 맞춘다(Medium: steps 14 ·
+            # k_euler_ancestral · karras · cfg_rescale 0). 다른 값을 보내도 서버가 고쳐
+            # 쓰지만(실측 2026-10-09), 맞춰 보내야 진행률 · 히스토리 · 무료 집계가 실제와 같다.
+            # ⚠️ **여기가 목이다** - 화면을 거치지 않는 요청(자동 생성 · 프리셋 미리보기 ·
+            #    메타데이터 리플레이)도 전부 이 자리를 지난다.
+            if selected_model_spec.fixed_params:
+                params.update(copy.deepcopy(dict(selected_model_spec.fixed_params)))
 
             # ✅ Img2Img 분기 처리
             is_img2img = 'image_bytes' in params and params['image_bytes'] is not None
@@ -1022,10 +1468,29 @@ class APIService:
             try:
                 if reference_inset_should_inject_params(params, app_context=self.app_context):
                     _inset_tags = reference_inset_tags_for(params, app_context=self.app_context)
+                    # **이 코드가 넣는** 태그를 적어 둔다 - 생성이 끝나면 결과 · 히스토리에서 걷는다(사용자 지시 2026-10-18).
+                    # 사용자가 직접 쓴 같은 태그는 넣지 않으므로(이미 있다) 적히지 않고 남는다. 재시도에서는 앞 시도가
+                    # 넣은 것이 이미 들어 있으니 모아 둔다.
+                    _lowered = str(params.get('input', '') or '').lower()
+                    _injected = [tag for tag in _inset_tags if tag not in _lowered]
+                    # 랜덤 시점의 훅이 먼저 넣은 것도 '넣은 것' 이다(Codex 리뷰). **이 요청의** 프롬프트 런 기록에서 읽는다 -
+                    # 훅이 맥락 metadata 에 적은 것을 런이 이어받는다. 전역의 '지금 맥락' 은 다른 Random 이 바꿔 놓을 수 있다.
+                    try:
+                        _run_id = str(params.get('prompt_run_id') or '')
+                        _registry = getattr(self.app_context, 'pipeline_run_registry', None)
+                        _run = _registry.get_prompt_run(_run_id) if (_run_id and _registry is not None) else None
+                        _hooked = (getattr(_run, 'metadata', None) or {}).get('reference_inset_injected_tags') or []
+                        _injected += [str(tag) for tag in _hooked if str(tag).lower() in _lowered]
+                    except Exception:
+                        pass
+                    if _injected:
+                        params['_reference_inset_injected_tags'] = sorted(
+                            set(params.get('_reference_inset_injected_tags') or []) | set(_injected))
                     cleaned_input = inject_reference_inset_into_prompt(
                         params.get('input', '') or '',
                         _inset_tags,
-                        after_prefix=(_inset_tags is REFERENCE_INSET_V5_TAGS),
+                        after_prefix=(_inset_tags is REFERENCE_INSET_V5_TAGS
+                                      or _inset_tags is REFERENCE_INSET_V5_VERTICAL_TAGS),
                     )
                     if cleaned_input != params.get('input', ''):
                         params['input'] = cleaned_input
@@ -1055,10 +1520,31 @@ class APIService:
             # 에만 넣으면 두 자리가 어긋난다(사용자 실측 2026-08-25).
             nai_input_override: str | None = None
 
+            # `ref:` 호출 - 부른 자리에서 풀어 쓴다(메인 = 호출 프롬프트 · 네거티브는 메인 네거티브 끝에).
+            # params['input'] 은 고치지 않는다(호출 글이 남아야 기록 · 재시도가 같은 호출을 안다) - 나가는 글만.
+            from core.nai_character_reference_spec import cr_profile as _ref_cr_profile
+            from core.ref_prompt_resolver import RefCallSession
+
+            def _ref_library():
+                from core.ref_vibe_library import get_ref_vibe_library
+                return get_ref_vibe_library(self.app_context)
+
+            _ref_session = RefCallSession(
+                _ref_library, params.get('_ref_prompt_cache') or {},
+                profile=_ref_cr_profile(model_spec), inpainting=(action_type == "infill"), model_name=model_name)
+            _ref_input, _ref_negative = _ref_session.render(params.get('input', ''), "main")
+            _nai_negative = params.get('negative_prompt', '')
+            if _ref_negative:
+                _nai_negative = ", ".join(filter(None, [str(_nai_negative or '').strip(), _ref_negative]))
+                api_parameters["negative_prompt"] = _nai_negative
+            # 해석을 params 에 둔다 - 재시도가 같은 그림을 쓰고, 끝나면 기록으로 바뀐다(_finish_ref_prompt)
+            if _ref_session.cache:
+                params['_ref_prompt_cache'] = _ref_session.cache
+
             # V4 특화 설정 (기존과 동일)
             if model_spec.uses_v4_payload:
-                main_prompt = params.get('input', '')
-                negative_prompt = params.get('negative_prompt', '')
+                main_prompt = _ref_input
+                negative_prompt = _nai_negative
 
                 api_parameters.update({
                     'params_version': 3,
@@ -1091,7 +1577,18 @@ class APIService:
                 char_source = None
                 characters, ucs, character_positions, character_ids = [], [], [], []
 
-                if params.get('sketchbook_character_prompts'):
+                if (isinstance(params.get("_session_pool_characters"), dict)
+                        and not params.get("_inpaint_session_characters")):
+                    # Request-local pool selection outranks the live roll/freeze, but
+                    # never becomes either. Preserve UUIDs for session-roll/images.
+                    char_source = "SessionPoolRequest"
+                    selected = params["_session_pool_characters"]
+                    characters = list(selected["characters"])
+                    ucs = list(selected["uc"])
+                    character_ids = list(selected["character_ids"])
+                    character_positions = list(selected["character_positions"])
+                elif params.get('_inpaint_session_characters') or params.get('sketchbook_character_prompts'):
+                    # An inpaint session owns even an absent/empty list: no main fallback.
                     # 1) Sketchbook / Img2ImgWindow 오버라이드
                     #
                     # ⚠️ **좌표를 함께 읽는다.** 예전엔 여기서 위치를 통째로 버려
@@ -1103,7 +1600,7 @@ class APIService:
                     #    아래 `coords_given` 은 **전원분 좌표가 있을 때만** 켜지므로,
                     #    좌표 없는 캐릭터가 섞이면 예전과 같이 use_order 로 떨어진다.
                     char_source = "Sketchbook"
-                    for item in params['sketchbook_character_prompts']:
+                    for item in params.get('sketchbook_character_prompts') or []:
                         if isinstance(item, tuple):
                             characters.append(item[0])
                             ucs.append(item[1] or "")
@@ -1122,7 +1619,7 @@ class APIService:
                         nai_char_data = generation_request.nai_characters
                         characters = list(nai_char_data.characters)
                         ucs = list(nai_char_data.uc)
-                        character_ids = [str(index + 1) for index in range(len(characters))]
+                        character_ids = list(params.get("character_ids") or [str(index + 1) for index in range(len(characters))])
                         character_positions = [pos.to_dict() for pos in nai_char_data.character_positions]
 
                     elif params.get('character_asset_request') and params.get('characters'):
@@ -1152,7 +1649,8 @@ class APIService:
                         character_positions = params.get('character_positions', [])
                         character_ids = list(params.get('_executed_character_ids') or params.get('character_ids') or [])
 
-                    elif params.get('_skip_character_late_binding'):
+                    elif params.get('_skip_character_late_binding') or params.get('_reference_inset_skip_characters'):
+                        # (인셋의 가상 캐릭터가 비어 있을 때도 여기다 - 우회 모드는 메인 슬롯을 쓰지 않는다. 2026-10-18)
                         # 4-1) 캐릭터 소유자가 요청자 자신인 경우(Interactive 모드) — 모듈/스냅샷/
                         # 스트림 freeze 에서 캐릭터를 끌어오지 않는다. 캐릭터가 있으면 위의
                         # EarlyBinding/SavedParams 로 이미 실렸고, 없으면 '없는 것'이 정답이다.
@@ -1228,62 +1726,114 @@ class APIService:
                         # override wins, a disabled module / no active frames yields NO
                         # characters (a stale snapshot is NOT consumed while inactive), and
                         # only then does the reroll_on_generate gate apply:
-                        #   - reroll OFF (default) / Ollama → prefer_snapshot=True: reuse the
+                        #   - reroll OFF (default) → prefer_snapshot=True: reuse the
                         #     roll Random/Refresh produced so preview == random == generate.
                         #   - reroll ON (or no snapshot yet) → prefer_snapshot=False: FRESH
                         #     expansion, then stored below so the preview reflects what was
-                        #     generated. ollama_auto_boost is OR'd in for robustness, but
-                        #     reroll_on_generate is the primary gate.
+                        #     generated. (Auto Boost 는 캐릭터 프롬프트를 접지하지 않아 롤을 고정하지 않는다 —
+                        #     옛 Ollama Boost 의 고정은 2026-09-26 회수.)
                         if not characters:
-                            _char_mode = params.get("api_mode", "NAI")
-                            _reroll_on_generate = read_reroll_on_generate(self.app_context, _char_mode)
-                            _prefer_snapshot = (not _reroll_on_generate) or getattr(
-                                self.app_context, "ollama_auto_boost", False
-                            )
-                            # Capture whether a reusable snapshot existed BEFORE resolving,
-                            # so we know if the result is a reuse (don't re-store) or a fresh
-                            # expansion (store, unless it's a per-run conditional override).
-                            _had_snapshot = (
-                                _prefer_snapshot
-                                and read_character_roll_snapshot(self.app_context, _char_mode) is not None
-                            )
-                            _had_override = conditional_character_override_active(self.app_context)
-                            char_params = character_params_from_settings(
-                                self.app_context,
-                                mode=_char_mode,
-                                prefer_snapshot=_prefer_snapshot,
-                            )
-                            if char_params and char_params.get("characters"):
-                                char_source = "Snapshot" if _had_snapshot else "HeadlessSettings"
-                                characters = char_params["characters"]
-                                ucs = char_params.get("uc", [])
-                                # POS: AUTO 든 CUSTOM 이든 채워진다.
-                                #   CUSTOM - 슬롯이 기억하는 사용자 좌표
-                                #   AUTO   - 여기서 굽는 하드코딩 배치(사용자 지정)
-                                # 좌표는 굴림의 일부가 아니라 슬롯에 붙은 정적 속성이라
-                                # 스냅샷을 거치지 않고 설정에서 곧장 읽는다.
-                                #
-                                # ⚠️ `count` 를 **실제로 나갈 캐릭터 수**로 준다. 조건부
-                                #    규칙이 캐릭터를 더하거나 빼면 설정의 활성 슬롯 수와
-                                #    갈리는데, 그때 좌표 개수가 어긋나면 아래 coords_given
-                                #    이 꺼져 배치가 통째로 조용히 사라진다.
-                                from core.character_settings import character_positions_for_mode
+                            # Auto Gen 이 다음 컷을 미리 만드는 동안(`pipeline_swap_lock`) 공용 current_prompt_context 가
+                            # 그 컷의 것으로 잠깐 바뀐다 - 조건부 결과 · 굴림 기록이 남의 맥락을 읽고 쓰지 않게 이 컷의
+                            # 캐릭터 풀기 전체를 같은 잠금 안에서 한다(Codex 리뷰 · 사용자 지시 2026-11-02). 네트워크는 없다.
+                            from core.headless_random_prompt_service import pipeline_swap_lock
 
-                                character_positions = character_positions_for_mode(
-                                    self.app_context, _char_mode, count=len(characters)
-                                )
-                                character_ids = list(char_params.get("character_ids") or [])
-                                # Persist a genuine fresh roll (reroll ON, or snapshot was
-                                # empty) so the preview reflects what was generated. Never
-                                # persist a reused snapshot or a per-run conditional override.
-                                if not _had_snapshot and not _had_override:
-                                    store_character_roll_snapshot(
-                                        self.app_context,
-                                        {
+                            with pipeline_swap_lock(self.app_context):
+                                _char_mode = params.get("api_mode", "NAI")
+                                _had_override = conditional_character_override_active(self.app_context)
+                                # 큐에 넣는 순간 떠 둔 캐릭터 설정(사용자 제보 2026-11-02 - 생성 중에 고친 캐릭터가
+                                # 이미 쌓인 장에 들어갔다). 조건부 결과가 이기는 런은 예전처럼 지금 값을 쓴다 -
+                                # 조건부는 그 런의 프롬프트 맥락을 따라가고, 사본에는 그것이 없다.
+                                _capture = params.get(QUEUED_CHARACTER_CAPTURE_KEY)
+                                if (not isinstance(_capture, dict) or _had_override
+                                        or not isinstance(_capture.get("settings"), dict)
+                                        or str(_capture.get("mode") or "") != str(_char_mode or "NAI").upper()):
+                                    _capture = None
+                                if _capture is not None:
+                                    _reroll_on_generate = bool(_capture["settings"].get("reroll_on_generate"))
+                                else:
+                                    _reroll_on_generate = read_reroll_on_generate(self.app_context, _char_mode)
+                                _prefer_snapshot = not _reroll_on_generate
+                                _resolve_kwargs = {}
+                                _resolve_settings = None
+                                # 사본으로 풀 때는 풀 확인부터 전개까지 풀 · 편집이 끼지 못한다(`queued_resolution_lock`).
+                                with (queued_resolution_lock(self.app_context) if _capture is not None
+                                      else contextlib.nullcontext()):
+                                    if _capture is not None:
+                                        _snapshot = _capture.get("snapshot")
+                                        if isinstance(_capture.get("shared_roll"), dict):
+                                            # 시퀀스의 뒤 컷 - 첫 컷이 굴린 캐릭터를 그대로 쓴다(사용자 지정 2026-09-13:
+                                            # 전 컷이 첫 컷의 캐릭터를 공유). 재굴림 켬이어도 컷마다 다시 굴리지 않는다.
+                                            _snapshot = _capture["shared_roll"]
+                                            _prefer_snapshot = True
+                                        elif _snapshot is None and _prefer_snapshot:
+                                            # 누를 때는 굴린 값이 없었지만 앞 장이 그사이 굴려 두었다 - 설정이 그대로면
+                                            # 예전처럼 그 값을 이어 쓴다(재굴림 끔 = 한 번 굴린 값 유지). 비교와 읽기는 한 잠금 안에서.
+                                            _snapshot = live_snapshot_if_capture_current(self.app_context, _capture, _char_mode)
+                                        # 풀이 사라진 세션 슬롯은 누를 때의 굴림으로(재굴림 켬이면 그 값을 고정 슬롯으로).
+                                        _resolve_settings, _pool_pinned = queued_resolve_settings(
+                                            _capture, _snapshot if _prefer_snapshot else _capture.get("snapshot"))
+                                        # 누를 때 풀 📌 고정이 덮던 슬롯은 풀이 사라져도 일반 Freeze 가 아니라 그때의 풀 값이다
+                                        # (Codex 리뷰 3차: Freeze=A · 풀 고정=B · 풀 비우기 -> A 가 나갔다).
+                                        _frozen = {sid: value for sid, value in (_capture.get("frozen") or {}).items()
+                                                   if not (sid in _pool_pinned and sid in (_capture.get("pool_pinned") or ()))}
+                                        _resolve_kwargs = {
+                                            "settings": _resolve_settings,
+                                            "snapshot_override": _snapshot,
+                                            "frozen_override": _frozen,
+                                            "pinned": _pool_pinned or None,
+                                        }
+                                    # Capture whether a reusable snapshot existed BEFORE resolving,
+                                    # so we know if the result is a reuse (don't re-store) or a fresh
+                                    # expansion (store, unless it's a per-run conditional override).
+                                    _had_snapshot = _prefer_snapshot and (
+                                        _resolve_kwargs["snapshot_override"] is not None if _capture is not None
+                                        else read_character_roll_snapshot(self.app_context, _char_mode) is not None
+                                    )
+                                    # 📌 Freeze 의 와일드카드 구성요소도 누를 때의 것 - 공용 저장소를 바꾸지 않고 이 요청의
+                                    # 전개에만 준다(Codex 리뷰 4차: 누른 뒤 Freeze 한 구성요소가 쌓인 장에 들어갔다).
+                                    with (request_character_overrides(_capture.get("components")) if _capture is not None
+                                          else contextlib.nullcontext()):
+                                        char_params = character_params_from_settings(
+                                            self.app_context,
+                                            mode=_char_mode,
+                                            prefer_snapshot=_prefer_snapshot,
+                                            **_resolve_kwargs,
+                                        )
+                                    if char_params and char_params.get("characters"):
+                                        char_source = "Snapshot" if _had_snapshot else "HeadlessSettings"
+                                        characters = char_params["characters"]
+                                        ucs = char_params.get("uc", [])
+                                        # POS: AUTO 든 CUSTOM 이든 채워진다.
+                                        #   CUSTOM - 슬롯이 기억하는 사용자 좌표
+                                        #   AUTO   - 여기서 굽는 하드코딩 배치(사용자 지정)
+                                        # 좌표는 굴림의 일부가 아니라 슬롯에 붙은 정적 속성이라
+                                        # 스냅샷을 거치지 않고 설정에서 곧장 읽는다.
+                                        #
+                                        # ⚠️ `count` 를 **실제로 나갈 캐릭터 수**로 준다. 조건부
+                                        #    규칙이 캐릭터를 더하거나 빼면 설정의 활성 슬롯 수와
+                                        #    갈리는데, 그때 좌표 개수가 어긋나면 아래 coords_given
+                                        #    이 꺼져 배치가 통째로 조용히 사라진다.
+                                        from core.character_settings import character_positions_for_mode
+
+                                        character_positions = (
+                                            char_params["character_positions"] if "character_positions" in char_params
+                                            else character_positions_for_mode(
+                                                self.app_context, _char_mode, count=len(characters),
+                                                settings=_resolve_settings)
+                                        )
+                                        character_ids = list(char_params.get("character_ids") or [])
+                                        # Persist a genuine fresh roll (reroll ON, or snapshot was
+                                        # empty) so the preview reflects what was generated. Never
+                                        # persist a reused snapshot or a per-run conditional override.
+                                        # 사본으로 굴렸으면 그사이 설정이 그대로일 때만 남긴다 - 고친 슬롯에 옛 글의 굴림이
+                                        # 붙는다. 비교와 저장은 편집과 같은 잠금 안에서(`store_roll_if_capture_current`).
+                                        _rolled = {
                                             "characters": characters,
                                             "uc": ucs,
                                             "character_ids": character_ids,
                                             "wildcard_rolls": char_params.get("wildcard_rolls"),
+                                            "session_generation": char_params.get("session_generation"),
                                             # ⚠️ 페이로드를 **손으로 조립**하는 자리라, 굴림에
                                             #    새 항목이 생기면 여기도 같이 늘려야 한다.
                                             #    `shares`(슬롯이 아래로 물려주는 전개값)를
@@ -1291,9 +1841,36 @@ class APIService:
                                             #    에서만 조용히 죽어 있었다 - Random 경로는
                                             #    params 를 통째로 넘겨서 멀쩡했다(사용자 제보).
                                             "shares": char_params.get("shares"),
-                                        },
-                                        _char_mode,
-                                    )
+                                        }
+                                        if not _had_snapshot and not _had_override:
+                                            if _capture is None:
+                                                store_character_roll_snapshot(self.app_context, _rolled, _char_mode)
+                                            else:
+                                                store_roll_if_capture_current(self.app_context, _capture, _rolled, _char_mode)
+                                        if (_capture is not None and _capture.get("share_roll")
+                                                and not isinstance(_capture.get("shared_roll"), dict)):
+                                            # 같은 사본을 든 시퀀스의 뒤 컷이 첫 컷의 이 캐릭터를 그대로 쓴다(위 `shared_roll`).
+                                            _capture["shared_roll"] = _rolled
+
+                # `#주석` 은 캐릭터 프롬프트 · 네거티브에서도 걷는다(사용자 지정 2026-10-11 - 메인 프롬프트와 같은 규칙).
+                # 슬롯 전개가 이미 걷지만 그 길을 안 타는 소스(인페인트 세션 · Interactive · 즉시 생성 · 저장된 요청)가
+                # 있어, 조립하는 이 목에서 한 번 더 건다. 주석이 없으면 아무것도 바꾸지 않는다.
+                if characters:
+                    characters, ucs, character_positions, character_ids = strip_character_comment_tags(
+                        characters, ucs, character_positions, character_ids)
+                    # 캐릭터 프롬프트 안의 `ref:` 호출 - 그 슬롯에서 풀어 쓴다(사용자 지시 2026-11-25).
+                    # 의상 · 스타일 = 부른 자리에 · 캐릭터 그림 = 슬롯 대치 · 네거티브 = 그 캐릭터 네거티브 끝에.
+                    # 새 목록으로(params · 굴림 사본의 목록을 그대로 가리킬 수 있다).
+                    characters, ucs = list(characters), list(ucs)
+                    for _slot, _prompt in enumerate(characters):
+                        _rendered, _slot_negative = _ref_session.render(_prompt, "char", _slot)
+                        characters[_slot] = _rendered
+                        if _slot_negative:
+                            while len(ucs) <= _slot:
+                                ucs.append("")
+                            ucs[_slot] = ", ".join(filter(None, [str(ucs[_slot] or '').strip(), _slot_negative]))
+                    if _ref_session.cache:
+                        params['_ref_prompt_cache'] = _ref_session.cache
 
                 # 공통 적용: 정규화된 캐릭터 데이터를 v4_prompt에 추가
                 if characters:
@@ -1332,9 +1909,8 @@ class APIService:
                     #    캐릭터 모듈 경로는 AUTO 에서도 좌표를 준다(하드코딩 배치,
                     #    character_settings.auto_character_positions) - 그래서 여기서는
                     #    늘 켜진다. 좌표가 없는 쪽은 다른 소스(Interactive/스케치북 등)다.
-                    #    NAI 는 캐릭터가 1명이면 좌표를 조용히 무시한다(사용자 실측). 그래도
-                    #    여기서 막지는 않는다 - 무시는 NAI 쪽 동작이고, 프런트가 이미 1명일 때
-                    #    좌표를 보내지 않는다(interactivePanel.mjs `withCenter`).
+                    #    캐릭터가 1명이어도 좌표를 받았으면 그대로 켠다 - 공홈이 1명 Custom 을
+                    #    `use_coords:true` + 그 좌표로 보낸다(사용자 대조 2026-11-02 · 공홈 동기화).
                     coords_given = bool(characters) and all(
                         i < len(given_centers) and given_centers[i] is not None
                         for i in range(len(characters))
@@ -1463,10 +2039,25 @@ class APIService:
 
                             print(f"  - {len(vibe_data['reference_image_multiple'])} vibe(s) added")
 
-            # ✅ Phase 3: Early Binding - GenerationRequest에서 NAI Character Reference 데이터 가져오기 - NAID4.5 전용
-            if model_spec.supports_character_reference:
+            # ✅ Phase 3: Early Binding - GenerationRequest에서 NAI Character Reference 데이터 가져오기 - NAID4.5 · V5(4.5F 사양 · 2026-11-19)
+            # V5 는 마스크가 있으면 CR 을 안 싣는다(웹 charRefInpainting=false · 2026-11-25) - 인페인트 강도 미러도 건너뛴다.
+            from core.nai_character_reference_spec import adapt_payload as _adapt_cr_payload, cr_profile as _cr_profile
+            _cr_prof = _cr_profile(model_spec)
+            # 히스토리 '레퍼런스 정보' - 모듈 칸이 이 모델 · 작업에서 실제로 갔는지(재시도 · 다시 생성마다 새로)
+            from core.ref_prompt_resolver import executed_reference_slots as _executed_reference_slots
+            params.pop('_executed_reference_slots', None)
+            # REFERENCE bypass(사용자 2026-11-25) - 이 장에 `ref:` 호출이 있을 때만 모듈 칸을 안 보낸다(칸은 그대로)
+            # 이번 시도의 글에 ref: 가 있을 때만 - 캐시는 앞 시도의 호출을 물려받는다(리뷰 #2)
+            _bypass_module_slots = bool(params.get('_reference_bypass')) and _ref_session.called
+            _slot_record = _executed_reference_slots(params, _cr_prof, inpainting=(action_type == "infill"),
+                                                     bypass=_bypass_module_slots)
+            if _slot_record:
+                params['_executed_reference_slots'] = _slot_record
+            if _cr_prof is not None and (action_type != "infill" or _cr_prof.inpaint):
                 generation_request = params.get('_generation_request')
-                if generation_request and generation_request.nai_character_reference:
+                if _bypass_module_slots:
+                    print("  - [REF] bypass - 모듈 칸은 안 보내고 ref: 호출만")
+                elif generation_request and generation_request.nai_character_reference:
                     print("✅ [EarlyBinding] Character Reference Data from GenerationRequest")
                     nai_ref_data = generation_request.nai_character_reference
 
@@ -1529,6 +2120,16 @@ class APIService:
                         api_parameters['normalize_reference_strength_multiple'] = params['normalize_reference_strength_multiple']
 
                     print(f"  - Director images: {len(params['director_reference_images'])}")
+                # `ref:` 호출 - 활성 칸 뒤에 이 장에만 덧붙인다(위에서 풀어 쓴 것 중 막히지 않은 것 · 메인 -> 캐릭터 순).
+                if _ref_session.frames:
+                    from core.ref_prompt_resolver import append_to_director_lists, describe
+                    if api_parameters.get('reference_image_multiple'):
+                        raise RefPromptError("Vibe 가 켜져 있어 ref: 를 쓸 수 없습니다 - Vibe 를 끄거나 ref: 를 빼세요")
+                    append_to_director_lists(api_parameters, _ref_session.frames)
+                    print(f"  - [REF] ref: {len(_ref_session.frames)}장 - {describe(_ref_session.frames)}")
+                # 모델마다 갈라진 사양으로 한 번 맞춘다(유형 · Strength 상한 · Fidelity · 그림 캔버스/버킷).
+                for _note in _adapt_cr_payload(api_parameters, model_spec, inpainting=(action_type == "infill")):
+                    print(f"  - [CR] {_note}")
 
             # 🔥 개선된 커스텀 파라미터 처리 (NAI용)
             if params.get('use_custom_api_params', False):
@@ -1589,7 +2190,7 @@ class APIService:
                 # 캐릭터 대사가 합쳐졌으면 그 값이다 - base_caption 과 **같은 문자열**
                 # 이어야 한다(공홈도 두 자리가 같다).
                 "input": (nai_input_override if nai_input_override is not None
-                          else params.get('input', '')),
+                          else _ref_input),
                 "model": model_name,
                 "action": action_type,
                 "parameters": api_parameters
@@ -1617,6 +2218,8 @@ class APIService:
                     progress_callback=progress_callback,
                     preview_callback=preview_callback,
                     multipart=nai_multipart,
+                    deadline_guard=deadline_guard,
+                    force_tls12=force_tls12,
                 )
                 self._cleanup_http_threads()
                 if not image_bytes:
@@ -1629,13 +2232,22 @@ class APIService:
                 return {'status': 'success', 'image': image, 'raw_bytes': image_bytes}
 
             # HTTP 세션을 사용하여 연결 정리
-            with requests.Session() as session:
-                response = session.post(
-                    self.NAI_V3_API_URL,
-                    headers=headers,
-                    timeout=180,
-                    **self._nai_request_body_kwargs(payload, nai_multipart)
-                )
+            # 총 대기 상한(NAI_REQUEST_DEADLINE_S)을 벽시계로 잰다 - 본문까지 다 받아야 끝이다.
+            # 가드는 call_generation_api 가 준 것을 쓴다(재시도까지 같은 시계).
+            guard = deadline_guard or _NaiDeadlineGuard()
+            with self._nai_http_session(force_tls12) as session:
+                try:
+                    response = session.post(
+                        self.NAI_V3_API_URL,
+                        headers=headers,
+                        timeout=guard.request_timeout(),
+                        stream=True,
+                        **self._nai_request_body_kwargs(payload, nai_multipart)
+                    )
+                except requests.exceptions.Timeout as exc:
+                    raise NaiConnectionLost(guard.deadline_s) from exc
+                with guard.watch(response):
+                    _ = response.content   # 본문 전체를 상한 안에서 받아 둔다(아래 처리는 이 사본을 쓴다)
                 # 세션 정리
                 session.close()
                 if hasattr(session, 'adapters'):
@@ -1654,13 +2266,57 @@ class APIService:
             else:
                 raise Exception("응답에서 이미지를 처리할 수 없습니다.")
 
+        except RefPromptError as e:
+            # 프롬프트의 ref: 를 못 풀었다 - 다시 보내도 같다(폴더 · 이름 · 모델 · Vibe 충돌)
+            print(f"❌ [REF] {e}")
+            return {'status': 'error', 'message': f"ref: {e}", 'no_retry': True}
+        except NaiConnectionLost as e:
+            # 재시도하지 않는다(NaiConnectionLost 설명 참고) - call_generation_api 가 no_retry 를 보고 바로 돌려준다
+            print(f"❌ {e}")
+            return {'status': 'error', 'message': str(e), 'no_retry': True}
         except requests.exceptions.HTTPError as e:
-            error_message = f"API 오류 (HTTP {e.response.status_code}): {e.response.text}"
+            if e.response.status_code == NAI_ORIGIN_TIMEOUT_STATUS:
+                # 서버가 제때 답하지 못했다 = Connection Lost. 다시 보내지 않는다(NAI_ORIGIN_TIMEOUT_STATUS 설명 참고)
+                lost = NaiConnectionLost(origin_timeout_status=e.response.status_code)
+                print(f"❌ {lost}")
+                return {'status': 'error', 'message': str(lost), 'no_retry': True}
+            body = _shorten_base64_in_error(e.response.text or "")
+            unsupported_cref = _nai_unsupported_director_reference_message(e.response.status_code, body)
+            if unsupported_cref:
+                # 모델이 Character Reference 를 안 받는다 - 다시 보내도 같다. 바로 알린다(사용자 지시 2026-11-19).
+                print(f"❌ {unsupported_cref} (HTTP {e.response.status_code}: {body})")
+                return {'status': 'error', 'message': unsupported_cref, 'no_retry': True}
+            error_message = f"API 오류 (HTTP {e.response.status_code}): {body}"
             print(f"❌ {error_message}")
             return {'status': 'error', 'message': error_message}
+        except requests.exceptions.ConnectionError as e:
+            # 보내기 전(연결 · TLS 핸드셰이크)에 끊겼으면 잠깐 뒤 다시 하면 대개 지나간다. 표식을 실어
+            # call_generation_api 가 간격을 두고 다시 보내게 한다(핸드셰이크 실패면 남은 시도는 TLS 1.2).
+            # 그 밖의 연결 오류(보낸 뒤 · 받는 중)는 예전 그대로 일반 오류다 - 서버가 이미 생성했을 수 있다.
+            print(f"❌ NAI 연결 오류: {e}")
+            before_send, tls_handshake = _nai_failed_before_sending(e)
+            if not before_send:
+                return {'status': 'error', 'message': str(e)}
+            return {'status': 'error', 'message': str(e), 'transient': True, 'tls_error': tls_handshake}
         except Exception as e:
             print(f"❌ NAI API 호출 중 예외 발생: {e}")
             return {'status': 'error', 'message': str(e)}
+
+    @staticmethod
+    def _nai_http_session(force_tls12: bool = False) -> requests.Session:
+        """NAI 생성 요청용 세션. `force_tls12` 면 TLS 1.2 로만 잇는다(_Tls12HttpAdapter 설명 참고)."""
+        session = requests.Session()
+        if force_tls12:
+            session.mount("https://", _Tls12HttpAdapter())
+        return session
+
+    def _local_generation_timeout_seconds(self) -> Optional[int]:
+        """로컬 생성(ComfyUI · WEBUI) 한 장의 한도 - Settings > 생성의 값을 **부르는 순간** context 에서 읽는다.
+
+        0 = Off(제한 없음). context 가 이 값을 모르면(옛 AppContext · 시험의 None) ``None`` - 각 길목의 기본을 쓴다."""
+        if not hasattr(self.app_context, local_generation_timeout.OPTION_KEY):
+            return None
+        return local_generation_timeout.configured_seconds(self.app_context)
 
     def _call_webui_api(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -1741,10 +2397,10 @@ class APIService:
             # NAI 경로의 use_custom_api_params와 분리된 키라 WEBUI payload가 NAI 생성으로 새지 않는다.
             # 값은 remote_params 경유(_normalized_params 병합)라 모든 생성 경로
             # (수동/랜덤/auto-gen 연속/Event Preset/Studio/Result Enhance)에 동일하게 적용된다.
-            if params.get('webui_custom_payload_enabled'):
-                webui_custom = str(params.get('webui_custom_payload') or '').strip()
-                if webui_custom:
-                    self._apply_custom_api_params(payload, {'custom_api_params': webui_custom})
+            if self._coerce_bool_param(params.get('webui_custom_payload_enabled'), False):
+                error = self._apply_custom_api_params(payload, params)
+                if error:
+                    return error
 
             print(f"📤 WEBUI API 요청 페이로드 요약:")
             print(f"   - 엔드포인트: {api_endpoint}")
@@ -1754,9 +2410,29 @@ class APIService:
             self.app_context.store_api_payload(payload, "WEBUI")
 
             headers = {"Content-Type": "application/json"}
+            # 한 장을 기다리는 한도 = Settings > 생성의 값(기본 180초 · Off = 제한 없음). 예전엔 300초 고정에 넘기면
+            # 같은 장을 세 번 다시 보냈다 - WEBUI 는 버려진 첫 장을 계속 돌려 다음 장이 그 뒤에 줄만 섰다.
+            # ⚠️ requests 의 읽기 한도는 '바이트 사이' 시간이다. WEBUI 는 그림이 다 돼야 답을 보내므로 곧 한 장의 시간이다.
+            webui_timeout = self._local_generation_timeout_seconds()
+            if webui_timeout is None:
+                webui_timeout = local_generation_timeout.DEFAULT_SECONDS
             # HTTP 세션을 사용하여 연결 정리
             with requests.Session() as session:
-                response = session.post(api_endpoint, headers=headers, json=payload, timeout=300)
+                try:
+                    response = session.post(
+                        api_endpoint, headers=headers, json=payload,
+                        timeout=(WEBUI_CONNECT_TIMEOUT_SECONDS, webui_timeout or None),
+                    )
+                except requests.exceptions.ReadTimeout:
+                    self._cleanup_http_threads()
+                    print(f"[WEBUI] timeout after {webui_timeout:g}s", flush=True)
+                    return {
+                        'status': 'error',
+                        'message': local_generation_timeout.timeout_message(
+                            'WEBUI', webui_timeout, 'WEBUI 에서는 그 작업이 끝날 때까지 계속 돌 수 있습니다'),
+                        'no_retry': True,
+                        'timeout': True,
+                    }
                 # 세션 정리
                 session.close()
                 if hasattr(session, 'adapters'):
@@ -1786,67 +2462,57 @@ class APIService:
                     extract_webui_infotext,
                     extract_webui_seed,
                 )
+                # Seed Fix OFF 면 seed=-1(WebUI 가 굴림)로 나가므로 실제 시드는 응답 info 로만 안다.
+                # 여기서 꺼내 결과에 실어야 저장 메타·메타데이터 보기·시드 고정이 -1 대신 실제 값을 본다.
+                actual_seed = extract_webui_seed(info_text)
                 if extract_webui_infotext(info_text):
                     print(f"📋 WEBUI 생성 정보(forge): {str(info_text)[:100]}...")
                 else:
-                    actual_seed = extract_webui_seed(info_text)
                     info_text = build_webui_infotext_from_payload(payload, actual_seed)
                     print(f"📋 WEBUI info 비어있음 → payload에서 메타데이터 재구성 ({len(info_text)}자)")
 
-                return {
+                webui_result = {
                     'status': 'success',
                     'image': image,
                     'raw_bytes': image_data,
                     'generation_info': info_text
                 }
+                if actual_seed is not None:
+                    webui_result['actual_seed'] = actual_seed
+                return webui_result
             else:
                 raise Exception("응답에서 이미지를 찾을 수 없습니다.")
 
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None:
+                return {'status': 'error', 'message': str(exc)}
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            detail = body.get('detail') if isinstance(body, dict) else None
+            message = f"WEBUI {response.status_code}: {detail or response.text[:300]}"
+            # A1111 = "always on script X not found" · Forge Neo = "Script 'X' not found" (실측 2026-11-21)
+            if response.status_code == 422 and 'not found' in message.casefold() and 'script' in message.casefold():
+                message += " — Custom Payload 에서 그 스크립트를 끄세요."
+            return {'status': 'error', 'message': message}
         except Exception as e:
-            print(f"❌ WEBUI API 호출 중 예외 발생: {e}")
             return {'status': 'error', 'message': str(e)}
 
-    def _apply_custom_api_params(self, payload: dict, params: dict) -> None:
-        """
-        커스텀 API 파라미터를 처리하고 payload에 적용합니다.
-        더욱 강력해진 단일 파서 함수를 사용하여 안정성을 높였습니다.
-        """
-        custom_params_text = params.get('custom_api_params', '').strip()
-        if not custom_params_text:
-            return
-
-        # alwayson_scripts 초기화
-        if 'alwayson_scripts' not in payload:
-            payload['alwayson_scripts'] = {}
-
+    def _apply_custom_api_params(self, payload: dict, params: dict):
+        result = normalize_custom_payload(params.get('webui_custom_payload', params.get('custom_api_params', '')))
+        if not result['ok']:
+            issue = next(item for item in result['issues'] if item['level'] == 'error')
+            label = f"{issue['script']}: " if issue['script'] else ""
+            return {'status': 'error', 'message': f"Custom Payload 오류: {label}{issue['message']}"}
         try:
-            # 1. 원본 텍스트로 바로 파싱 시도
-            custom_params = json.loads(custom_params_text)
-        except json.JSONDecodeError:
-            # 2. 파싱 실패 시, 지능형 자동 수정 함수 호출
-            print("⚠️ JSON 파싱 실패. 자동 수정 시도...")
-            corrected_text = self._intelligent_json_corrector(custom_params_text)
-            try:
-                # 수정된 텍스트로 다시 파싱
-                custom_params = json.loads(corrected_text)
-            except json.JSONDecodeError as e:
-                # 최종 실패
-                print(f"❌ Custom API 파라미터를 적용할 수 없습니다. 자동 수정 후에도 오류가 발생했습니다.")
-                print(f"   오류 내용: {e}")
-                print(f"   수정 시도한 텍스트: {corrected_text[:200]}...") # 디버깅을 위해 일부 출력
-                return
-
-        # 성공적으로 파싱된 경우 payload에 업데이트.
-        # 두 가지 붙여넣기 형태를 모두 허용한다:
-        #   1) alwayson_scripts 조각만:  {"ControlNet": {"args": [...]}}
-        #   2) WEBUI 생성 결과의 전체 payload:  {"prompt": ..., "alwayson_scripts": {...}}
-        # 후자(전체 payload를 그대로 붙여넣은 경우)는 alwayson_scripts 블록만 취한다.
-        # NAIA가 prompt/seed/해상도 등을 소유하므로 top-level 필드는 덮어쓰지 않는다.
-        if isinstance(custom_params, dict):
-            nested = custom_params.get('alwayson_scripts')
-            fragment = nested if isinstance(nested, dict) else custom_params
-            payload['alwayson_scripts'].update(fragment)
-            print(f"✅ Custom API 파라미터 적용됨: {len(fragment)}개 스크립트")
+            disabled = {name.casefold() for name in disabled_script_names(params.get('webui_custom_payload_disabled', []))}
+        except ValueError as exc:
+            return {'status': 'error', 'message': f"Custom Payload 오류: {exc}"}
+        enabled = {name: script for name, script in result['scripts'].items() if name.casefold() not in disabled}
+        if enabled:
+            payload.setdefault('alwayson_scripts', {}).update(enabled)
 
     def _intelligent_json_corrector(self, text: str) -> str:
         """
@@ -2042,7 +2708,9 @@ class APIService:
 
     def _stream_nai_request(self, payload: Dict[str, Any], headers: Dict[str, str], steps: int,
                             progress_callback=None, preview_callback=None,
-                            multipart: bool = False) -> bytes | None:
+                            multipart: bool = False,
+                            deadline_guard: "_NaiDeadlineGuard | None" = None,
+                            force_tls12: bool = False) -> bytes | None:
         """
         NovelAI generate-image-stream(SSE) 엔드포인트를 호출합니다.
 
@@ -2064,68 +2732,79 @@ class APIService:
         except Exception:
             steps = 0
 
-        with requests.Session() as session:
-            response = session.post(
-                stream_url,
-                headers=stream_headers,
-                stream=True,
-                timeout=(30, 300),
-                **self._nai_request_body_kwargs(payload, multipart),
-            )
+        # 총 대기 상한(NAI_REQUEST_DEADLINE_S)을 벽시계로 잰다. 프레임이 조금씩 계속 와도 상한이 되면 끊는다
+        # (예전 (30, 300) 은 '한 번 읽기' 상한이라, 바이트가 이어지면 끝없이 기다렸다).
+        guard = deadline_guard or _NaiDeadlineGuard()
+        with self._nai_http_session(force_tls12) as session:
             try:
-                # 오류 응답은 본문을 읽어 예외로 처리 (재시도/에러 표시 일관성)
-                if response.status_code not in (200, 201):
-                    response.raise_for_status()
+                response = session.post(
+                    stream_url,
+                    headers=stream_headers,
+                    stream=True,
+                    timeout=guard.request_timeout(),
+                    **self._nai_request_body_kwargs(payload, multipart),
+                )
+            except requests.exceptions.Timeout as exc:
+                raise NaiConnectionLost(guard.deadline_s) from exc
+            try:
+                with guard.watch(response):
+                    # 오류 응답은 본문을 읽어 예외로 처리 (재시도/에러 표시 일관성)
+                    if response.status_code not in (200, 201):
+                        _ = response.content   # 닫기 전에 읽어 둔다 - 아니면 e.response.text 가 비어 CRef 미지원을 못 알아본다
+                        response.raise_for_status()
 
-                for line in response.iter_lines(decode_unicode=True):
-                    if not line:
-                        continue
-                    # SSE 데이터 라인만 처리 (event:/id: 라인은 무시)
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[len("data:"):].lstrip()
-                    if not data_str:
-                        continue
-                    try:
-                        event = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-
-                    event_type = event.get("event_type")
-                    img_b64 = event.get("image")
-                    if not img_b64:
-                        continue
-                    try:
-                        img_bytes = base64.b64decode(img_b64)
-                    except Exception:
-                        continue
-
-                    if event_type == "final":
-                        final_bytes = img_bytes
-                        # 최종 프레임도 즉시 프리뷰에 반영 (완료 처리 전 잔상 방지)
-                        if preview_callback is not None:
-                            try:
-                                preview_callback(img_bytes, steps, steps)
-                            except Exception:
-                                pass
-                    else:
-                        # intermediate 프레임
-                        step_ix = event.get("step_ix", -1)
+                    for line in response.iter_lines(decode_unicode=True):
+                        if not line:
+                            continue
+                        # SSE 데이터 라인만 처리 (event:/id: 라인은 무시)
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[len("data:"):].lstrip()
+                        if not data_str:
+                            continue
                         try:
-                            cur = int(step_ix) + 1 if (step_ix is not None and int(step_ix) >= 0) else 0
+                            event = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+
+                        event_type = event.get("event_type")
+                        img_b64 = event.get("image")
+                        if not img_b64:
+                            continue
+                        try:
+                            img_bytes = base64.b64decode(img_b64)
                         except Exception:
-                            cur = 0
-                        if progress_callback is not None and steps > 0:
-                            percent = int(min(max(cur / steps, 0.0), 1.0) * 100)
-                            progress_callback(
-                                f"NAI 스트리밍 : {percent}% ({cur}/{steps})",
-                                cur, steps, percent,
-                            )
-                        if preview_callback is not None:
+                            continue
+
+                        if event_type == "final":
+                            final_bytes = img_bytes
+                            # 최종 프레임도 즉시 프리뷰에 반영 (완료 처리 전 잔상 방지)
+                            if preview_callback is not None:
+                                try:
+                                    preview_callback(img_bytes, steps, steps)
+                                except Exception:
+                                    pass
+                            # 최종 그림을 받았으면 스트림이 닫히기를 기다리지 않는다 - 서버가 늦게 닫으면
+                            # 총 대기 상한에 걸려 이미 받은 그림을 버리게 된다.
+                            break
+                        else:
+                            # intermediate 프레임
+                            step_ix = event.get("step_ix", -1)
                             try:
-                                preview_callback(img_bytes, cur, steps)
-                            except Exception as e:
-                                print(f"⚠️ 스트리밍 프리뷰 콜백 실패: {e}")
+                                cur = int(step_ix) + 1 if (step_ix is not None and int(step_ix) >= 0) else 0
+                            except Exception:
+                                cur = 0
+                            if progress_callback is not None and steps > 0:
+                                percent = int(min(max(cur / steps, 0.0), 1.0) * 100)
+                                progress_callback(
+                                    f"NAI 스트리밍 : {percent}% ({cur}/{steps})",
+                                    cur, steps, percent,
+                                )
+                            if preview_callback is not None:
+                                try:
+                                    preview_callback(img_bytes, cur, steps)
+                                except Exception as e:
+                                    print(f"⚠️ 스트리밍 프리뷰 콜백 실패: {e}")
             finally:
                 response.close()
                 if hasattr(session, 'adapters'):
@@ -2148,10 +2827,24 @@ class APIService:
             return None
 
     def _call_comfyui_api(self, params: Dict[str, Any], progress_callback=None) -> Dict[str, Any]:
-        """ComfyUI API를 호출합니다."""
+        """ComfyUI API를 호출합니다. 관리형 엔진(ANIMA)이면 보내고 받는 동안 '쓰는 중' 으로 센다 - ANIMA 모드를 떠난 뒤의
+        자원 반환(core/anima_engine/mode_release.py)이 그동안은 엔진을 내리지 않는다."""
+        from core.anima_engine import integration
+        with integration.engine_in_use(self.app_context, params.get('credential')):
+            return self._call_comfyui_api_once(params, progress_callback=progress_callback)
+
+    def _call_comfyui_api_once(self, params: Dict[str, Any], progress_callback=None) -> Dict[str, Any]:
+        """ComfyUI API를 한 번 호출합니다(_call_comfyui_api 가 부른다)."""
         try:
             # 1. ComfyUI 서버 URL 가져오기
             comfyui_url = params.get('credential')
+            # ANIMA 는 작가를 '@이름' 으로 알아본다 - @ 없이 들어온 작가 태그에 조용히 붙인다(사용자 지정 09-29). 와일드카드가
+            # 다 풀린 뒤의 마지막 자리 - 관리형 엔진 · 외부 ComfyUI(ANIMA 샘플링) 둘 다 여기를 지난다(core/anima_artist_tags.py).
+            from core.anima_artist_tags import apply_to_request
+            apply_to_request(params, self.app_context)   # 시도마다 그 시도의 모드로(EPS 로 바꿔 다시 부르면 원문)
+            from core.anima_engine import integration
+            if integration.is_managed_credential(comfyui_url):
+                comfyui_url = integration.prepare_managed_request(self.app_context, params)
             if not comfyui_url:
                 raise ValueError("ComfyUI 서버 URL이 제공되지 않았습니다.")
 
@@ -2225,12 +2918,26 @@ class APIService:
                 workflow,
                 params.get('_comfyui_workflow_ui'),
             )
+            if params.get("_anima_meta"):
+                extra_pnginfo["naia_profile"] = params["_anima_meta"]
+            # 러너가 실행 중인 요청이면 중단 손잡이가 이 스레드에 묶여 있다(core/local_generation_cancel.py).
+            from core.local_generation_cancel import current_handle
+            cancel_handle = current_handle()
             result = self.comfyui_service.generate_image(
                 workflow,
                 _comfyui_progress,
                 extra_pnginfo=extra_pnginfo,
                 preferred_output_node_id=params.get("_comfyui_output_node_id"),
+                cancel_event=cancel_handle.event if cancel_handle is not None else None,
+                timeout=self._local_generation_timeout_seconds(),
             )
+
+            # 중단은 오류가 아니다 · 시간 초과는 다시 보내지 않는다 — 표식을 그대로 위로 넘긴다(아래 raise 는 표식을 지운다).
+            if result and result.get('status') == 'cancelled':
+                return result
+            if result and result.get('status') == 'error' and result.get('no_retry'):
+                print(f"[ComfyUI] generation failed without retry (timeout={bool(result.get('timeout'))})", flush=True)
+                return result
 
             if result and result['status'] == 'success':
                 print(f"✅ ComfyUI 이미지 생성 완료: {result['filename']}")
@@ -2483,6 +3190,207 @@ class APIService:
             import traceback
             traceback.print_exc()
             # Return original result on error
+            return result
+
+    def _strip_reference_inset_tags(self, result: Dict[str, Any], parameters: Dict[str, Any]) -> Dict[str, Any]:  # noqa: C901
+        """생성 완료 후 **이 코드가 넣은** 인셋 태그를 걷는다(사용자 지시 2026-10-18).
+
+        - 요청 파라미터의 `input` - 히스토리의 생성 정보(Enhance · Outpainting 이 통째로 복사한다)
+        - 결과 그림의 PNG 글 청크: `Comment`(JSON 의 prompt · v4_prompt.caption.base_caption) · `Description`
+        - 알파에 숨은 생성 정보 사본(스텔스 - 알파가 254 · 255 뿐일 때) - 거기에도 태그가 남으므로 알파를 뗀다.
+          진짜 투명한 그림(투명 배경)은 그대로 둔다.
+        실패해도 결과는 그대로 돌려준다(만든 그림을 잃지 않는다). 표식은 결과가 실패여도 걷는다.
+        """
+        tags = {str(tag).strip().lower() for tag in (parameters.pop('_reference_inset_injected_tags', None) or [])
+                if str(tag).strip()}
+        if not tags:
+            return result
+
+        def clean(text: Any) -> Any:
+            if not isinstance(text, str) or not text:
+                return text
+            parts = text.split(',')
+            kept = [part for part in parts if part.strip().lower() not in tags]
+            if len(kept) == len(parts):
+                return text
+            return ','.join(kept).lstrip(' ,\n\t')
+
+        if isinstance(parameters.get('input'), str):
+            parameters['input'] = clean(parameters['input'])
+        # '인셋 태그를 넣어라' 표식도 걷는다 - 이 생성 정보를 복사하는 후처리(Enhance 등)가 다시 넣지 않게(Codex 리뷰).
+        parameters.pop('reference_inset_tag_required', None)
+        parameters.pop('reference_inset_vertical', None)
+        if not (isinstance(result, dict) and result.get('status') == 'success'):
+            return result
+        try:
+            raw = result.get('raw_bytes') or result.get('image_bytes')
+            if isinstance(raw, (bytes, bytearray)) and bytes(raw).startswith(b'\x89PNG'):
+                source = Image.open(io.BytesIO(bytes(raw)))
+                source.load()
+            else:
+                source = result.get('image')
+            if source is None:
+                return result
+            info = dict(getattr(source, 'info', {}) or {})
+            if not info.get('Comment') and source.mode == 'RGBA':
+                # 생성 정보가 알파의 숨은 사본에만 있다 - 먼저 읽어 글 청크로 옮긴다. 안 그러면 알파를 떼며 통째로 잃는다
+                # (Codex 리뷰). NAI 의 숨은 사본은 같은 글 청크들을 담은 JSON 이다.
+                try:
+                    from utils.image_info import ImageMetadataExtractor
+
+                    stealth = ImageMetadataExtractor._read_stealth_pnginfo(source)
+                    hidden = json.loads(stealth) if stealth else None
+                    if isinstance(hidden, dict):
+                        for key, value in hidden.items():
+                            if isinstance(value, dict):          # Comment 가 글이 아니라 객체로 든 사본도 있다
+                                value = json.dumps(value, ensure_ascii=False)
+                            if key not in info and isinstance(value, str):
+                                info[key] = value
+                except Exception as exc:   # noqa: BLE001 - 못 읽으면 알파를 떼지 않는다(아래)
+                    print(f"[inset] stealth metadata read failed: {ascii(exc)}", flush=True)
+            pnginfo = PngInfo()
+            _chunk_texts: Dict[str, str] = {}
+            for key in ("Title", "Description", "Software", "Source", "Comment", "Generation time", "Author"):
+                value = info.get(key)
+                if isinstance(value, bytes):
+                    value = value.decode('utf-8', errors='ignore')
+                if not isinstance(value, str) or not value:
+                    continue
+                if key == 'Description':
+                    value = clean(value)
+                elif key == 'Comment':
+                    try:
+                        payload = json.loads(value)
+                        if isinstance(payload, dict):
+                            if isinstance(payload.get('prompt'), str):
+                                payload['prompt'] = clean(payload['prompt'])
+                            for block in ('v4_prompt',):
+                                caption = ((payload.get(block) or {}).get('caption') or {})
+                                if isinstance(caption.get('base_caption'), str):
+                                    caption['base_caption'] = clean(caption['base_caption'])
+                            value = json.dumps(payload, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        value = clean(value)
+                pnginfo.add_text(key, value)
+                _chunk_texts[key] = value
+            image = source
+            if image.mode == 'RGBA':
+                low, _high = image.getchannel('A').getextrema()
+                # 알파가 숨은 생성 정보 사본뿐이면 **걷은 내용으로 다시 심는다**(사용자 지시 2026-10-18). 클립보드로 복사하면
+                # 글 청크는 버려지고 알파만 남는다 - 사본을 떼면 붙여넣은 그림의 프롬프트를 못 읽는다. 진짜 투명한 그림은
+                # 알파를 건드리지 않는다. 걷은 정보를 글 청크로 옮기지 못했으면(Comment 없음) 그대로 둔다.
+                if low >= 254 and info.get('Comment'):
+                    image = _embed_stealth_pnginfo(image, _chunk_texts)
+            elif image.mode not in ('RGB', 'RGBA'):
+                image = image.convert('RGB')
+            buffer = io.BytesIO()
+            image.save(buffer, format='PNG', pnginfo=pnginfo)
+            cleaned_bytes = buffer.getvalue()
+            final_image = Image.open(io.BytesIO(cleaned_bytes))
+            final_image.load()
+            result['image'] = final_image
+            result['image_bytes'] = cleaned_bytes
+            result['raw_bytes'] = cleaned_bytes
+            print(f"[inset] removed injected tags from the result: {sorted(tags)}", flush=True)
+        except Exception as exc:   # noqa: BLE001 - 태그를 못 걷어도 만든 그림은 돌려준다
+            print(f"[inset] tag cleanup failed: {ascii(exc)}", flush=True)
+        return result
+
+    def _reference_inset_upscale_to_1mp(self, image: Image.Image, parameters: Dict[str, Any]) -> Image.Image:
+        """칸을 빼고 남긴 그림을 NovelAI 업스케일(서버 배율 - 실측 2배)에 보내고 **1MP 넓이로** 줄인다(사용자 지시 2026-10-18).
+
+        Anlas 가 든다. 실패하면 자른 그림을 그대로 돌려준다(만든 그림을 잃지 않는다). 메타데이터는 부르는 쪽이 다시 싣는다.
+        """
+        try:
+            buffer = io.BytesIO()
+            image.save(buffer, format='PNG')
+            # 사용자가 **지목한 계정**이 있으면 그 계정으로(Result 의 Upscale 과 같은 규칙 - Codex 리뷰). 없으면 기본(메인).
+            token = None
+            try:
+                from core.nai_account_service import NaiAccountService
+
+                accounts = NaiAccountService(self.app_context)
+                forced = accounts.forced_account()
+                if forced:
+                    token = next((tok for account_id, tok in accounts.active_accounts() if account_id == forced), None)
+            except Exception as exc:   # noqa: BLE001 - 계정 하나 때문에 업스케일이 죽으면 안 된다
+                print(f"[inset] auto upscale account pick failed: {ascii(exc)}", flush=True)
+            upscaled = self.upscale_NAI(None, token=token, raw_bytes=buffer.getvalue(), model_key=parameters.get('model'))
+            big = upscaled.get('image') if isinstance(upscaled, dict) and upscaled.get('status') == 'success' else None
+            if big is None:
+                print(f"[inset] auto upscale failed: {ascii((upscaled or {}).get('message'))}", flush=True)
+                return image
+            limit = 1024 * 1024
+            width, height = big.size
+            if width * height > limit:
+                scale = (limit / float(width * height)) ** 0.5
+                big = big.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.Resampling.LANCZOS)
+            if big.mode not in ('RGB', 'RGBA'):
+                big = big.convert('RGB')
+            print(f"[inset] auto upscaled {image.size[0]}x{image.size[1]} -> {width}x{height} -> "
+                  f"{big.size[0]}x{big.size[1]}", flush=True)
+            return big
+        except Exception as exc:   # noqa: BLE001 - 업스케일 실패가 만든 그림을 버리게 하면 안 된다
+            print(f"[inset] auto upscale failed: {ascii(exc)}", flush=True)
+            return image
+
+    def _crop_reference_inset_result(self, result: Dict[str, Any], parameters: Dict[str, Any]) -> Dict[str, Any]:
+        """레퍼런스 인셋으로 만든 결과에서 **인셋 칸(과 칸 테두리)을 잘라 내고** 그린 부분만 남긴다.
+
+        NAI 메타데이터(tEXt)는 잘라 낸 그림에 다시 싣는다 - PNG Info · Enhance · 히스토리가 그대로 알아본다
+        (알파 채널의 스텔스 사본은 자르면서 사라진다). 요청 파라미터는 건드리지 않는다: 이것은 여전히 인셋
+        생성이고, 이어가기는 핀에서 캔버스를 다시 읽는다. 실패하면 원본 결과를 그대로 돌려준다.
+
+        ⚠️ **그 캔버스를 실제로 보낸 요청에서만** 자른다(`_reference_inset_crop_canvas` = 보낸 캔버스의 지문).
+           Result 의 Enhance · Upscale 은 원본 결과의 생성 정보를 통째로 복사해 새 요청을 만든다 - 표식만 보고
+           자르면 다듬어진 그림의 왼쪽을 한 번 더 잘라 낸다(사용자 제보 2026-10-09). 파생 요청은 그림을 바꿔
+           싣거나 아예 안 싣기 때문에 지문이 안 맞는다. 표식은 쓰고 나면 요청에서 걷는다.
+        """
+        divider = int(parameters.pop('_reference_inset_crop_left', 0) or 0)
+        expected = str(parameters.pop('_reference_inset_crop_canvas', '') or '')
+        # 생성 후 자동 업스케일(사용자 지시 2026-10-18) - 아래 지문이 맞아 **실제로 자른 결과**에만 건다.
+        auto_upscale = bool(parameters.pop('_reference_inset_auto_upscale', False))
+        # 상하 모드면 칸이 **위**다 - 돌려 눕혀서 같은 길(왼쪽 자르기)로 자르고 다시 세운다.
+        vertical = str(parameters.pop('_reference_inset_crop_axis', '') or '') == 'y'
+        try:
+            import hashlib
+
+            from utils.reference_inpaint_preprocess import reference_inset_result_crop_box
+
+            generated = result.get('image')
+            if generated is None:
+                return result
+            sent = parameters.get('image_bytes')
+            if (not expected or not isinstance(sent, (bytes, bytearray))
+                    or hashlib.sha1(bytes(sent)).hexdigest()[:16] != expected):
+                return result                      # 인셋 캔버스를 보낸 요청이 아니다(Enhance 등) - 자르지 않는다
+            work = generated.transpose(Image.Transpose.TRANSPOSE) if vertical else generated
+            box = reference_inset_result_crop_box(work, divider)
+            if divider <= 0 or box[2] - box[0] < 64:
+                return result                      # 남길 것이 없다 - 자르지 않는다
+            cropped = work.crop(box)
+            if vertical:
+                cropped = cropped.transpose(Image.Transpose.TRANSPOSE)
+            if cropped.mode not in ('RGB', 'RGBA'):
+                cropped = cropped.convert('RGB')
+            if auto_upscale:
+                cropped = self._reference_inset_upscale_to_1mp(cropped, parameters)
+            pnginfo = self._build_nai_pnginfo_for_cropped_image(generated, parameters)
+            buffer = io.BytesIO()
+            if pnginfo is not None:
+                cropped.save(buffer, format='PNG', pnginfo=pnginfo)
+            else:
+                cropped.save(buffer, format='PNG')
+            cropped_bytes = buffer.getvalue()
+            final_image = Image.open(io.BytesIO(cropped_bytes))
+            final_image.load()
+            result['image'] = final_image
+            result['image_bytes'] = cropped_bytes
+            result['raw_bytes'] = cropped_bytes
+            print(f"[inset] result cropped to the drawn area: {final_image.size[0]}x{final_image.size[1]}", flush=True)
+            return result
+        except Exception as exc:   # noqa: BLE001 - 자르기 실패가 만든 그림을 버리게 하면 안 된다
+            print(f"[inset] result crop failed: {exc}", flush=True)
             return result
 
     # Enhance-ready crop 상수:
@@ -2956,6 +3864,7 @@ class APIService:
         # 지금 모델이 이미 업스케일러를 가졌으면 그대로 쓰고, 아니면 기본값.
         return current if current in self.NAI_UPSCALE_MODELS else self.NAI_UPSCALE_MODELS[0]
 
+    @generation_operation
     def _post_nai_upscale(self, image_b64: str, width: int, height: int,
                           token: str, model_key: Any = None):
         """신형으로 먼저 보내고, 거절당하면 구형으로 한 번 물러난다.
@@ -2998,6 +3907,7 @@ class APIService:
             break
         return last
 
+    @generation_operation
     def upscale_NAI(self, pixmap: Any, token: str = None, raw_bytes: bytes = None,
                     model_key: Any = None) -> Dict[str, Any]:
         """
@@ -3133,6 +4043,9 @@ class APIService:
 
     def get_anlas(self) -> int:
         """NAI 구독의 Anlas 잔액을 가져옵니다."""
+        from core.generation_access_policy import access_policy
+        if access_policy(self.app_context).blocked:
+            return None
         if self.app_context.current_api_mode != "NAI":
             return None
 
@@ -3174,6 +4087,7 @@ class APIService:
 
         return None
 
+    @generation_operation
     def nai_bg_removal_pil(self, pil_image: Image.Image, save_counter: int, token: str = None) -> Dict[str, Any]:
         """
         NovelAI BG-Removal API를 사용하여 이미지 배경을 제거합니다 (PIL Image 버전).
@@ -3328,6 +4242,7 @@ class APIService:
                 'message': f'배경 제거 중 오류 발생: {str(e)}'
             }
 
+    @generation_operation
     def upscale_NAI_from_inpaint(self, pil_image: Image.Image, target_width: int, target_height: int) -> Dict[str, Any]:
         """
         Inpaint 패널에서 PIL 이미지를 업스케일하고 원본 크기로 리사이징합니다.

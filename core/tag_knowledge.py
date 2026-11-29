@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, MutableMapping
+from typing import Any, Iterable, Mapping, MutableMapping
 
 
 _HANGUL_RE = re.compile(r"[가-힣]")
@@ -81,6 +81,196 @@ def _refresh_lookup_fields(record: MutableMapping[str, Any]) -> None:
     record["_kw_lower"] = keywords.replace("<", "").replace(">", "").lower() if keywords else ""
 
 
+@dataclass
+class SupplementIndex:
+    """한국어 보강(별칭 · 키워드) 둘이 함께 쓰는 색인 — 정규 태그 -> 레코드들 · 붙여 쓴 한국어 키워드 -> 가진 태그들.
+
+    보강마다 19만 태그의 키워드를 다시 정규화해 색인을 만들었다(두 번 · normalize 187만 번 · NAIA 를 켜고 첫 이름 칩까지
+    20초 제보에서 실측 09-26). 한 번 만들고, 보강이 실제로 붙인 별칭만 더해 다음 보강이 그대로 쓴다 — 다시 만든 것과 같다."""
+
+    records: dict[str, list]
+    owners: dict[str, set]
+
+
+# E621 에만 있는 태그의 레코드 = 번역 표(e621_KR_tags.parquet)가 만든 것(2) · 원본 사전(e621_data)이 채운 것(14).
+# 같은 태그가 Danbooru 사전에도 있으면 그 레코드는 Danbooru 것이다(0 · 1) - 여기에 들지 않는다.
+E621_ONLY_SOURCES = frozenset({2, 14})
+
+
+def is_e621_only(record) -> bool:
+    return record.get("_src") in E621_ONLY_SOURCES
+
+
+def add_e621_name_keyword(record, name) -> bool:
+    """E621 이름을 검색어 맨 앞에 넣는다 - 이름으로 찾아지게. 넣는 곳은 둘이다.
+
+    · 번역 표가 먼저 만든 E621 레코드(2): 검색어만 있고 이름이 없다.
+    · Danbooru 사전에 태그는 있는데 **한국어가 하나도 없는** 레코드: E621 이름으로 채운다. Danbooru 가 한국어를 갖고 있으면
+      손대지 않는다(Danbooru 우선). 넣은 이름은 `_e621_name` 에 적어 둔다 - 보충 검색어의 임자로 치지 않는다.
+      (실측 2026-10-05: 이름 원장이 옛 검색어를 비우자 panty gag · snowstorm 등 28개가 한국어를 전부 잃었다.)
+    원본 사전이 채운 레코드(14)는 이름이 곧 keywords_kr 이라 손댈 것이 없다. 이름이 이미 검색어에 있으면 그대로 둔다.
+    """
+    name = str(name or "").strip()
+    if not name or "," in name or record.get("_src") == 14:
+        return False
+    previous = str(record.get("keywords_kr") or "")
+    borrowed = record.get("_src") != 2
+    if borrowed and has_hangul(previous):
+        return False
+    have = {normalize_tag_key(part.replace("<", "").replace(">", "")).replace(" ", "") for part in previous.split(",")}
+    if normalize_tag_key(name).replace(" ", "") in have:
+        return False
+    record["keywords_kr"] = name + (", " + previous if previous.strip() else "")
+    if borrowed:
+        record["_e621_name"] = name
+    _refresh_lookup_fields(record)
+    return True
+
+
+def build_supplement_index(raw) -> SupplementIndex:
+    from collections import defaultdict
+
+    records, owners = defaultdict(list), defaultdict(set)
+    for key, record in raw.items():
+        tag = normalize_tag_key(record.get("_tag") or key)
+        records[tag].append(record)
+        # Danbooru 우선(사용자 지정 2026-10-05): E621 전용 태그의 말은 '이미 임자가 있는 말' 로 치지 않는다.
+        # 치면 E621 태그에 한국어 이름을 붙이는 순간 Danbooru 태그가 보충 검색어를 잃는다
+        # (실측: 이름 283개를 넣자 `1girl` 이 '여캐' 를, `pussy` 가 '여성기' 를, `hetero` 가 '남녀 커플' 을 잃었다).
+        if is_e621_only(record):
+            continue
+        borrowed = normalize_tag_key(record.get("_e621_name") or "")      # E621 에서 빌려 온 이름 - 이것도 임자가 아니다
+        for field_name in ("keywords_kr", "keywords"):
+            for part in str(record.get(field_name) or "").split(","):
+                keyword = normalize_tag_key(part.replace("<", "").replace(">", ""))
+                if has_hangul(keyword) and keyword != borrowed:
+                    owners[keyword.replace(" ", "")].add(tag)
+    return SupplementIndex(records, owners)
+
+
+def _apply_korean_supplement(
+    raw,
+    path: str | Path,
+    *,
+    expected_kind: str,
+    source_name: str,
+    evidence_field: str,
+    index: SupplementIndex | None = None,
+) -> dict[str, Any]:
+    """Apply a bounded, additive Korean keyword supplement.
+
+    Both the reviewed lexical supplement and the extracted Danbooru keyword
+    supplement use the same runtime safety checks. In particular, a compiled
+    file may not override the active corpus: canonical tags are rechecked and
+    compact Korean spellings that already belong to another tag are skipped.
+    """
+    from collections import defaultdict
+
+    stats = {"tags": 0, "aliases": 0, "missing_tags": 0, "collisions": 0, "errors": []}
+    path = Path(path)
+    if not path.exists():
+        return stats
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (payload.get("schema_version") != 1 or
+                payload.get("kind") != expected_kind or
+                payload.get("semantic_certified") is not False or
+                not isinstance(payload.get("translations"), dict)):
+            raise ValueError(f"invalid {source_name} schema")
+        proposals = []
+        for tag, value in payload["translations"].items():
+            if normalize_tag_key(tag) != tag or not isinstance(value, dict):
+                raise ValueError(f"invalid canonical tag: {tag!r}")
+            aliases = value.get("aliases")
+            if not isinstance(aliases, list) or not 1 <= len(aliases) <= 12:
+                raise ValueError(f"invalid aliases for {tag!r}")
+            for item in aliases:
+                alias, basis = item.get("text"), item.get("basis")
+                if (not isinstance(alias, str) or not has_hangul(alias) or
+                        alias != normalize_tag_key(alias) or len(alias) > 160 or
+                        any(c in alias for c in ",<>\n\r") or not isinstance(basis, list) or
+                        not basis or not all(isinstance(b, str) and 0 < len(b) <= 160 for b in basis)):
+                    raise ValueError(f"invalid alias evidence for {tag!r}")
+                proposals.append((tag, alias, basis))
+    except Exception as exc:
+        stats["errors"].append(f"{path}: {exc}")
+        return stats
+    index = index or build_supplement_index(raw)
+    records, owners = index.records, index.owners
+    # 이번 보강이 내놓은 별칭 — 충돌 판정에만 쓴다(색인에는 실제로 붙인 것만 남겨 다음 보강이 다시 만든 색인과 같게)
+    proposed = defaultdict(set)
+    for tag, alias, _ in proposals:
+        if tag in records:
+            proposed[alias.replace(" ", "")].add(tag)
+    changed = set()
+    for tag, alias, basis in proposals:
+        if tag not in records:
+            stats["missing_tags"] += 1
+            continue
+        alias_key = alias.replace(" ", "")
+        if (owners.get(alias_key, set()) | proposed.get(alias_key, set())) - {tag}:
+            stats["collisions"] += 1
+            continue
+        record = records[tag][0]
+        existing = {normalize_tag_key(k.replace("<", "").replace(">", ""))
+                    for r in records[tag] for field_name in ("keywords_kr", "keywords")
+                    for k in str(r.get(field_name) or "").split(",")}
+        if alias in existing:
+            continue
+        previous = str(record.get("keywords_kr") or "")
+        record["keywords_kr"] = previous + (", " if previous.strip() else "") + alias
+        record.setdefault(evidence_field, {})[alias] = {
+            "source": source_name, "version": payload.get("version"), "basis": basis}
+        _refresh_lookup_fields(record)
+        if not is_e621_only(record):
+            owners[alias_key].add(tag)        # 이제 keywords_kr 에 있다 — 다시 만든 색인과 같게
+        changed.add(tag)
+        stats["aliases"] += 1
+    stats["tags"] = len(changed)
+    return stats
+
+
+def apply_korean_alias_supplement(raw, path: str | Path, *,
+                                  index: SupplementIndex | None = None) -> dict[str, Any]:
+    """Append reviewed lexical aliases without replacing metadata."""
+    return _apply_korean_supplement(
+        raw,
+        path,
+        expected_kind="korean_lexical_alias_supplement",
+        source_name="korean_lexical_supplement",
+        evidence_field="_korean_alias_sources",
+        index=index,
+    )
+
+
+def apply_korean_keyword_supplement(raw, path: str | Path, *,
+                                    index: SupplementIndex | None = None) -> dict[str, Any]:
+    """Append bounded aliases extracted from classified tag keywords."""
+    return _apply_korean_supplement(
+        raw,
+        path,
+        expected_kind="korean_keyword_supplement",
+        source_name="danbooru_keyword_supplement",
+        evidence_field="_korean_keyword_sources",
+        index=index,
+    )
+
+
+def apply_korean_slang_supplement(raw, path: str | Path, *,
+                                  index: SupplementIndex | None = None) -> dict[str, Any]:
+    """손으로 고른 속어 키워드(검스 -> black pantyhose · 얼싸 -> facial)를 덧붙인다 — 자동으로 만든 두 보충(csv · 규칙표)은
+    산출물이라 손 항목을 섞지 않는다(다시 만들면 사라진다). 같은 안전 검사: 태그를 만들지 않고, 다른 태그의 키워드와 겹치면
+    건너뛴다(사용자 결정 2026-09-29 — Assist 되살리기가 속어를 영어로 잘못 풀었다: 검스 -> weapon · 발코키 -> stockings)."""
+    return _apply_korean_supplement(
+        raw,
+        path,
+        expected_kind="korean_slang_supplement",
+        source_name="hand_slang_supplement",
+        evidence_field="_korean_slang_sources",
+        index=index,
+    )
+
+
 def _merge_text_field(
     record: MutableMapping[str, Any],
     *,
@@ -129,12 +319,15 @@ def _fill_missing_count(
 def merge_parquet_tag_records(
     raw: MutableMapping[str, MutableMapping[str, Any]],
     parquet_sources: Iterable[tuple[str | Path, int]],
+    *,
+    source_allowlists: Mapping[int, Iterable[str]] | None = None,
 ) -> ParquetTagMergeStats:
     """Merge KR parquet tag metadata into interactive tag records.
 
     `interactive` remains the structural source for relations and UI grouping.
     Korean parquet metadata is allowed to fill empty fields and replace English
     descriptions/keywords, because those fields are user-facing in Web Remote.
+
     """
 
     stats = ParquetTagMergeStats()
@@ -146,22 +339,28 @@ def merge_parquet_tag_records(
         return stats
 
     for pq_path, src_key in parquet_sources:
+        normalized_allowlist = None
+        if source_allowlists is not None and src_key in source_allowlists:
+            normalized_allowlist = {normalize_tag_key(tag) for tag in source_allowlists[src_key]}
         path = Path(pq_path)
         if not path.exists():
             stats.missing_sources.append(str(path))
             continue
         try:
-            df = pd.read_parquet(path, columns=["tag", "count", "category", "desc", "keywords"])
+            columns = ["tag", "count", "category", "desc", "keywords"]
+            df = pd.read_parquet(path, columns=columns)
         except Exception as exc:
             stats.errors.append(f"{path}: {exc}")
             continue
 
-        for _, row in df.iterrows():
+        # iterrows 는 줄마다 Series 를 만들어 3.9만 줄에 1초가 넘었다 — 값은 아래에서 전부 str/int 로 바꿔 쓰므로 dict 로 읽는다
+        for row in df.to_dict("records"):
             tag_raw = normalize_display_tag(row["tag"])
             tag_lower = normalize_tag_key(tag_raw)
+            if normalized_allowlist is not None and tag_lower not in normalized_allowlist:
+                continue
             keywords = str(row.get("keywords", "") or "")
             description = str(row.get("desc", "") or "")
-
             if tag_lower in raw:
                 existing = raw[tag_lower]
                 updated = False
@@ -228,38 +427,38 @@ def merge_e621_research_records(
     data_path: str | Path,
     src_key: int = 14,
 ) -> ParquetTagMergeStats:
-    """E621 연구모듈이 쓰는 전체 어휘(`data/e621_data`)를 색인에 채운다.
+    """Temporarily limit shared E621 vocabulary until the site-aware index lands.
 
-    ⚠️ `e621_KR_tags.parquet` 은 **한국어 번역이 붙은 것만** 담은 5,450개짜리
-       부분집합이다. 연구모듈이 실제로 보는 어휘는 20,987개라, 그 차이만큼
-       (8,864개) 자동완성·Tag Search 에서 아예 검색되지 않았다 - `mammal`
-       `anthro` 같은 e621 기본어까지 통째로 빠져 있었다(사용자 제보 2026-08-31:
-       "worm's 로 검색이 안 된다").
-
-    이미 있는 태그는 건드리지 않는다 - Danbooru 쪽 설명/빈도가 이깁니다.
-    위키 본문은 **싣지 않는다**(15MB짜리 파일이고, 색인에 넣으면 상주 메모리가
-    그만큼 늘어난다). 이름·빈도·한국어 이름만 가져온다.
+    In the reviewed expansion, all new unreviewed rows are in the two
+    unclassified folders. Curated folders plus the pre-expansion 'domestic'
+    exception equal all 20,980 original tags and 100 reviewed additions.
+    The research module still reads the full dictionary independently.
+    Keep existing shared records (including their frequency/description) and
+    omit wiki bodies. This rule is temporary, not a semantic approval heuristic
+    for future bulk imports; revalidate the bounded vocabulary before expansion.
     """
     stats = ParquetTagMergeStats()
-    path = Path(data_path)
-    if not path.exists():
-        stats.missing_sources.append(str(path))
+    data_file = Path(data_path)
+    if not data_file.exists():
+        stats.missing_sources.append(str(data_file))
         return stats
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(data_file.read_text(encoding="utf-8"))
     except Exception as exc:
-        stats.errors.append(f"{path}: {exc}")
+        stats.errors.append(f"{data_file}: {exc}")
         return stats
 
-    def walk(node: Any, group: str) -> None:
+    def walk(node: Any, path: tuple[str, ...] = (), unclassified: bool = False) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
-                walk(value, str(key))
+                walk(value, path + (str(key),), unclassified or key in {"일반 미분류", "종 미분류"})
             return
         if not isinstance(node, list):
             return
         for item in node:
             if not isinstance(item, dict) or "tag" not in item:
+                continue
+            if unclassified and item["tag"] != "domestic":
                 continue
             tag_raw = normalize_display_tag(item.get("tag"))
             tag_lower = normalize_tag_key(tag_raw)
@@ -276,17 +475,40 @@ def merge_e621_research_records(
                 "_cat": "e621",
                 "freq": freq,
                 "description": "",
-                "group": group,
+                "group": e621_group_label(path),
                 "subgroup": "",
                 "keywords_kr": korean,
-                "_translation_source": str(path),
+                "_translation_source": str(data_file),
             }
             _refresh_lookup_fields(entry)
             raw[tag_lower] = entry
             stats.added += 1
 
-    walk(payload, "e621")
+    walk(payload)
     return stats
+
+
+def e621_group_label(path: tuple[str, ...]) -> str:
+    """공용 사전(자동완성 · 태그 정보)에 보이는 E621 태그의 분류 글자: 'E621: 구조·체형'(사용자 지정 2026-10-07).
+
+    사전의 자리는 구역 > 분류 > 폴더 > (잎 묶음 '_Tags' …)다. 폴더 이름을 쓰되, 분류마다 되풀이되어 무엇인지 알려 주지
+    못하는 폴더('전체' · '기타·복합' · 'NSFW' - 공용 E621 태그의 64%가 이 둘에 있다)는 분류 이름을 쓴다.
+    예전에는 잎 묶음의 이름('_Tags' · 'Other')이나 번역 표의 대분류가 그대로 보였다.
+    """
+    folder = path[2] if len(path) > 2 else ""
+    name = folder if folder and folder not in _E621_GENERIC_FOLDERS else (path[1] if len(path) > 1 else "")
+    return f"E621: {name}" if name else "E621"
+
+
+_E621_GENERIC_FOLDERS = frozenset({"전체", "기타·복합", "NSFW"})
+
+
+def apply_e621_group(record: MutableMapping[str, Any], label: str) -> bool:
+    """번역 표가 먼저 만든 E621 레코드(2)의 분류 글자를 사전의 폴더 이름으로 바꾼다. Danbooru 레코드는 손대지 않는다."""
+    if record.get("_src") != 2 or not label or record.get("group") == label:
+        return False
+    record["group"] = label
+    return True
 
 def merge_rating_count_records(
     raw: MutableMapping[str, MutableMapping[str, Any]],

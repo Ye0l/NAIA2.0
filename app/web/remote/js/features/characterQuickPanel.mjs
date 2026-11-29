@@ -25,11 +25,24 @@ const MIN_ROWS = {prompt: 4, uc: 2};
 // 그리드가 침범하면 안 되는 아래 경계. 결과 정보 패널("GENERATION INFO")이다.
 const BOTTOM_ANCHOR = '#resultInfoPanel';
 const BOTTOM_GAP = 10;
+// GENERATION INFO 가 숨었을 때(휴대폰 확대보기) 무대 바닥에 남겨 둘 높이 - 새싹 · 작가 패널 줄.
+const ZOOM_BOTTOM_ROW = 56;
 // 그림을 패널 오른쪽 끝에서 이만큼 띄운다.
 const VIEWER_GAP = 8;
 // 무대의 최소 크기. 이보다 얕은 뷰어는 POS 편집을 담기엔 너무 작다 - 그때만
 // 바닥을 넘고, 넘은 부분은 뷰어가 잘라낸다.
 const STAGE_FLOOR = 48;
+
+/** 좁은 화면 판정 - 앱의 기준폭 767px(다른 곳의 미디어쿼리와 한 값). */
+function isNarrowViewport() {
+  return typeof window !== 'undefined' && !!window.matchMedia
+    && window.matchMedia('(max-width: 767px)').matches;
+}
+
+// `#주석` 을 연노랑으로 물들이는 층(사용자 지정 2026-10-11) - 워크스페이스와 한 벌을 나눠 쓴다.
+import {SESSION_TOKEN, attachSessionKeyGuard} from './sessionKeyGuard.mjs?v=20261019-sk2';
+import {paintCommentLayer} from './promptCommentLayer.mjs?v=20261011-cmt5';
+import {createSessionPoolWindow} from './sessionPoolWindow.mjs?v=20261022-sph3';
 
 export function createCharacterQuickPanel({
   document, escHtml, setModuleParam, onModTextEdit,
@@ -61,13 +74,22 @@ export function createCharacterQuickPanel({
   restoreCanvasViewMode = () => {},
   bindTagAssist = () => {},        // 태그 자동완성. 모듈 팝업의 캐릭터 칸과 같은 사양
   showToast = () => {},            // 잠긴 조작을 눌렀을 때 이유를 말한다
+  openCharacterPage = () => {},    // Find [생성 설정] - Characters 탭의 그 캐릭터 상세를 연다(app.js)
+  // Find ⚙ = Character 생성 설정 창(Prefix · Postfix · 사용자 지시 2026-10-21). 없으면 옛 길(Characters 탭).
+  openGenSettings = null,
 }) {
   let mount = null;
+  let keyGuard = null;               // 랜덤 슬롯 키 지킴이(`sessionKeyGuard.mjs`)
   let open = false;
   const openSlots = new Set();       // 동시에 여러 개 펼칠 수 있다 - Set 이다
   let pendingAddOpen = null;         // + Add 직전의 활성 슬롯 수(에코를 기다린다)
   let lastState = null;
   let lastSignature = '';
+  // [Refresh] 를 누르고 결과를 기다리는 슬롯 - {uuid, index, before, at}. 응답(module_state)이
+  // 오면 그 슬롯에 뽑힌 값을 툴팁으로 잠깐 보인다(사용자 지정 2026-09-24).
+  let pendingRefresh = null;
+  let refreshTip = null;
+  let refreshTipTimer = null;
   let visible = false;
   let anchorWatcher = null;      // 결과 패널이 늦게 생기면 다시 붙는다
   let stage = null;              // POS 편집 무대(원이 놓이는 판)
@@ -247,19 +269,11 @@ export function createCharacterQuickPanel({
     stage.classList.toggle('is-peek', peek);
     // 엿보기에서는 격자를 늘 깐다 - 어디쯤인지 가늠할 눈금이 없으면 원만 떠 있어
     // "저게 그림의 어느 지점인가" 를 알 수 없다(사용자가 보여 준 그림도 격자가 있다).
-    // ⚠️ 캐릭터가 **1명이면 NAI 가 좌표를 조용히 무시한다**(실측 - `api_service.py`
-    //    의 `coords_given` 주석 참조). 화면은 멀쩡히 움직이는데 결과가 안 바뀌니
-    //    모르면 "왜 안 먹지" 가 된다(사용자 지정). 엿보기와 편집 **둘 다**에 적는다 -
-    //    손을 올렸을 때만 알려 주고 정작 끌 때 입을 다물면 반만 해결한 셈이다.
-    //    0명일 때는 안 적는다. 그 문구가 가리키는 상황이 아니고, 빈 무대는 스스로
-    //    설명이 된다.
-    const lonely = slots.length === 1;
-    stage.innerHTML = (peek ? gridSvg(true) : gridSvg())
-      + (lonely
-        ? '<div class="cq-lonely">캐릭터가 1명일 때는 위치 지정이 적용되지 않습니다.</div>'
-        : '')
+    // 캐릭터가 1명이어도 CUSTOM 좌표를 그대로 보낸다(공홈 동기화 2026-11-02 - 공홈이 1명 Custom 을
+    // use_coords:true 로 받아 준다). 그래서 예전의 "1명이면 적용되지 않습니다" 알림은 걷었다.
+    stage.innerHTML = (posPolicy() === 'grid5' ? grid5Svg() : (peek ? gridSvg(true) : gridSvg()))
       + slots.map(({character, index}, i) => {
-      const p = character.position || { x: 0.5, y: 0.5 };
+      const p = shownPos(character.position);
       const on = !peek && posSelected === index;
       // 무대의 동그라미도 같이 흐려진다 - 띠만 흐리면 무대에서는 여전히 구분이 안 된다.
       const muted = !!(character && character.muted);
@@ -307,6 +321,31 @@ export function createCharacterQuickPanel({
       + `</svg>`;
   }
 
+  /** 0~1 을 5칸의 가운데(0.1 · 0.3 · 0.5 · 0.7 · 0.9)로. 백엔드 `generation_commands` 와 같은 식이어야 한다. */
+  function snap5(v) {
+    const i = Math.min(4, Math.max(0, Math.floor(Number(v) * 5)));
+    return (2 * i + 1) / 10;
+  }
+  /** 화면에 그릴 자리. grid5 면 요청에 실릴 칸 가운데에 세운다 - 저장된 자유 좌표는 그대로 둔다. */
+  function shownPos(p) {
+    const base = p || {x: 0.5, y: 0.5};
+    return posPolicy() === 'grid5' ? {x: snap5(base.x), y: snap5(base.y)} : base;
+  }
+  /** V4/V4.5 의 5x5 칸. 칸 이름은 공홈과 같은 A~E(가로) · 1~5(세로). 해상도와 무관하게 늘 다섯 칸이다. */
+  function grid5Svg() {
+    let lines = '';
+    for (let i = 1; i < 5; i += 1) {
+      lines += `<line x1="${i * 20}" y1="0" x2="${i * 20}" y2="100" class="cq-posgrid-line"/>`
+        + `<line x1="0" y1="${i * 20}" x2="100" y2="${i * 20}" class="cq-posgrid-line"/>`;
+    }
+    const labels = ['A', 'B', 'C', 'D', 'E'].map((c, i) =>
+      `<span class="cq-grid5-lab is-col" style="left:${i * 20 + 10}%">${c}</span>`).join('')
+      + [1, 2, 3, 4, 5].map((n, i) =>
+        `<span class="cq-grid5-lab is-row" style="top:${i * 20 + 10}%">${n}</span>`).join('');
+    return `<svg class="cq-posgrid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">`
+      + `${lines}</svg><div class="cq-grid5-labs" aria-hidden="true">${labels}</div>`;
+  }
+
   function setPosGrid(on) {
     posGrid = !!on;
     try { localStorage.setItem(POS_GRID_KEY, posGrid ? '1' : '0'); } catch (_) {}
@@ -346,10 +385,13 @@ export function createCharacterQuickPanel({
       + `<div class="cq-chiprow">`
       // 격자 토글은 **칩 줄의 맨 앞**에 둔다. 종료 버튼은 두 줄 높이라 그 옆에 붙이면
       // 세로 가운데가 안 맞고, 칩과 같은 줄에 두면 자리가 모자랄 때 함께 접힌다.
-      + `<button type="button" class="cq-gridtoggle${posGrid ? ' is-on' : ''}" data-cq-grid="1"`
-      + ` aria-pressed="${posGrid ? 'true' : 'false'}">`
-      + `<span class="cq-gridtoggle-box">${posGrid ? '&#10003;' : ''}</span>`
-      + `<span>Show Grid</span></button>`
+      + (posPolicy() === 'grid5'
+        // V4/V4.5 는 5x5 칸이 곧 규칙이라 격자를 늘 깐다 - 끄는 단추 대신 무엇인지 적는다.
+        ? `<span class="cq-gridtoggle is-on is-fixed"><span>5×5 (V4.5)</span></span>`
+        : `<button type="button" class="cq-gridtoggle${posGrid ? ' is-on' : ''}" data-cq-grid="1"`
+          + ` aria-pressed="${posGrid ? 'true' : 'false'}">`
+          + `<span class="cq-gridtoggle-box">${posGrid ? '&#10003;' : ''}</span>`
+          + `<span>Show Grid</span></button>`)
       // 끈 슬롯(`is-muted`)도 띠에 남는다 - 자리는 그대로 두고 좌표만 못 옮기게 하는
       // 것이 아니라, 이번 생성에 안 나갈 뿐이라 어디 서 있었는지는 보여야 한다.
       // 다만 **켠 것과 구분이 안 되면** 안 나갈 인물을 옮기며 시간을 쓴다(사용자 제보).
@@ -392,8 +434,10 @@ export function createCharacterQuickPanel({
       const y = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
       dot.style.left = (x * 100) + '%';
       dot.style.top = (y * 100) + '%';
-      dot.dataset.cqX = x.toFixed(3);
-      dot.dataset.cqY = y.toFixed(3);
+      // grid5 는 반올림하지 않는다 - 0.1999 를 0.200 으로 올리면 칸 가운데가 0.1 이 아니라 0.3 이 된다(Codex 3차).
+      const raw = posPolicy() === 'grid5';
+      dot.dataset.cqX = raw ? String(x) : x.toFixed(3);
+      dot.dataset.cqY = raw ? String(y) : y.toFixed(3);
     };
     const up = () => {
       posDragging = false;
@@ -410,6 +454,10 @@ export function createCharacterQuickPanel({
         //    (실측: 연달아 끌면 매번 직전 좌표가 보였다).
         const character = (lastState && lastState.characters || [])[index];
         if (character) character.position = { x, y };
+        // grid5 는 놓는 순간 칸 가운데로 보인다(요청에 실릴 자리). 저장은 놓은 자리 그대로다.
+        const seen = shownPos({x, y});
+        dot.style.left = (seen.x * 100) + '%';
+        dot.style.top = (seen.y * 100) + '%';
         setModuleParam('character', `char_pos_${index}`, `${x},${y}`);
       }
       dot.classList.remove('is-drag');
@@ -519,6 +567,14 @@ export function createCharacterQuickPanel({
       if (!event.target.closest('textarea, select')) event.preventDefault();
     });
     mount.addEventListener('click', onClick);
+    // 랜덤 슬롯 칸의 `__키__` 를 지킨다(공용 - Manage 창도 같은 것을 쓴다). 되돌리면 서버에도 되돌린 글을 보낸다.
+    keyGuard = attachSessionKeyGuard(mount, {
+      tokenOf: element => element.dataset.cqLock || '',
+      serverText: element => ((lastState && lastState.characters) || [])
+        .find(character => character && character.slot_uuid === element.dataset.cqUuid)?.prompt || '',
+      onRevert: element => onModTextEdit('character', element.dataset.cqField, element.value, element.dataset.cqUuid || ''),
+      toast: message => showToast(message, 'info'),
+    });
     mount.addEventListener('input', onInput);
     // POS 버튼 hover 엿보기(사용자 지정). ⚠️ `mouseover`/`mouseout` 을 쓴다 -
     // `mouseenter` 는 버블링이 없어 위임이 안 되는데, 이 버튼은 다시 그릴 때마다 새
@@ -609,7 +665,7 @@ export function createCharacterQuickPanel({
 
   /** 한 토막 안의 `-태그` 를 감싼다. 나머지는 원문 그대로.
    *  백엔드 `_apply_minus_tags` 와 같은 판정: 맨 앞이 `-` 이고 `::` 가 없을 것. */
-  function minusHtml(text) {
+  function minusHtml(text, minus = true, refs = true) {
     let out = '', cursor = 0, hit = false;
     for (const [start, end] of tagRanges(text)) {
       out += escHtml(text.slice(cursor, start));
@@ -617,8 +673,12 @@ export function createCharacterQuickPanel({
       const lead = piece.match(/^\s*/)[0];
       const core = piece.slice(lead.length).replace(/\s+$/, '');
       const trail = piece.slice(lead.length + core.length);
-      if (core.length > 1 && core.startsWith('-') && !core.includes('::')) {
+      if (minus && core.length > 1 && core.startsWith('-') && !core.includes('::')) {
         out += escHtml(lead) + `<span class="cq-hl-minus">${escHtml(core)}</span>` + escHtml(trail);
+        hit = true;
+      } else if (refs && /^ref:\S/i.test(core)) {
+        // `ref:` 호출 = 링크처럼(마우스를 올리면 refHoverCard 의 카드 · 2026-11-25) - 연결 안 된 칸에서도 칠한다
+        out += escHtml(lead) + `<span class="cq-hl-ref">${escHtml(core)}</span>` + escHtml(trail);
         hit = true;
       } else {
         out += escHtml(piece);
@@ -631,8 +691,8 @@ export function createCharacterQuickPanel({
 
   /** 미러에 칠할 HTML. 칠할 것이 없으면 빈 문자열(강조를 아예 걸지 않는다).
    *  @param minus 이 슬롯에서 `-태그` 가 빼기로 동작하는가(= 연결된 슬롯인가). */
-  function connectHighlightHtml(text, minus) {
-    const paint = segment => (minus ? minusHtml(segment) : {html: escHtml(segment), hit: false});
+  function connectHighlightHtml(text, minus, refs = true) {
+    const paint = segment => minusHtml(segment, minus, refs);
     const parts = connectParts(text);
     if (!parts) {
       // 구간 마커가 없어도 `-태그` 는 칠한다. 둘 다 없으면 아무것도 하지 않는다.
@@ -666,9 +726,12 @@ export function createCharacterQuickPanel({
   function paintConnectHighlight(element) {
     const wrap = element && element.parentElement;
     if (!wrap || !wrap.classList.contains('cq-input-wrap')) return;
+    // `#주석` 층도 같은 때에 다시 칠한다 - 글자를 칠 때 · 서버 값이 올 때 · 스크롤할 때가 전부 이 함수로 온다.
+    paintCommentLayer(element, escHtml);
     const mirror = wrap.querySelector('.cq-hl');
     if (!mirror) return;
-    const html = connectHighlightHtml(element.value, fieldIsLinked(element));
+    // 네거티브 칸의 ref: 는 막히는 글이다 - 링크로 칠하지 않는다
+    const html = connectHighlightHtml(element.value, fieldIsLinked(element), !/^char_uc_/.test(String(element.dataset.cqField || '')));
     if (mirror.innerHTML !== html) mirror.innerHTML = html;
     wrap.classList.toggle('has-hl', !!html);
     mirror.scrollTop = element.scrollTop;
@@ -887,11 +950,18 @@ export function createCharacterQuickPanel({
     const field = (kind, cls, ph) =>
       `<div class="cq-input-wrap">`
       + `<div class="cq-hl" aria-hidden="true"></div>`
-      + `<textarea class="cq-input${cls}" data-cq-field="char_${kind}_${index}" data-cq-min="${kind === 'prompt' ? 'prompt' : 'uc'}"`
-      + ` rows="${MIN_ROWS[kind === 'prompt' ? 'prompt' : 'uc']}" placeholder="${ph}"></textarea></div>`;
+      + `<textarea class="cq-input${cls}" data-cq-field="char_${kind}_${index}" data-cq-uuid="${escAttr(character.slot_uuid || '')}" data-cq-min="${kind === 'prompt' ? 'prompt' : 'uc'}"`
+      // 랜덤 슬롯의 앞머리 `__키__` 는 못 고친다(사용자 지시 2026-10-19) - 서버 `keep_session_prefix` 와 같은 규칙으로 바로 되돌린다.
+      + (kind === 'prompt' && character.session_wildcard && SESSION_TOKEN.test(character.prompt || '')
+        ? ` data-cq-lock="${escAttr(String(character.prompt).match(SESSION_TOKEN)[0])}"` : '')
+      + ` rows="${MIN_ROWS[kind === 'prompt' ? 'prompt' : 'uc']}" placeholder="${ph}"></textarea>`
+      // `#주석` 층은 칸 **뒤**의 형제다 - style.css 가 칸의 상태(`.is-neg` · 초점)를 `~` 로 읽어 색을 고른다.
+      + `<div class="pc-cmt" aria-hidden="true"></div></div>`;
     const body = isOpen
       ? field('prompt', '', linked ? '추가할 캐릭터 프롬프트' : '캐릭터 프롬프트')
         + field('uc', ' is-neg', linked ? '추가할 캐릭터 네거티브' : '캐릭터 네거티브')
+        // 랜덤 슬롯 출력 옵션 2줄(사용자 지시 2026-10-19) - 내용은 `paintSessionOptions` 가 채운다.
+        + (character.session_wildcard ? '<div class="cq-sopt" data-cq-sopt="1"></div>' : '')
       : '';
     // ⚠️ title 을 두지 않는다. 앱이 그걸 걷어 자체 툴팁으로 바꾸는데, 이 상자는
     //    좁아서 툴팁이 라벨을 그대로 덮는다(사용자 지적). 화살표가 이미 접힘/펼침을
@@ -902,8 +972,11 @@ export function createCharacterQuickPanel({
     //
     // C1 은 지울 수 없다(사용자 지정). 마지막 활성 하나는 남아야 하고, 그 자리가
     // C1 이다. ▼ 도 활성이 하나뿐이면 내주지 않는다 - 내리면 활성이 0이 된다.
-    const canRemove = ordinal > 1;
-    const canDeactivate = activeCount > 1;
+    // 가상(인페인트 세션)은 C1 도 지울 수 있다(사용자 지정 2026-11-05 통합) - 세션 캐릭터 0명 = 캐릭터 없이 인페인트.
+    // ▼(목록에서 내리기)는 가상에 없다 - 켬/끔은 ✔/✘ 가, 지우기는 − 가 맡는다.
+    const isVirtual = !!(lastState && lastState.virtual);
+    const canRemove = ordinal > 1 || isVirtual;
+    const canDeactivate = activeCount > 1 && !isVirtual;
     // ✔/✘ 가 캐럿 자리를 받는다(사용자 지정). 캐럿은 뜻이 없었다 - 머리줄 전체가
     // 이미 접고 펴는 버튼이라 화살표는 상태 표시일 뿐이었고, 그 자리가 NAI 공식
     // 구현에서 켬/끔이 있는 자리다.
@@ -911,7 +984,9 @@ export function createCharacterQuickPanel({
     // ⚠️ 머리 <button> **바깥**에 둔다. 안에 넣으면 마크업이 깨지고 안쪽을 눌러도
     //    바깥 토글이 먼저 먹는다(이 파일이 이미 두 번 밟은 함정).
     const muted = !!character.muted;
-    return `<div class="cq-slot${isOpen ? ' is-open' : ''}${muted ? ' is-muted' : ''}`
+    // 켜진 슬롯(✔)은 배경으로 드러낸다(사용자 지정 2026-10-15) - 꺼진 것과 글자 흐림만으로 가르면, 여럿 중
+    // 무엇이 이번 생성에 나가는지 한눈에 안 잡힌다.
+    return `<div class="cq-slot${isOpen ? ' is-open' : ''}${muted ? ' is-muted' : ' is-live'}`
       + `${linked ? ' is-linked' : ''}">`
       + `<div class="cq-slot-headrow">`
       + `<button type="button" class="cq-slot-en${muted ? '' : ' is-on'}"`
@@ -924,6 +999,12 @@ export function createCharacterQuickPanel({
       + `${escHtml(slotLabel(character, ordinal, sourceOrdinalOf(character, slots || [])))}</span></button>`
       + connectSourceBadge(character, slots || [])
       + connectControl(character, index, ordinal, slots || [])
+      // [Refresh] = 이 슬롯의 와일드카드를 **지금** 다시 굴린다(사용자 지정 2026-09-24).
+      // 가상(인페인트 세션) 캐릭터에는 굴림 스냅샷이 없어 내지 않는다.
+      + (lastState && lastState.virtual
+          ? ''
+          : `<button type="button" class="cq-slot-btn cq-refresh" data-cq-refresh="${index}"`
+            + ` aria-label="이 슬롯의 와일드카드를 다시 굴린다">Refresh</button>`)
       + (canDeactivate
           ? `<button type="button" class="cq-slot-btn" data-cq-down="${index}"`
             + ` aria-label="비활성으로 내림">&#9660;</button>`
@@ -942,7 +1023,16 @@ export function createCharacterQuickPanel({
    *  빠졌다(사용자 제보). 라벨은 서명이 아니라 syncValues 가 제자리에서 고친다. */
   /** POS 세 상태. 서버가 `position_mode` 를 주지만 옛 필드도 받아 둔다. */
   const POS_CYCLE = ['auto', 'custom', 'random'];
-  const POS_LABEL = {auto: 'AUTO', custom: 'CUSTOM', random: 'RAND'};
+  // AUTO 의 화면 이름 = 공홈과 같은 AI's Choice(사용자 지정 2026-11-02). 저장 값은 그대로 'auto'.
+  const POS_LABEL = {auto: "AI's Choice", custom: 'CUSTOM', random: 'RAND'};
+  /** 가상(인페인트 세션) 캐릭터의 위치 규칙(사용자 지정 2026-11-05).
+   *  `continuous` = V5 자유 좌표 · `grid5` = V4/V4.5 의 5x5 칸 · `none` = V3(위치 없음 · 캐릭터는 보관만).
+   *  메인 패널은 늘 `continuous` 다 - 메인의 모델 규칙은 따로 돈다. */
+  function posPolicy(state = lastState) {
+    if (!(state && state.virtual)) return 'continuous';
+    const p = String(state.position_policy || 'continuous');
+    return (p === 'grid5' || p === 'none') ? p : 'continuous';
+  }
   function posModeOf(state) {
     const raw = state && state.position_mode;
     if (POS_CYCLE.includes(raw)) return raw;
@@ -974,9 +1064,15 @@ export function createCharacterQuickPanel({
     // ⚠️ **참/거짓이 아니라 대상 uuid 를 넣는다.** 불리언으로 넣으면 C3 의 연결을
     //    C1 에서 C2 로 바꿔도 서명이 그대로라 다시 그리지 않는다 - 칩은 계속 `C1` 이라
     //    말하고 원본 배지도 옛 슬롯에 붙어 있다(Codex 리뷰 2026-08-24 #6).
+    // ⚠️ **누가 그 자리에 있는가**(uuid)도 넣는다. 빠른 길은 칸을 다시 안 그리고 값만 바꾸는데, 칸에는 그릴
+    //    때의 uuid(`data-cq-uuid`)가 적혀 있고 글 편집은 그것을 함께 보낸다. 같은 자리에 다른 캐릭터가 왔는데
+    //    (일괄 적용 · 씬) 안 그리면 칸은 옛 uuid 를 쥔 채 새 글을 보여 주고, 거기에 친 것을 서버가 **옛
+    //    캐릭터(보관함)** 에 가져다 쓴다(Codex 리뷰 2026-10-05). uuid 는 입력 내용이 아니라 신원이다 -
+    //    글자를 친다고 바뀌지 않으니 아래 '라벨을 넣지 마라' 와 어긋나지 않는다.
     const slots = activeSlots(state)
       .map(({index, character}) =>
-        [index, openSlots.has(index) ? 1 : 0, character && character.muted ? 1 : 0,
+        [index, String((character && character.slot_uuid) || ''),
+         openSlots.has(index) ? 1 : 0, character && character.muted ? 1 : 0,
          String((character && character.connect_to) || '')].join('~'))
       .join('|');
     // `activated` 도 넣는다 - 모듈 팝업에서 끄면 이쪽 체크도 따라와야 한다.
@@ -990,8 +1086,12 @@ export function createCharacterQuickPanel({
     //    자물쇠가 안 붙고, (b) 해상도가 바뀌어도 무대 비율이 옛 값에 굳어 그리드가
     //    그림과 어긋난 채 남는다(사용자 지정: "POS 그리드 및 패널 동기화").
     const res = resolutionNow();
+    // ⚠️ `reroll_on_generate` 도 넣는다 - 모듈 창에서 바꾸면 이쪽 체크도 따라와야 한다.
     return `${open ? 1 : 0}${state && state.activated ? 1 : 0}${state && state.virtual ? 1 : 0}`
+      + `${state && state.virtual_label ? state.virtual_label : ''}`
+      + `${state && state.reroll_on_generate ? 1 : 0}`
       + `${posModeOf(state)}${posEditing ? 1 : 0}${posBlockedByRandom() ? 'R' : '-'}`
+      + `${posPolicy(state)}`
       + `${res ? `${res.w}x${res.h}` : '-'}#${slots}`;
   }
 
@@ -1098,9 +1198,16 @@ export function createCharacterQuickPanel({
     const grid = mount && mount.querySelector('.cq-grid');
     if (!grid) return;
     const anchor = document.querySelector(BOTTOM_ANCHOR);
-    const limit = anchor ? anchor.getBoundingClientRect().top : window.innerHeight;
+    // ⚠️ 휴대폰 확대보기(⤢)는 GENERATION INFO 를 숨긴다 - 숨은 요소의 top 은 0 이라 그리드가 최소 120px 로
+    //    잘렸다(사용자 제보 2026-11-06: C5 까지만 보임). 그때는 결과 무대 바닥에서 아래 단추 줄(새싹 · 작가)만큼 띄운다.
+    const limit = anchor && anchor.getClientRects().length
+      ? anchor.getBoundingClientRect().top
+      : host().getBoundingClientRect().bottom - ZOOM_BOTTOM_ROW;
     const top = grid.getBoundingClientRect().top;
-    grid.style.maxHeight = Math.max(120, Math.round(limit - top - BOTTOM_GAP)) + 'px';
+    // 아래에 랜덤 캐릭터 줄이 붙어 있으면 그만큼 덜 자란다.
+    const roll = mount.querySelector('.cq-roll');
+    const below = roll ? roll.offsetHeight + 6 : 0;
+    grid.style.maxHeight = Math.max(120, Math.round(limit - top - BOTTOM_GAP - below)) + 'px';
   }
 
   /** 최소 줄수는 지키되, 넘치면 한 줄씩 늘어난다(사용자 지정). */
@@ -1108,8 +1215,14 @@ export function createCharacterQuickPanel({
     const rows = MIN_ROWS[element.dataset.cqMin] || 2;
     const line = 1.4 * 11;                       // .cq-input 의 line-height * font-size
     const min = Math.round(rows * line) + 12;    // + 세로 패딩
+    // 측정 중 height:auto 로 줄어들면 그리드의 스크롤 범위도 잠시 줄어든다.
+    // 브라우저의 scroll anchoring 이 적용되지 않는 경우 입력/서버 echo 마다
+    // scrollTop 이 위로 잘리므로, 최종 높이를 적용한 뒤 편집 위치를 복원한다.
+    const grid = element.closest('.cq-grid');
+    const keepScroll = grid?.scrollTop;
     element.style.height = 'auto';
     element.style.height = Math.max(min, element.scrollHeight) + 'px';
+    if (grid) grid.scrollTop = keepScroll;
   }
 
   function onInput(event) {
@@ -1122,16 +1235,44 @@ export function createCharacterQuickPanel({
     }
     const element = event.target.closest('[data-cq-field]');
     if (!element) return;
+    if (element.dataset.cqLock && !event.isComposing && keyGuard && keyGuard.check(element)) return;
     autoGrow(element);
     // 강조는 **글자를 칠 때마다** 다시 칠한다. 서명 기반 재렌더는 입력 내용을 일부러
     // 무시하므로(캐럿 튐) 여기서 하지 않으면 구간이 옛 모양에 굳는다.
     paintConnectHighlight(element);
-    onModTextEdit('character', element.dataset.cqField, element.value);
+    // 이 편집은 0.5초 묵혔다 간다. 그 칸을 그릴 때 적어 둔 uuid 를 함께 보내, 그 사이 배열이 바뀌어도
+    // 서버가 번호가 아니라 **그 칸**을 찾아가게 한다(가상 캐릭터는 uuid 가 없다 - 세션 쪽 길로 간다).
+    onModTextEdit('character', element.dataset.cqField, element.value, element.dataset.cqUuid || '');
   }
 
   function onClick(event) {
     // 활성화 토글은 label/input 이라 클릭이 여기로도 올라온다 - 바깥 토글보다 먼저 본다.
     if (event.target.closest('[data-cq-enable]') || event.target.closest('.cq-enable')) return;
+    if (event.target.closest('[data-cq-roll-fold]')) {
+      rollFold = !rollFold;
+      try { localStorage.setItem(ROLL_FOLD_KEY, rollFold ? '1' : '0'); } catch (error) { /* 기억 못 해도 지금은 접힌다 */ }
+      renderRoll();
+      fitGridHeight();
+      return;
+    }
+    if (event.target.closest('[data-cq-roll-detail]')) { rollDetail = !rollDetail; renderRoll(); fitGridHeight(); return; }
+    if (event.target.closest('[data-cq-roll-pin]')) { void pinRoll(); return; }
+    if (event.target.closest('[data-cq-wcsave]')) { void openWcSave(); return; }
+    if (event.target.closest('[data-cq-swopen]')) { openPoolWindow(); return; }
+    const soptKey = event.target.closest('[data-cq-sopt-k]');
+    if (soptKey) { void setSessionOptions(soptKey.dataset.cqSoptK); return; }
+    if (event.target.closest('[data-cq-sopt-paren]')) { void setSessionOptions('paren'); return; }
+    if (event.target.closest('.cq-sopt-chk')) return;          // label 클릭은 input 으로 한 번 더 온다 - input 것만
+    if (event.target.closest('[data-cq-roll-fav]')) { void rollToggle('fav'); return; }
+    if (event.target.closest('[data-cq-roll-hide]')) { void rollToggle('hide'); return; }
+    // '생성 때 갱신' - label 을 누르면 click 이 label 과 input 에 두 번 온다. input 것만 본다.
+    if (event.target.closest('.cq-reroll')) {
+      const box = event.target.closest('[data-cq-reroll]');
+      if (box) setModuleParam('character', 'reroll_on_generate', String(box.checked));
+      return;
+    }
+    const refresh = event.target.closest('[data-cq-refresh]');
+    if (refresh) { requestRefresh(Number(refresh.dataset.cqRefresh)); return; }
     // TODO(POS): 캐릭터 좌표 편집. 규약은 확정됨(좌상단 원점 · 0~1 · 소수 3자리)
     //   이고 백엔드도 준비됐다(use_coords). 앵커 UI 만 남았다.
     if (event.target.closest('[data-cq-pos]')) return;
@@ -1189,7 +1330,7 @@ export function createCharacterQuickPanel({
         return;
       }
       if (posBlockedByRandom()) {
-        showToast('Rnd Res 중에는 POS 가 AUTO 로 고정됩니다 (해상도가 매 생성마다 바뀌어 좌표를 앉힐 캔버스가 없습니다)', 'info');
+        showToast("Rnd Res 중에는 POS 가 AI's Choice 로 고정됩니다 (해상도가 매 생성마다 바뀌어 좌표를 앉힐 캔버스가 없습니다)", 'info');
         return;
       }
       // AUTO -> CUSTOM -> RAND -> AUTO (사용자 지정).
@@ -1208,7 +1349,12 @@ export function createCharacterQuickPanel({
     }
     if (event.target.closest('[data-cq-posedit]')) { setPosPeek(false); setPosEditing(true); return; }
     if (event.target.closest('[data-cq-posdone]')) { setPosEditing(false); return; }
-    if (event.target.closest('[data-cq-manage]')) { openCharacterModule(); return; }
+    // ⚠️ 여기서 좁은 화면을 따로 막지 않는다. 모바일에서는 버튼을 아예 안 그리고,
+    //    혹 넓혔다 좁히는 사이에 남은 버튼이 눌려도 `openModule` 이 **목에서** 막고
+    //    이유까지 말해 준다. 여기서 조용히 삼키면 아무 일도 안 일어나 보인다.
+    if (event.target.closest('[data-cq-manage]')) { closeFind(); openCharacterModule(); return; }
+    if (event.target.closest('[data-cq-find]')) { if (findEl) closeFind(); else openFind(); return; }
+    if (event.target.closest('[data-cq-feat]')) { toggleFeat(); return; }
     if (event.target.closest('[data-cq-add]')) {
       // 지금 활성 슬롯 수를 적어 둔다 - 에코가 이보다 늘면 그게 새 슬롯이다.
       pendingAddOpen = activeSlots(lastState).length;
@@ -1217,6 +1363,1984 @@ export function createCharacterQuickPanel({
   }
 
   /** Interactive 가 켜져 있거나 NAI 모드가 아니면 자리를 비운다. */
+  /** [Refresh] - 이 슬롯만 다시 굴려 달라고 한다. 밀린 입력은 `setModuleParam` 이 먼저
+   *  내보낸다(방금 친 글로 굴린다). 결과는 module_state 로 와서 `render` 가 툴팁을 띄운다. */
+  function requestRefresh(index) {
+    const character = ((lastState && lastState.characters) || [])[index];
+    const uuid = String((character && character.slot_uuid) || '');
+    if (!uuid) return;
+    const slots = (lastState && lastState.processed_slots) || {};
+    const at = Date.now();
+    pendingRefresh = {uuid, index, before: JSON.stringify(slots[uuid] || null), at};
+    setModuleParam('character', 'preview_refresh_slot', uuid);
+    // 같은 값이 다시 뽑히면 '바뀐' 응답이 없다 - 잠시 뒤 최신 상태로 한 번 띄운다.
+    setTimeout(() => { if (pendingRefresh && pendingRefresh.at === at) settleRefresh(lastState, true); }, 900);
+  }
+
+  /** 뽑힌 값 툴팁 - 반투명, 약 2초(사용자 지정 2026-09-24). 패널 **오른쪽 바깥**(그림 위)에
+   *  그 슬롯 머리줄 높이로 띄운다. 오른쪽에 자리가 없으면 머리줄 아래로. 누름을 막지 않는다. */
+  function showRefreshTip(index, entry) {
+    const head = mount && mount.querySelector(`[data-cq-refresh="${index}"]`)?.closest('.cq-slot-headrow');
+    const box = mount && mount.querySelector('.cq-box');
+    if (!head || !box) return;
+    if (!refreshTip) {
+      refreshTip = document.createElement('div');
+      refreshTip.className = 'cq-refresh-tip';
+      refreshTip.setAttribute('role', 'status');
+      document.body.appendChild(refreshTip);
+    }
+    const rolls = (entry && Array.isArray(entry.rolls)) ? entry.rolls : [];
+    const frozen = rolls.some(roll => roll.key === '(frozen)');
+    const picked = rolls.filter(roll => roll.key && roll.key !== '(frozen)');
+    const label = escHtml(String(head.querySelector('.cq-slot-title')?.textContent || '').trim());
+    const clip = text => (text.length > 70 ? `${text.slice(0, 69)}…` : text);
+    const lines = frozen
+      ? ['<i>📌 고정된 슬롯이라 바뀌지 않았습니다 - 결과 창에서 풀 수 있습니다</i>']
+      : picked.length
+        ? picked.map(roll => `<span class="cq-tip-key">${escHtml(roll.key)}</span>`
+          + ` → ${escHtml(clip(String(roll.value || '')))}`)
+        : ['<i>와일드카드가 없어 그대로입니다</i>'];
+    refreshTip.innerHTML = `<b>${label} · 새로 굴렸습니다</b>${lines.map(line => `<div>${line}</div>`).join('')}`;
+    const h = head.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    const room = (window.innerWidth || 0) - b.right - 16;
+    refreshTip.style.maxWidth = `${Math.max(180, Math.min(360, room > 180 ? room : b.width))}px`;
+    if (room > 180) {
+      refreshTip.style.left = `${Math.round(b.right + 8)}px`;
+      refreshTip.style.top = `${Math.round(h.top)}px`;
+    } else {
+      refreshTip.style.left = `${Math.round(b.left)}px`;
+      refreshTip.style.top = `${Math.round(h.bottom + 4)}px`;
+    }
+    refreshTip.classList.remove('is-on');
+    void refreshTip.offsetWidth;            // 연달아 눌러도 다시 떠오르게
+    refreshTip.classList.add('is-on');
+    clearTimeout(refreshTipTimer);
+    refreshTipTimer = setTimeout(() => refreshTip && refreshTip.classList.remove('is-on'), 2000);
+  }
+
+  /** 응답이 왔나. 값이 바뀌었거나(굴린 결과) 조금 지났으면(같은 값이 다시 뽑혔을 수 있다) 띄운다.
+   *  ⚠️ 밀린 입력을 내보낸 **에코가 먼저** 올 수 있다 - 그건 결과가 아니라 곧바로 띄우지 않는다. */
+  function settleRefresh(state, force = false) {
+    if (!pendingRefresh) return;
+    const age = Date.now() - pendingRefresh.at;
+    if (age > 5000) { pendingRefresh = null; return; }
+    const entry = ((state && state.processed_slots) || {})[pendingRefresh.uuid] || null;
+    if (!entry) return;
+    if (!force && JSON.stringify(entry) === pendingRefresh.before && age < 600) return;
+    const {index} = pendingRefresh;
+    pendingRefresh = null;
+    requestAnimationFrame(() => showRefreshTip(index, entry));
+    // [Refresh] 도 굴림이다 - 랜덤 슬롯이면 디버그 줄을 마지막으로 뽑힌 캐릭터로(A).
+    if (state && (state.characters || [])[index]?.session_wildcard) noteRandom();
+  }
+
+  // ── Find(패널 바깥의 빠른 불러오기) ───────────────────────────────────────
+  // Manage 를 열지 않고 캐릭터를 슬롯에 담는다(사용자 지정 2026-10-15). 두 갈래:
+  //   [캐릭터 · 작품]       Manage 의 검색 탭과 같은 캐릭터 사전(`/api/character-viewer/*`) - 누르면 기본 변형을 담는다
+  //   [히스토리 · 즐겨찾기] 보관함(히스토리 · ★ · 그룹) - 누르면 Manage 의 ↩ 와 같은 길(`char_slot_state_N=active`)
+  // 같은 캐릭터가 이미 슬롯에 있으면 서버가 새로 넣지 않고 그 슬롯을 켠다(`_active_duplicate`) - 화면은 그 사실을
+  // 줄의 `C3` 표로 미리 보여 줄 뿐 판단은 서버가 한다.
+  //
+  // ⚠️ 창은 **body 에 fixed 로** 붙인다(Connect 메뉴와 같은 까닭 - 패널 상자는 overflow 로 자른다).
+  // ⚠️ 목록만 갈아 끼운다. 창 전체를 다시 그리면 검색칸이 새로 생겨 한 글자마다 캐럿을 잃는다.
+  const FIND_PER_PAGE = 30;
+  let findEl = null;
+  // [특징] 검색 · 제외 판(사용자 지시 2026-10-19) - Find 단추 위에 따로 뜬다. 낱말은 **캐릭터 데이터에 있는 것만**
+  // 고른다(`/api/character-viewer/feature-suggest` - Artist Thumbnail 검색칸과 같은 규칙). 고른 낱말은 판을 닫아도
+  // 남아 [캐릭터 · 작품] 목록에 걸린다(단추에 수가 붙는다). 검색 줄 = 전부(AND · 작품은 그중 하나), 제외 줄 = 하나라도.
+  let featEl = null;
+  const featTerms = {inc: [], exc: []};          // [{tag, kind, label}]
+  const featSugg = {inc: null, exc: null};       // {rows, active, seq, timer}
+  let findDexTotal = null;
+  // 처음 여는 갈래 = 히스토리 · 즐겨찾기(사용자 지시 2026-10-17). 탭 차례(사전이 앞)는 그대로 - 기본값만 바꿨다.
+  let findTab = 'lib';
+  const findQuery = {dex: '', lib: '', pool: '', hid: ''};
+  let findDexRows = [];
+  let findDexSeq = 0;
+  let findRefreshSeq = 0;
+  let findRefreshTimer = 0;
+  let findDexTimer = 0;
+  let findDexLoading = false;
+  // 끝까지 굴리면 다음 쪽을 이어 붙인다(사용자 지시 2026-10-19) - 마지막으로 받은 쪽 · 이어 받는 중인가.
+  let findDexPage = 0;
+  // [★] 즐겨찾기만(사용자 지시 2026-10-19) - 임시(기억하지 않는다) · 필터 · 이름 검색과 함께 걸린다 · 랜덤 와일드카드도 같은 결과.
+  let findFavOnly = false;
+  // 성별 [ALL | 여 | 남 | 외](사용자 결정 2026-10-21) - 기본 여 · 이 브라우저에 기억한다 · 목록 · 랜덤 와일드카드에 함께 걸린다.
+  // 값 = 서버 `gender` (girl / boy / other · 캐릭터 머리말과 같은 잣대). 칸 툴팁 = 서버 `gender_counts`(성별로 거르기 전 수).
+  const FIND_GENDER_KEY = 'naia_cq_find_gender';
+  const FIND_GENDERS = [['all', 'ALL', '전체'], ['girl', '여', '여성'], ['boy', '남', '남성'], ['other', '외', '비인간']];
+  let findGender = 'girl';
+  try {
+    const saved = localStorage.getItem(FIND_GENDER_KEY);
+    if (FIND_GENDERS.some(([key]) => key === saved)) findGender = saved;
+  } catch (_) { /* 못 읽으면 기본 여 */ }
+  let findGenderCounts = null;
+  // [풀] 탭 = 스테이징(사용자 결정 2026-10-21): 지금 랜덤 풀(세션 와일드카드)을 **바로** 고친다 · ✕ = 이 풀에서만(숨김과 별개) ·
+  // [풀 비우기] = 슬롯까지 지운다 · 재시작하면 사라진다(지금과 같다). 서버 = GET/POST /api/character-viewer/session-pool*.
+  let poolInfo = null;          // GET session-pool 응답 {active, key, label, count, total_picks, members}
+  let poolSeq = 0;
+  let poolBusy = '';            // 진행 중인 일(캐릭터 키 · 'merge' · 'clear')
+  let poolClearArmed = 0;       // [풀 비우기] 는 두 번 누른다 - 첫 번째가 이 타이머를 건다
+  let poolClearKey = '';        // 첫 번째를 누른 풀 - 그사이 풀이 바뀌면 확인을 푼다(새 풀을 지우지 않게 · Codex 리뷰)
+  let poolRefreshTimer = 0;
+  // 세션 와일드카드 창(사용자 결정 2026-10-21) - 랜덤 슬롯의 [세션 와일드카드 펼치기 ↗]. 처음 누를 때 만든다.
+  let poolWin = null;
+  function openPoolWindow() {
+    if (!poolWin) {
+      poolWin = createSessionPoolWindow({
+        document, escHtml, showToast,
+        openWcSave: () => openWcSave(),
+        onPoolChanged: () => { if (findEl) void loadPool(); },
+      });
+    }
+    poolWin.open();
+  }
+  const poolActive = () => !!(poolInfo && poolInfo.active);
+  const poolMemberKeys = () => new Set((poolActive() ? poolInfo.members || [] : [])
+    .map(member => `${member.group}\u0000${member.character}`));
+  // 줄을 누르면 그 아래 [이 캐릭터를 Favorite로 | 이 캐릭터 숨김](사용자 지시 2026-10-19) - 슬롯 추가는 [+ 슬롯] 단추만.
+  let findExpand = '';                  // 펼친 줄 = `그룹\u0000캐릭터`
+  let findActBusy = false;
+  let findDexMoreLoading = false;
+  let findDexError = '';
+  let findPicking = '';            // 사전 상세를 받는 중인 줄(두 번 눌러 두 번 담지 않게)
+  let findDismiss = null;
+  // 창 안을 누르고 있는 동안에는 목록을 갈아 끼우지 않는다 - 눌린 줄이 떼기 전에 사라지면 크롬은 click 을 안 보낸다
+  // (CHARACTER_WORKSPACE_CLAUDE.md 법 0). 그사이 온 갱신은 뗀 뒤(click 이 먼저 지나간 다음) 한 번 그린다(Codex 2차 리뷰).
+  let findHeld = false;
+  let findHeldRender = false;
+  let findHeldTimer = 0;
+  let hidRows = null;              // Find [제외] - 숨긴 캐릭터(null = 아직 안 읽음)
+  let hidSeq = 0;
+  let hidLoading = false;
+
+  function settleFindHeld() {
+    clearTimeout(findHeldTimer);
+    findHeldTimer = 0;
+    if (!findHeld) return;
+    findHeld = false;
+    if (findHeldRender) { findHeldRender = false; renderFindList(); }
+  }
+
+  /** 뗐다 - click 이 먼저 지나가게 0ms 뒤에 푼다. 창 밖에서 뗀 경우(mouseup 이 안 오는 경우)는 1초 뒤에 푼다. */
+  function onFindPointerUp() {
+    if (findHeld) setTimeout(settleFindHeld, 0);
+  }
+
+  /** [Find] [필터] 줄은 패널 머리줄 옆(위)이 기본이다(사용자 지시 2026-10-19). 좁은 창에서는 Result 오른쪽 위의 알약(Usage 등 -
+   *  같은 층에서 패널보다 위)이 그 자리를 덮는다 - 덮였으면 예전 자리(패널 오른쪽 아래)로 내린다. 패널 층을 올리면 Result 의 다른
+   *  덮개(대기열 · 디버그 오버레이 등)까지 덮게 되어 층은 건드리지 않는다. */
+  function placeFindBar() {
+    const bar = mount?.querySelector('.cq-find-bar');
+    if (!bar) return;
+    bar.classList.remove('is-low');
+    const rect = bar.getBoundingClientRect();
+    if (!rect.width) return;
+    // 덮는 것은 Result 오른쪽 위의 알약들뿐이다(사용량 · 모바일 통계 - 같은 층에서 패널보다 위). 그 상자와 겹치는지만 본다.
+    // ⚠️ 예전엔 그 자리의 맨 위 요소를 집었다(`elementFromPoint`) - 그리는 순간 잠깐 떠 있던 토스트 · 창이 집히면 단추 줄이
+    //    아래로 내려간 채 다음 렌더까지 남았다(사용자 제보 2026-10-19: Find · 필터가 다시 아래로).
+    const covered = ['naiUsagePill', 'statsIsland'].some(id => {
+      const el = document.getElementById(id);
+      if (!el || el.classList.contains('hidden') || !el.getClientRects().length) return false;
+      const box = el.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.left < rect.right && box.right > rect.left
+        && box.top < rect.bottom && box.bottom > rect.top;
+    });
+    if (covered) bar.classList.add('is-low');
+  }
+
+  /** 서버 `_set_mark` 와 같은 잣대 - 프롬프트 + 네거티브, 쉼표 앞뒤 공백 무시 · 프롬프트 맨 앞 머리말(girl / boy /
+   *  other)은 안 본다(2026-10-21 사전 성별 머리말 - 예전 `girl, link` 슬롯 = 새 `boy, link`). 둘 다 비면 ''. */
+  function setMark(prompt, uc) {
+    const norm = text => String(text || '').split(',').map(part => part.trim()).filter(Boolean).join(', ');
+    const normPrompt = text => {
+      const parts = String(text || '').split(',').map(part => part.trim()).filter(Boolean);
+      if (parts.length && ['girl', 'boy', 'other'].includes(parts[0].toLowerCase())) parts.shift();
+      return parts.join(', ');
+    };
+    const p = normPrompt(prompt), u = norm(uc);
+    return (p || u) ? `${p}\u0000${u}` : '';
+  }
+
+  /** 이 글을 가진 활성 슬롯의 표시 번호(C{n}). 없으면 0. */
+  function duplicateOrdinal(prompt, uc) {
+    const mark = setMark(prompt, uc);
+    if (!mark) return 0;
+    const slots = activeSlots(lastState);
+    const at = slots.findIndex(({character}) => setMark(character.prompt, character.uc) === mark);
+    return at + 1;
+  }
+
+  function slotsAreFull() {
+    const max = Number(lastState && lastState.max_slots) || 0;
+    return !!max && activeSlots(lastState).length >= max;
+  }
+
+  function findAvailable(state) {
+    return !!(visible && open && !posEditing && state && !state.virtual && !isNarrowViewport());
+  }
+
+  function featCount() {
+    return featTerms.inc.length + featTerms.exc.length;
+  }
+
+  /** 서버에 보낼 꼴 - 작품은 `work:<이름>`. */
+  function featParams() {
+    const enc = term => encodeURIComponent(term.kind === 'work' ? `work:${term.tag}` : term.tag);
+    return [...featTerms.inc.map(term => `inc=${enc(term)}`), ...featTerms.exc.map(term => `exc=${enc(term)}`)];
+  }
+
+  function toggleFeat() {
+    if (featEl) { closeFeat(); return; }
+    // 결과는 Find 의 [캐릭터 · 작품] 목록이 보여 준다 - 판과 함께 연다.
+    if (!findEl) openFind();
+    if (findTab !== 'dex') setFindTab('dex');
+    openFeat();
+  }
+
+  function closeFeat() {
+    for (const line of ['inc', 'exc']) clearTimeout(featSugg[line]?.timer);
+    featSugg.inc = featSugg.exc = null;
+    featEl?.remove();
+    featEl = null;
+    mount?.querySelector('[data-cq-feat]')?.classList.remove('is-on');
+    positionFind();
+  }
+
+  function openFeat() {
+    featEl?.remove();
+    featEl = document.createElement('div');
+    featEl.className = 'cq-feat-pop';
+    featEl.setAttribute('role', 'dialog');
+    featEl.setAttribute('aria-label', '필터 - 검색 · 제외');
+    // 후보 목록은 칸 **아래에 떠서** 밑의 줄 · Find 창을 덮는다 - 판 안의 줄로 두면 판이 길어져 창을 끌어내린다
+    // (사용자 제보 2026-10-19). `.cq-feat-field` 가 기준 상자다.
+    const line = (key, label, hint) =>
+      `<div class="cq-feat-field"><div class="cq-feat-line"><span class="cq-feat-lab">${label}</span>`
+      + `<div class="cq-feat-box" data-cqx-box="${key}"><span class="cq-feat-chips" data-cqx-chips="${key}"></span>`
+      + `<input type="text" autocomplete="off" spellcheck="false" data-cqx-in="${key}" placeholder="${hint}"></div></div>`
+      + `<div class="cq-feat-sugg" data-cqx-sugg="${key}" hidden></div></div>`;
+    featEl.innerHTML = line('inc', '검색', '색 · 특징 · 가슴 · 작품')
+      + line('exc', '제외', '뺄 것')
+      + `<div class="cq-feat-foot"><span data-cqx-count></span>`
+      + `<button type="button" data-cqx-clear>비우기</button></div>`;
+    document.body.appendChild(featEl);
+    featEl.addEventListener('input', onFeatInput);
+    featEl.addEventListener('keydown', onFeatKey);
+    featEl.addEventListener('click', onFeatClick);
+    // 후보 줄을 누르는 동안 칸이 초점을 잃어 목록이 닫히지 않게 - 누르기는 click 에서 처리한다.
+    featEl.addEventListener('mousedown', event => { if (event.target.closest('[data-cqx-pick]')) event.preventDefault(); });
+    mount?.querySelector('[data-cq-feat]')?.classList.add('is-on');
+    renderFeat();
+    featEl.querySelector('[data-cqx-in="inc"]')?.focus();
+  }
+
+  function renderFeat() {
+    if (!featEl) return;
+    for (const key of ['inc', 'exc']) {
+      const chips = featEl.querySelector(`[data-cqx-chips="${key}"]`);
+      if (chips) {
+        chips.innerHTML = featTerms[key].map((term, i) =>
+          `<button type="button" class="cq-feat-chip is-${key}" data-cqx-del="${key}:${i}"`
+          + ` aria-label="${escAttr(`${term.tag} 빼기`)}">${term.kind === 'work' ? '<em>작품</em>' : ''}`
+          + `${escHtml(term.tag)}<i aria-hidden="true">×</i></button>`).join('');
+      }
+      paintFeatSugg(key);
+    }
+    const count = featEl.querySelector('[data-cqx-count]');
+    if (count) {
+      count.textContent = !featCount() ? '고른 낱말이 없습니다'
+        : findDexLoading ? '찾는 중…'
+          : findDexTotal === null ? '' : `${Number(findDexTotal).toLocaleString()}명`;
+    }
+    syncFeatButton();
+    positionFeat();
+    positionFind();
+  }
+
+  /** 단추의 수 · 켜짐만 고친다(패널 전체를 다시 그리지 않는다). */
+  function syncFeatButton() {
+    const button = mount?.querySelector('[data-cq-feat]');
+    if (!button) return;
+    const n = featCount();
+    button.classList.toggle('has-terms', !!n);
+    button.classList.toggle('is-on', !!featEl);
+    const label = n ? `필터 · ${n}` : '필터';
+    const text = [...button.childNodes].find(node => node.nodeType === 3);
+    if (text && text.textContent !== label) text.textContent = label;
+  }
+
+  function onFeatInput(event) {
+    const input = event.target.closest('[data-cqx-in]');
+    if (!input) return;
+    scheduleFeatSuggest(input.dataset.cqxIn, input.value);
+  }
+
+  function scheduleFeatSuggest(key, value) {
+    const state = featSugg[key] || (featSugg[key] = {rows: [], active: -1, seq: 0, timer: 0});
+    clearTimeout(state.timer);
+    // 차례는 **칠 때** 올린다(Codex 리뷰) - 타이머가 돌 때 올리면 칸을 비우거나 바꾼 뒤 날아오던 앞 응답이 채택됐다.
+    const mine = ++state.seq;
+    const text = String(value || '').trim();
+    // 한글은 한 글자로도 뜻이 있다(귀 · 뿔) - 영문은 두 글자부터(Artist Thumbnail 과 같다).
+    const hangul = /[가-힣ㄱ-ㅎㅏ-ㅣ]/.test(text);
+    if (!text || (!hangul && text.length < 2)) {
+      state.rows = []; state.active = -1; state.pending = false; state.stale = false; paintFeatSugg(key); return;
+    }
+    // 보이던 후보는 앞 글자의 것이다 - 새 답이 올 때까지 흐리게 두고 고르지 못하게 한다(Codex 리뷰: pink 후보가 뜬 채
+    // blue 로 바꾸고 Enter 를 치면 pink hair 가 들어갔다). 지우면 매 글자마다 목록이 깜박인다.
+    if (state.rows.length && !state.stale) { state.stale = true; paintFeatSugg(key); }
+    state.timer = setTimeout(async () => {
+      state.timer = 0;
+      let rows = [];
+      let pending = false;
+      try {
+        const res = await fetch(`/api/character-viewer/feature-suggest?q=${encodeURIComponent(text)}`);
+        const data = await res.json().catch(() => ({}));
+        rows = Array.isArray(data.rows) ? data.rows : [];
+        pending = !!data.pending;
+      } catch (_) { return; }
+      if (mine !== state.seq || featSugg[key] !== state || !featEl) return;
+      if (pending) {
+        // 태그 사전을 만드는 중(한글) - 알리고 잠시 뒤 같은 글자로 다시 묻는다(그사이 치면 차례가 바뀌어 멈춘다).
+        state.rows = [];
+        state.pending = true;
+        paintFeatSugg(key);
+        state.timer = setTimeout(() => {
+          if (mine === state.seq && featSugg[key] === state && featEl) scheduleFeatSuggest(key, value);
+        }, 1500);
+        return;
+      }
+      state.pending = false;
+      state.stale = false;
+      const chosen = new Set([...featTerms.inc, ...featTerms.exc].map(term => `${term.kind}\u0000${term.tag}`));
+      state.rows = rows.filter(row => !chosen.has(`${row.kind}\u0000${row.tag}`));
+      // 정확히 친 것이 있으면 그것만 미리 고른다(Artist Thumbnail 과 같은 규칙).
+      const typed = text.toLowerCase();
+      state.active = state.rows.findIndex(row => String(row.tag).toLowerCase() === typed);
+      paintFeatSugg(key);
+    }, 160);
+  }
+
+  function paintFeatSugg(key) {
+    const box = featEl?.querySelector(`[data-cqx-sugg="${key}"]`);
+    if (!box) return;
+    const state = featSugg[key];
+    if (state?.pending && !state.rows.length) {
+      box.innerHTML = '<div class="cq-feat-wait">태그 사전 준비 중…</div>';
+      box.hidden = false;
+      positionFind();
+      return;
+    }
+    // 판의 높이가 바뀐다 - Find 창도 다시 앉힌다(positionFind 가 판을 먼저 앉힌다 · Codex 리뷰).
+    if (!state || !state.rows.length) { box.hidden = true; box.innerHTML = ''; positionFind(); return; }
+    box.classList.toggle('is-stale', !!state.stale);
+    box.innerHTML = state.rows.map((row, i) =>
+      `<button type="button" class="cq-feat-row${i === state.active ? ' is-on' : ''}" data-cqx-pick="${key}:${i}">`
+      + `<span>${escHtml(row.tag)}</span><em>${escHtml(row.label || '')}</em>`
+      + `<b>${Number(row.count || 0).toLocaleString()}</b></button>`).join('');
+    box.hidden = false;
+    positionFind();
+    if (state.active >= 0) box.querySelectorAll('[data-cqx-pick]')[state.active]?.scrollIntoView({block: 'nearest'});
+  }
+
+  function pickFeat(key, row) {
+    if (!row || featSugg[key]?.stale) return;          // 낡은 후보는 고르지 않는다
+    const same = term => term.kind === row.kind && term.tag === row.tag;
+    // 다른 줄에 있으면 옮긴다(같은 낱말을 찾으면서 빼는 일은 없다).
+    featTerms.inc = featTerms.inc.filter(term => !same(term));
+    featTerms.exc = featTerms.exc.filter(term => !same(term));
+    featTerms[key].push({tag: row.tag, kind: row.kind, label: row.label});
+    const input = featEl?.querySelector(`[data-cqx-in="${key}"]`);
+    if (input) input.value = '';
+    featSugg[key] = null;
+    applyFeat();
+    input?.focus();
+  }
+
+  /** 낱말이 바뀌었다 - 목록을 다시 받는다(사전 탭으로). */
+  function applyFeat() {
+    findDexTotal = null;
+    if (findEl && findTab !== 'dex') setFindTab('dex');
+    else if (findEl) void loadFindDex();
+    renderFeat();
+  }
+
+  function onFeatKey(event) {
+    const input = event.target.closest('[data-cqx-in]');
+    // 한글 조합을 확정하는 Enter 는 isComposing 이 이미 false 일 수 있다 - keyCode 229 도 IME 의 것이다(Codex 리뷰).
+    if (!input || event.isComposing || event.keyCode === 229) return;
+    const key = input.dataset.cqxIn;
+    const state = featSugg[key];
+    const n = state ? state.rows.length : 0;
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && n) {
+      event.preventDefault();
+      // 끝에서 한 번 더 누르면 '아무것도 안 고름' 을 거친다(Artist Thumbnail 과 같다).
+      const next = state.active + (event.key === 'ArrowDown' ? 1 : -1);
+      state.active = next < -1 ? n - 1 : next >= n ? -1 : next;
+      paintFeatSugg(key);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      // 고른 줄(없으면 맨 위) - 이 데이터에 없는 낱말은 넣지 않는다.
+      if (n) pickFeat(key, state.rows[state.active >= 0 ? state.active : 0]);
+      return;
+    }
+    if (event.key === 'Backspace' && !input.value && featTerms[key].length) {
+      featTerms[key].pop();
+      applyFeat();
+    }
+  }
+
+  function onFeatClick(event) {
+    const pick = event.target.closest('[data-cqx-pick]');
+    if (pick) {
+      const [key, index] = pick.dataset.cqxPick.split(':');
+      pickFeat(key, featSugg[key]?.rows[Number(index)]);
+      return;
+    }
+    const del = event.target.closest('[data-cqx-del]');
+    if (del) {
+      const [key, index] = del.dataset.cqxDel.split(':');
+      featTerms[key].splice(Number(index), 1);
+      applyFeat();
+      return;
+    }
+    if (event.target.closest('[data-cqx-clear]')) {
+      if (!featCount()) return;
+      featTerms.inc = [];
+      featTerms.exc = [];
+      applyFeat();
+      return;
+    }
+    // 빈 곳을 누르면 그 줄의 칸에 초점.
+    const box = event.target.closest('[data-cqx-box]');
+    if (box) box.querySelector('[data-cqx-in]')?.focus();
+  }
+
+  /** [필터] 판은 단추 줄 **바로 아래**에 뜬다 - 단추 줄이 패널 머리줄 옆(위)으로 올라갔다(사용자 지시 2026-10-19).
+   *  아래에 자리가 없으면 위로. */
+  function positionFeat() {
+    const bar = mount?.querySelector('.cq-find-bar');
+    if (!featEl || !bar) return;
+    const rect = bar.getBoundingClientRect();
+    const margin = 8;
+    const width = featEl.offsetWidth, height = featEl.offsetHeight;
+    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+    const below = rect.bottom + 6;
+    const above = rect.top - height - 6;
+    // 줄이 예전 자리(아래 · `is-low`)로 내려가 있으면 예전처럼 위를 먼저 본다.
+    const preferAbove = bar.classList.contains('is-low') && above >= margin;
+    const top = !preferAbove && (below + height <= window.innerHeight - margin || above < margin)
+      ? Math.max(margin, Math.min(below, window.innerHeight - height - margin))
+      : above;
+    featEl.style.left = `${Math.round(left)}px`;
+    featEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeFind() {
+    closeFeat();
+    if (findDismiss) {
+      document.removeEventListener('mousedown', findDismiss, true);
+      document.removeEventListener('keydown', findDismiss, true);
+      document.removeEventListener('mouseup', onFindPointerUp, true);
+      window.removeEventListener('blur', onFindPointerUp);
+      findDismiss = null;
+    }
+    clearTimeout(findHeldTimer);
+    findHeldTimer = 0;
+    findHeld = false;
+    findHeldRender = false;
+    findEl?.remove();
+    findEl = null;
+    findFavOnly = false;            // [★] 은 임시 - 닫으면 풀린다
+    disarmPoolClear();              // [풀 비우기] 확인은 이 창에서만
+    hideFindZoom();
+    mount?.querySelector('[data-cq-find]')?.classList.remove('is-on');
+  }
+
+  // ── Find 썸네일 미리보기(사용자 지시 2026-10-19) ─────────────────────────────
+  //  캐릭터 줄에 마우스를 올리면 Find 판 왼쪽에 크게(아티스트 리모컨 확대와 같은 결). 썸네일이 없으면 No Image.
+  //  [히스토리 · 즐겨찾기] 줄은 사전 캐릭터가 아니라 슬롯 보관함이라 띄우지 않는다.
+  let findZoomEl = null;
+
+  function hideFindZoom() {
+    if (findZoomEl) findZoomEl.hidden = true;
+  }
+
+  function showFindZoom(rowEl) {
+    if (!findEl) return;
+    if (!findZoomEl) {
+      findZoomEl = document.createElement('div');
+      findZoomEl.className = 'cq-find-zoom';
+      findZoomEl.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(findZoomEl);
+    }
+    const el = findZoomEl;
+    const img = rowEl.querySelector('img.cq-find-img');
+    const name = rowEl.querySelector('.cq-find-text b')?.textContent || '';
+    const sub = rowEl.querySelector('.cq-find-text span')?.textContent || '';
+    const html = (img ? `<img alt="" decoding="async" src="${escAttr(img.getAttribute('src') || '')}">`
+      : `<div class="cq-find-zoom-none">No Image</div>`)
+      + `<div class="cq-find-zoom-cap"><b>${escHtml(name)}</b><span>${escHtml(sub)}</span></div>`;
+    if (el._cqHtml !== html) { el._cqHtml = html; el.innerHTML = html; }
+    el.hidden = false;
+    // 자리 = Find 판 왼쪽 · 줄 높이 가운데 · 화면 안. 왼쪽에 자리가 없으면 오른쪽.
+    const margin = 8;
+    const panel = findEl.getBoundingClientRect();
+    const row = rowEl.getBoundingClientRect();
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    let left = panel.left - width - margin;
+    if (left < margin) left = Math.min(window.innerWidth - width - margin, panel.right + margin);
+    const top = Math.min(Math.max(margin, row.top + row.height / 2 - height / 2), window.innerHeight - height - margin);
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+  }
+
+  function onFindHover(event) {
+    const row = event.target.closest('[data-cqf-char], [data-cqf-hid-char], [data-cqf-pool-char]');
+    if (row && findEl && findEl.contains(row)) showFindZoom(row); else hideFindZoom();
+  }
+
+  function openFind() {
+    closeConnectMenu();
+    closeFind();
+    findEl = document.createElement('div');
+    findEl.className = 'cq-find-pop';
+    findEl.setAttribute('role', 'dialog');
+    findEl.setAttribute('aria-label', '캐릭터 찾기');
+    findEl.innerHTML =
+      // 탭 이름은 짧게 - 기본 창(1280)에서 Find 가 쓸 수 있는 폭이 306px 이라 세 탭이 모두 두 줄로 꺾였다
+      // (실측 · 사용자 결정 2026-10-21: [히스토리] 하나로 - 안에는 히스토리 · 즐겨찾기 · 그룹이 그대로 있다).
+      `<div class="cq-find-seg">`
+      + `<button type="button" data-cqf-tab="dex" title="캐릭터 · 작품 사전">캐릭터</button>`
+      + `<button type="button" data-cqf-tab="lib" title="히스토리 · 즐겨찾기 · 그룹(보관함)">히스토리</button>`
+      + `<button type="button" data-cqf-tab="pool" title="지금 랜덤 풀(세션 와일드카드)">풀</button>`
+      // [제외] - 숨긴 캐릭터(랜덤 디버그 줄의 [숨김] · 사용자 지시 2026-10-19). 누르면 숨김을 푼다.
+      + `<button type="button" data-cqf-tab="hid">제외</button></div>`
+      + `<div class="cq-find-qrow"><input class="cq-find-q" type="search" autocomplete="off" spellcheck="false" data-cqf-q="1">`
+      + `<div class="cq-find-gender" data-cqf-genders="1" role="group" aria-label="성별" hidden>`
+      + FIND_GENDERS.map(([key, label]) => `<button type="button" data-cqf-gender="${key}">${label}</button>`).join('')
+      + `</div>`
+      + `<button type="button" class="cq-find-fav" data-cqf-fav="1" aria-pressed="false" hidden`
+      + ` title="즐겨찾기만 보기(필터 · 이름 검색과 함께 걸립니다 · 닫으면 풀립니다)">★</button></div>`
+      + `<div class="cq-find-list" data-cqf-list="1"></div>`
+      // [현재 결과 -> 랜덤 와일드카드](사용자 지시 2026-10-19) - [캐릭터 · 작품] 에서만 보인다.
+      // [생성 설정](사용자 지시 2026-10-19) - [생성] 이 쓰는 Prefix · Postfix 를 Characters 탭 상세에서 고친다.
+      + `<div class="cq-find-foot" data-cqf-foot="1" hidden>`
+      + `<button type="button" class="cq-find-gset" data-cqf-gset="1" title="생성 설정 - [생성] 이 붙이는 Prefix · Postfix 를 떠 있는 창에서 고칩니다"`
+      + ` aria-label="생성 설정"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/>`
+      + `<path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg></button>`
+      + `<button type="button" class="cq-find-rw cq-find-merge" data-cqf-merge="1" hidden`
+      + ` title="지금 결과에서 풀에 없는 캐릭터만 더합니다(숨긴 캐릭터 제외)">풀에 합치기</button>`
+      + `<button type="button" class="cq-find-rw" data-cqf-rw="1" hidden></button></div>`
+      // [풀] 탭 바닥(사용자 결정 2026-10-21) - [와일드카드로 저장] 은 랜덤 디버그 줄과 두 곳 모두.
+      + `<div class="cq-find-pfoot" data-cqf-pfoot="1" hidden>`
+      + `<button type="button" class="cq-find-rw" data-cqf-psave="1">와일드카드로 저장</button>`
+      + `<button type="button" class="cq-find-rw is-danger" data-cqf-pclear="1"></button></div>`;
+    document.body.appendChild(findEl);
+    findEl.addEventListener('click', onFindClick);
+    findEl.addEventListener('mouseover', onFindHover);
+    findEl.addEventListener('mouseleave', hideFindZoom);
+    // 목록을 굴리면 줄이 마우스 밑에서 바뀐다 - 미리보기는 다음 mouseover 가 다시 띄운다.
+    findEl.addEventListener('wheel', hideFindZoom, {passive: true});
+    // 목록 끝에 닿으면 다음 쪽(scroll 은 버블링이 안 된다 - 캡처로 받는다).
+    findEl.addEventListener('scroll', onFindListScroll, true);
+    findEl.addEventListener('mousedown', () => {
+      findHeld = true;
+      clearTimeout(findHeldTimer);
+      findHeldTimer = setTimeout(settleFindHeld, 1000);
+    });
+    findEl.addEventListener('input', event => {
+      const input = event.target.closest('[data-cqf-q]');
+      if (!input) return;
+      findQuery[findTab] = input.value;
+      if (findTab === 'dex') scheduleFindDex(); else renderFindList();
+    });
+    mount?.querySelector('[data-cq-find]')?.classList.add('is-on');
+    setFindTab(findTab);
+    if (findTab !== 'pool') void loadPool();       // 캐릭터 탭의 '풀에 있음' 점 · 탭의 수
+    positionFind();
+    findEl.querySelector('[data-cqf-q]')?.focus();
+    findDismiss = event => {
+      if (event.type === 'keydown') {
+        if (event.key !== 'Escape') return;
+        // 한글 조합을 취소하는 Escape 는 IME 의 것이다 - Find 를 닫지 않는다(Codex 리뷰).
+        if (event.isComposing || event.keyCode === 229) return;
+        // 지금 칸의 후보 목록이 열려 있으면 그것만 닫는다(다른 줄 것을 먼저 닫지 않는다).
+        const line = featEl?.contains(event.target) ? event.target.closest?.('[data-cqx-in]')?.dataset.cqxIn : '';
+        const sugg = line ? featSugg[line] : null;
+        if (sugg && (sugg.rows.length || sugg.pending)) {
+          event.stopPropagation();
+          clearTimeout(sugg.timer);
+          sugg.seq += 1;
+          sugg.rows = [];
+          sugg.pending = false;
+          paintFeatSugg(line);
+          return;
+        }
+        closeFind();
+        return;
+      }
+      if (featEl?.contains(event.target)) return;
+      // 창 안 · 패널(Find 단추 포함 - 단추는 스스로 열고 닫는다)은 바깥이 아니다. 패널의 ✔ 를 누르며 여러 명을
+      // 담는 동안 창이 닫히면 매번 다시 열어야 한다.
+      if (findEl?.contains(event.target) || mount?.contains(event.target)) return;
+      closeFind();
+    };
+    document.addEventListener('mousedown', findDismiss, true);
+    document.addEventListener('keydown', findDismiss, true);
+    document.addEventListener('mouseup', onFindPointerUp, true);
+    window.addEventListener('blur', onFindPointerUp);
+  }
+
+  /** Find 단추 바로 위로 띄운다(단추는 패널 오른쪽 아래 바깥) - 위에 자리가 없으면 화면 안으로 당긴다. */
+  function positionFind() {
+    positionFeat();          // 패널이 다시 그려지면 단추 줄이 움직인다 - 판도 따라간다(Find 창 자리는 판을 본다)
+    const button = mount?.querySelector('[data-cq-find]');
+    if (!findEl || !button) return;
+    const rect = button.getBoundingClientRect();
+    const margin = 8;
+    const width = findEl.offsetWidth, height = findEl.offsetHeight;
+    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin));
+    // 단추 줄이 위(머리줄 옆)에 있다 - **아래로** 연다(사용자 지시 2026-10-19). 아래에 자리가 없을 때만 위로.
+    const above = rect.top - height - 6;
+    const low = !!mount?.querySelector('.cq-find-bar.is-low');
+    let top = !(low && above >= margin) && (rect.bottom + 6 + height <= window.innerHeight - margin || above < margin)
+      ? Math.max(margin, Math.min(rect.bottom + 6, window.innerHeight - height - margin))
+      : above;
+    if (featEl) {
+      // [특징] 판이 단추 위(또는 아래)를 쓴다 - Find 창은 판과 단추를 피해 아래로, 자리가 없으면 위로 쌓는다.
+      const feat = featEl.getBoundingClientRect();
+      const featBelow = feat.top >= rect.bottom;
+      const below = (featBelow ? feat.bottom : rect.bottom) + 6;
+      const aboveAll = Math.min(feat.top, rect.top) - height - 6;
+      if (below + height <= window.innerHeight - margin) top = below;
+      else if (aboveAll >= margin) top = aboveAll;
+      else top = Math.max(margin, window.innerHeight - height - margin);
+    }
+    findEl.style.left = `${Math.round(left)}px`;
+    findEl.style.top = `${Math.round(top)}px`;
+  }
+
+  function setFindTab(tab) {
+    findTab = tab === 'lib' ? 'lib' : tab === 'hid' ? 'hid' : tab === 'pool' ? 'pool' : 'dex';
+    if (findTab !== 'dex' && featEl) closeFeat();      // 낱말은 [캐릭터 · 작품] 에만 걸린다
+    if (!findEl) return;
+    findEl.querySelectorAll('[data-cqf-tab]').forEach(el =>
+      el.classList.toggle('is-on', el.dataset.cqfTab === findTab));
+    const input = findEl.querySelector('[data-cqf-q]');
+    if (input) {
+      input.value = findQuery[findTab];
+      input.placeholder = findTab === 'dex' ? '캐릭터 · 작품 이름' : findTab === 'hid' ? '숨긴 캐릭터 · 작품'
+        : findTab === 'pool' ? '풀 안의 캐릭터 · 작품' : '이름 · 프롬프트 · 그룹';
+    }
+    if (findTab === 'dex' && !findDexRows.length && !findDexLoading) void loadFindDex();
+    if (findTab === 'hid') void loadHidden();          // 열 때마다 새로 - 다른 창이 숨겼을 수 있다
+    if (findTab === 'pool') void loadPool();
+    renderFindList();
+  }
+
+  // ── [풀] 탭(스테이징 · 사용자 결정 2026-10-21) ─────────────────────────────────
+  async function loadPool() {
+    const seq = ++poolSeq;
+    let next = null;
+    try {
+      const res = await fetch('/api/character-viewer/session-pool', {cache: 'no-store'});
+      const data = await res.json().catch(() => ({}));
+      next = res.ok ? data : {active: false};
+    } catch (_) {
+      next = {active: false};
+    }
+    if (seq !== poolSeq) return;          // 늦게 온 옛 답은 버린다
+    poolInfo = next;
+    if (poolClearArmed && (!poolActive() || poolInfo.key !== poolClearKey)) disarmPoolClear();
+    renderFindList();
+  }
+
+  /** 서버 상태가 바뀌면(슬롯 · 풀) Find 가 열려 있을 때만 풀을 다시 받는다 - 에코가 몰려 오므로 묶는다. */
+  function schedulePoolRefresh() {
+    const winOpen = !!(poolWin && poolWin.isOpen());
+    if (!findEl && !winOpen) return;
+    clearTimeout(poolRefreshTimer);
+    poolRefreshTimer = setTimeout(() => {
+      poolRefreshTimer = 0;
+      if (findEl) void loadPool();
+      if (poolWin && poolWin.isOpen()) void poolWin.refresh();
+    }, 400);
+  }
+
+  function disarmPoolClear() {
+    clearTimeout(poolClearArmed);
+    poolClearArmed = 0;
+    poolClearKey = '';
+  }
+
+  async function poolRequest(path, body) {
+    const res = await fetch(`/api/character-viewer/session-pool/${path}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '처리하지 못했습니다.');
+    return data;
+  }
+
+  /** [+ 풀] / [✓ 풀] / 풀 탭 ✕. 할 일(add · remove)과 풀 키는 **그 줄을 그릴 때의 것**을 받는다 - 누르는 사이 풀이 바뀌어도
+   *  옛 화면의 ✕ 가 새 풀에 '넣기' 로 뒤집히거나 새 풀에서 빼지 않는다(서버가 키가 다르면 409 · Codex 리뷰). */
+  async function togglePool(group, character, op, pool) {
+    if (poolBusy || !group || !character || (op !== 'add' && op !== 'remove')) return;
+    const key = `${group}\u0000${character}`;
+    poolBusy = key;
+    renderFindList();
+    try {
+      if (op === 'remove') {
+        await poolRequest('remove', {key: pool, group, character});
+        showToast(`${character} - 이 풀에서 뺐습니다`, 'info');
+      } else {
+        const data = await poolRequest('add', {key: pool, group, character});
+        showToast(data.created ? `${character} - 새 랜덤 풀(1명)을 만들었습니다`
+          : data.already ? `${character} - 이미 풀에 있습니다`
+            : `${character} - 풀에 넣었습니다(${Number(data.count || 0).toLocaleString()}명)`, 'info');
+      }
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      poolBusy = '';
+      await loadPool();
+    }
+  }
+
+  /** 지금 [캐릭터] 탭의 조건 - 랜덤 와일드카드 · 풀에 합치기가 같은 결과를 쓴다. */
+  function findListBody() {
+    return {
+      query: findQuery.dex.trim(),
+      favorites_only: findFavOnly,
+      genders: findGender === 'all' ? [] : [findGender],
+      inc: featTerms.inc.map(term => (term.kind === 'work' ? `work:${term.tag}` : term.tag)),
+      exc: featTerms.exc.map(term => (term.kind === 'work' ? `work:${term.tag}` : term.tag)),
+    };
+  }
+
+  async function mergeIntoPool() {
+    if (poolBusy || !poolActive() || !findDexTotal) return;
+    poolBusy = 'merge';
+    renderFindFoot();
+    try {
+      const data = await poolRequest('merge', {key: poolInfo.key, ...findListBody()});
+      showToast(data.added
+        ? `풀에 ${Number(data.added).toLocaleString()}명을 더했습니다(${Number(data.count || 0).toLocaleString()}명)`
+        : '더할 캐릭터가 없습니다 - 지금 결과가 이미 풀에 있습니다', 'info');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      poolBusy = '';
+      await loadPool();
+    }
+  }
+
+  async function clearPool() {
+    if (poolBusy || !poolActive()) return;
+    if (!poolClearArmed || poolClearKey !== poolInfo.key) {
+      disarmPoolClear();
+      poolClearKey = poolInfo.key;
+      poolClearArmed = setTimeout(() => { disarmPoolClear(); renderFindFoot(); }, 3000);
+      renderFindFoot();
+      return;
+    }
+    const target = poolClearKey;              // 첫 클릭의 풀 - 서버가 키가 다르면 409
+    disarmPoolClear();
+    poolBusy = 'clear';
+    renderFindFoot();
+    try {
+      await poolRequest('clear', {key: target});
+      showToast('풀과 랜덤 슬롯을 지웠습니다', 'info');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      poolBusy = '';
+      await loadPool();
+    }
+  }
+
+  function poolListHtml(empty) {
+    if (!poolInfo) return empty('불러오는 중…');
+    if (!poolActive()) return empty('지금 풀이 없습니다. [캐릭터] 탭에서 줄을 눌러 [+ 풀], 또는 [결과 → 랜덤 와일드카드] 로 만듭니다.');
+    const query = findQuery.pool.trim().toLowerCase();
+    const members = (poolInfo.members || []).filter(member => !query
+      || `${member.character} ${member.group}`.toLowerCase().includes(query));
+    const head = `<div class="cq-pool-head"><span>${escHtml(poolInfo.label || `랜덤 · ${Number(poolInfo.count || 0).toLocaleString()}명`)}</span>`
+      + `<span>뽑힌 ${Number(poolInfo.total_picks || 0).toLocaleString()}번</span></div>`;
+    if (!members.length) return head + empty('맞는 캐릭터가 없습니다.');
+    return head + members.map(member => {
+      const key = `${member.group}\u0000${member.character}`;
+      const busy = poolBusy === key;
+      return `<div class="cq-find-row cq-pool-row" data-cqf-pool-group="${escAttr(member.group)}" data-cqf-pool-char="${escAttr(member.character)}"`
+        + ` data-cqf-pool-key="${escAttr(poolInfo.key || '')}">`
+        + (member.thumbnail_url
+          ? `<img class="cq-find-img" loading="lazy" decoding="async" alt="" src="${escAttr(member.thumbnail_url)}">`
+          : `<span class="cq-find-img is-initial">${escHtml(String(member.character || '?').trim().charAt(0).toUpperCase() || '?')}</span>`)
+        + `<span class="cq-find-text"><b>${escHtml(member.character)}</b>`
+        + `<span>${escHtml(member.group)} · 뽑힘 ${Number(member.picks || 0).toLocaleString()}${member.hidden ? ' · 숨김' : ''}</span></span>`
+        + `<button type="button" class="cq-pool-rm" data-cqf-pool-rm="1" title="이 풀에서만 빼기(숨김 아님)"${poolBusy ? ' disabled' : ''}>`
+        + `${busy ? '…' : '✕'}</button></div>`;
+    }).join('');
+  }
+
+  function scheduleFindDex() {
+    clearTimeout(findDexTimer);
+    // 180ms - Manage 검색 탭과 같은 값(사람이 한 글자 치는 사이).
+    findDexTimer = setTimeout(() => { findDexTimer = 0; void loadFindDex(); }, 180);
+  }
+
+  function findDexUrl(page) {
+    const parts = [
+      'group=__ALL__', `query=${encodeURIComponent(findQuery.dex.trim())}`,
+      `page=${page}`, `per_page=${FIND_PER_PAGE}`, 'thumb_first=true',
+      'recent_only=false', `favorites_only=${findFavOnly ? 'true' : 'false'}`,
+      ...(findGender === 'all' ? [] : [`gender=${encodeURIComponent(findGender)}`]),
+      ...featParams(),
+    ];
+    return `/api/character-viewer/list?${parts.join('&')}`;
+  }
+
+  /** 목록 끝에 닿았다 - 같은 조건의 다음 쪽을 이어 붙인다. 조건이 바뀌면(새 검색) 늦게 온 답은 버린다. */
+  async function loadMoreFindDex() {
+    if (findTab !== 'dex' || findDexLoading || findDexMoreLoading) return;
+    if (findDexTotal == null || findDexRows.length >= findDexTotal) return;
+    const seq = findDexSeq;
+    findDexMoreLoading = true;
+    renderFindList();
+    try {
+      const res = await fetch(findDexUrl(findDexPage + 1));
+      const data = await res.json().catch(() => ({}));
+      if (seq !== findDexSeq || !res.ok) return;
+      const seen = new Set(findDexRows.map(row => `${row.group}\u0000${row.character}`));
+      const more = (Array.isArray(data.items) ? data.items : [])
+        .filter(row => !seen.has(`${row.group}\u0000${row.character}`));
+      findDexPage += 1;
+      if (more.length) findDexRows = findDexRows.concat(more);
+      else findDexTotal = findDexRows.length;      // 더 없다 - 다시 묻지 않는다
+    } catch (error) {
+      /* 다음에 다시 굴리면 또 묻는다 */
+    } finally {
+      if (seq === findDexSeq) { findDexMoreLoading = false; renderFindList(); }
+    }
+  }
+
+  function onFindListScroll(event) {
+    const list = event.target;
+    if (!list || !list.matches?.('[data-cqf-list]')) return;
+    if (list.scrollTop + list.clientHeight >= list.scrollHeight - 48) void loadMoreFindDex();
+  }
+
+  async function loadFindDex() {
+    const seq = ++findDexSeq;
+    findExpand = '';
+    findDexLoading = true;
+    findDexMoreLoading = false;
+    findDexPage = 0;
+    renderFindList();
+    try {
+      const res = await fetch(findDexUrl(0));
+      const data = await res.json().catch(() => ({}));
+      // 낡은 응답은 버린다 - 한 글자마다 요청이 나가면 순서가 뒤집힌다.
+      if (seq !== findDexSeq) return;
+      if (!res.ok) throw new Error(data.error || '캐릭터를 불러오지 못했습니다.');
+      findDexRows = Array.isArray(data.items) ? data.items : [];
+      findDexTotal = Number.isFinite(Number(data.total)) ? Number(data.total) : null;
+      findGenderCounts = data.gender_counts && typeof data.gender_counts === 'object' ? data.gender_counts : null;
+      findDexError = '';
+    } catch (error) {
+      if (seq !== findDexSeq) return;
+      findDexRows = [];
+      findDexError = error.message || String(error);
+    }
+    findDexLoading = false;
+    renderFindList();
+    renderFeat();
+  }
+
+  /** 확장 팩을 다 받았다(사용자 제보 2026-10-22: 받기 전에 읽어 둔 Find 목록은 이니셜 · [생성] 그대로였다).
+   *  지금까지 펼친 쪽수만큼 다시 받아 바꾼다 - 스크롤 자리는 둔다. 받는 중 조건이 바뀌면 버린다. */
+  async function refreshFindDex() {
+    if (findDexTotal == null && !findDexRows.length) return;      // 아직 연 적이 없다 - 열 때 새로 받는다
+    if (findDexLoading) return;                                    // 새 검색이 도는 중 - 그 답이 더 새것이다
+    const seq = findDexSeq;
+    const rseq = ++findRefreshSeq;
+    const pages = findDexPage + 1;
+    try {
+      const results = await Promise.all(Array.from({length: pages}, (_, page) =>
+        fetch(findDexUrl(page)).then(res => res.json().then(data => (res.ok ? data : null)))));
+      if (seq !== findDexSeq || rseq !== findRefreshSeq || results.some(data => !data)) return;
+      if (findDexPage + 1 !== pages) { void refreshFindDex(); return; }   // 받는 사이 다음 쪽을 이어 붙였다 - 그 쪽까지 다시
+      const seen = new Set();
+      findDexRows = results.flatMap(data => (Array.isArray(data.items) ? data.items : []))
+        .filter(row => { const key = `${row.group}\u0000${row.character}`; if (seen.has(key)) return false; seen.add(key); return true; });
+      findDexTotal = Number.isFinite(Number(results[0].total)) ? Number(results[0].total) : findDexTotal;
+      renderFindList();
+    } catch (_) { /* 다음 검색 때 새로 받는다 */ }
+  }
+  /** 다른 화면(Characters 창 · Random 줄)이 ★ · 숨김 · 썸네일을 바꿨다 - Find 목록도 자리를 지키며 다시 받는다
+   *  (사용자 지시 2026-10-23: 창에서 ★ 하면 Find 줄은 옛 ★ 그대로였다). 몰려 오면 한 번만. Find 가 제 손으로 고친 것
+   *  (source: 'find')은 그 줄을 이미 고쳤으니 다시 받지 않는다. */
+  function scheduleFindRefresh(event) {
+    if (event && event.detail && event.detail.source === 'find') return;
+    clearTimeout(findRefreshTimer);
+    findRefreshTimer = setTimeout(() => { findRefreshTimer = 0; void refreshFindDex(); }, 150);
+  }
+  for (const name of ['naia:character-pack-ready', 'naia:character-favorite-changed',
+    'naia:character-hidden-changed', 'naia:character-thumb-changed']) {
+    try { window.addEventListener(name, scheduleFindRefresh); } catch (_) { /* 다음 검색 때 새로 받는다 */ }
+  }
+
+  /** 보관함(활성이 아닌 것) - ★ 먼저, 그다음 그룹, 그다음 히스토리(최근 순). 검색은 이름 · 프롬프트 · 그룹. */
+  function findLibRows() {
+    const query = findQuery.lib.trim().toLowerCase();
+    const rank = character => (character.favorite ? 0 : (String(character.group || '').trim() ? 1 : 2));
+    return ((lastState && lastState.characters) || [])
+      .map((character, index) => ({character, index}))
+      .filter(({character}) => character && String(character.slot_state || '') !== 'active'
+        && (String(character.prompt || '').trim() || String(character.uc || '').trim()
+            || String(character.custom_name || '').trim()))
+      .filter(({character}) => !query || [character.custom_name, character.prompt, character.group]
+        .some(text => String(text || '').toLowerCase().includes(query)))
+      .sort((a, b) => rank(a.character) - rank(b.character)
+        || (Number(b.character.used_at) || 0) - (Number(a.character.used_at) || 0))
+      .slice(0, 80);
+  }
+
+  function findTagHtml(ordinal) {
+    return ordinal
+      ? `<span class="cq-find-tag is-dup" title="이미 슬롯에 있습니다 - 누르면 C${ordinal} 을 켭니다">C${ordinal}</span>`
+      : '<span class="cq-find-tag">+ 슬롯</span>';
+  }
+
+  function renderFindList() {
+    const list = findEl && findEl.querySelector('[data-cqf-list]');
+    if (!list) return;
+    if (findHeld) { findHeldRender = true; return; }     // 누르는 중 - 뗀 뒤에 그린다(위 `findHeld`)
+    const keepScroll = list.scrollTop;
+    let html = '';
+    const empty = text => `<div class="cq-find-empty">${escHtml(text)}</div>`;
+    const poolTab = findEl.querySelector('[data-cqf-tab="pool"]');
+    if (poolTab) {
+      const label = poolActive() ? `풀 ${Number(poolInfo.count || 0).toLocaleString()}` : '풀';
+      if (poolTab.textContent !== label) poolTab.textContent = label;
+    }
+    if (findTab === 'pool') {
+      html = poolListHtml(empty);
+    } else if (findTab === 'hid') {
+      const query = findQuery.hid.trim().toLowerCase();
+      const rows = (hidRows || []).filter(row => !query
+        || `${row.character} ${row.group}`.toLowerCase().includes(query));
+      html = rows.length ? rows.map(row => `<button type="button" class="cq-find-row"`
+          + ` data-cqf-hid-group="${escAttr(row.group)}" data-cqf-hid-char="${escAttr(row.character)}">`
+          + (row.thumbnail_url
+            ? `<img class="cq-find-img" loading="lazy" decoding="async" alt="" src="${escAttr(row.thumbnail_url)}">`
+            : `<span class="cq-find-img is-initial">${escHtml(String(row.character || '?').trim().charAt(0).toUpperCase() || '?')}</span>`)
+          + `<span class="cq-find-text"><b>${escHtml(row.character)}</b>`
+          + `<span>${escHtml(row.group)}${row.danbooru_posts != null ? ` · ${Number(row.danbooru_posts).toLocaleString()}` : ''}</span></span>`
+          + `<span class="cq-find-tag">되돌리기</span></button>`).join('')
+        : empty(hidLoading || hidRows === null ? '불러오는 중…'
+          : query ? '맞는 캐릭터가 없습니다.' : '숨긴 캐릭터가 없습니다. 랜덤 캐릭터 줄의 [숨김] 으로 넣습니다.');
+    } else if (findTab === 'lib') {
+      const rows = findLibRows();
+      html = rows.length ? rows.map(({character, index}) => {
+        const name = String(character.custom_name || '').trim();
+        const title = name || String(character.prompt || '').split(',').map(part => part.trim())
+          .filter(Boolean).slice(0, 3).join(', ') || '(네거티브만)';
+        const group = String(character.group || '').trim();
+        const sub = character.favorite ? `★ 즐겨찾기${group ? ` · ${group}` : ''}`
+          : group ? `그룹 · ${group}` : '히스토리';
+        return `<button type="button" class="cq-find-row" data-cqf-lib="${index}"`
+          + ` data-cqf-uuid="${escAttr(character.slot_uuid || '')}"`
+          + ` title="${escAttr(String(character.prompt || ''))}">`
+          + `<span class="cq-find-text"><b>${escHtml(title)}</b><span>${escHtml(sub)}</span></span>`
+          + `${findTagHtml(duplicateOrdinal(character.prompt, character.uc))}</button>`;
+      }).join('') : empty(findQuery.lib.trim() ? '맞는 캐릭터가 없습니다.' : '보관함이 비어 있습니다.');
+    } else if (findDexError && !findDexRows.length) {
+      html = empty(findDexError);
+    } else if (!findDexRows.length) {
+      html = empty(findDexLoading ? '찾는 중…' : '맞는 캐릭터가 없습니다.');
+    } else {
+      // 사전의 줄은 아직 프롬프트를 모른다(상세를 받아야 안다) - 중복 표는 이름으로 짐작하지 않는다. 서버가 판단한다.
+      const inPool = poolMemberKeys();
+      html = findDexRows.map(row => {
+        const key = `${row.group}\u0000${row.character}`;
+        const busy = findPicking === key;
+        const pooled = inPool.has(key);
+        const actOff = findActBusy || poolBusy ? ' disabled' : '';
+        return `<button type="button" class="cq-find-row${busy ? ' is-busy' : ''}"`
+          // title 을 두지 않는다 - 앱이 자체 툴팁으로 바꿔 띄우는데, 줄에 이미 보이는 이름 · 작품을 그대로 되풀이하며
+          // 아래 줄을 덮는다(실측).
+          + ` data-cqf-group="${escAttr(row.group)}" data-cqf-char="${escAttr(row.character)}">`
+          // 지금 랜덤 풀에 있는 캐릭터 - 썸네일 모서리에 초록 점(사용자 결정 2026-10-21).
+          + (pooled ? '<span class="cq-find-pooldot" title="지금 풀에 있습니다"></span>' : '')
+          + (row.thumbnail_url
+            ? `<img class="cq-find-img" loading="lazy" decoding="async" alt="" src="${escAttr(row.thumbnail_url)}">`
+            : `<span class="cq-find-img is-initial">${escHtml(String(row.character || '?').trim().charAt(0).toUpperCase() || '?')}</span>`)
+          + `<span class="cq-find-text"><b>${escHtml(row.character)}</b>`
+          + `<span>${escHtml(row.group)} · ${(Number(row.count) || 0).toLocaleString()}</span></span>`
+          // 썸네일이 없으면 [생성](사용자 지시 2026-10-19) - Characters 탭 Generate 와 같은 사양으로 한 장, 썸네일로 저장.
+          // 줄이 <button> 이라 안에 단추를 못 둔다 - span + role. 누르면 줄의 [+ 슬롯] 으로 번지지 않는다(onFindClick).
+          + (row.thumbnail_url ? '' : (findGenWaiting(key)
+            ? `<span class="cq-find-tag cq-find-gen is-busy" data-cqf-gen-busy="1">생성 중…</span>`
+            : `<span class="cq-find-tag cq-find-gen" role="button" data-cqf-gen="1">생성</span>`))
+          + `<span class="cq-find-tag" data-cqf-slot="1">${busy ? '담는 중…' : '+ 슬롯'}</span></button>`
+          + (findExpand === key
+            ? `<div class="cq-find-acts" data-cqf-acts="1">`
+              // 셋 - ★ Favorite | + 풀 | 숨김(사용자 결정 2026-10-21 · 300px 창이라 글자를 줄였다).
+              + `<button type="button" class="cq-find-act${row.favorite ? ' is-on' : ''}" data-cqf-act="fav"${actOff}`
+              + ` title="${row.favorite ? '즐겨찾기에서 빼기' : '즐겨찾기에 추가'}">${row.favorite ? '★ 해제' : '★ Favorite'}</button>`
+              + `<button type="button" class="cq-find-act is-pool${pooled ? ' is-on' : ''}" data-cqf-act="pool"${actOff}`
+              + ` data-cqf-pool-op="${pooled ? 'remove' : 'add'}" data-cqf-pool-key="${escAttr(poolActive() ? poolInfo.key || '' : '')}"`
+              + ` title="${pooled ? '이 풀에서 빼기(숨김 아님)' : poolActive() ? '지금 랜덤 풀에 넣기' : '이 캐릭터로 새 랜덤 풀(1명) 만들기'}">`
+              + `${poolBusy === key ? '…' : pooled ? '✓ 풀' : '+ 풀'}</button>`
+              + `<button type="button" class="cq-find-act is-hide" data-cqf-act="hide"${actOff} title="이 캐릭터 숨김(검색 · 랜덤에서 빠집니다)">숨김</button></div>`
+            : '');
+      }).join('') + (findDexMoreLoading ? empty('더 불러오는 중…') : '');
+    }
+    // 같은 내용이면 갈아 끼우지 않는다 - 보관함 목록은 서버 에코마다 다시 그려 보는데(빠른 길 포함), 누르는 도중에
+    // 줄이 새 요소로 바뀌면 크롬은 click 을 보내지 않는다(CHARACTER_WORKSPACE_CLAUDE.md 법 0).
+    if (list._cqfHtml !== html) {
+      list._cqfHtml = html;
+      list.innerHTML = html;
+      list.scrollTop = keepScroll;
+    }
+    renderFindFoot();
+    positionFind();
+  }
+
+  /** 지금 [캐릭터 · 작품] 결과 전부를 세션 와일드카드 슬롯으로(사용자 지시 2026-10-19). 서버가 같은 조건으로 다시 센다. */
+  let findRwBusy = false;
+  async function makeRandomWildcard() {
+    if (findRwBusy || !findDexTotal) return;
+    findRwBusy = true;
+    renderFindFoot();
+    try {
+      const res = await fetch('/api/character-viewer/session-wildcard', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          ...findListBody(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '랜덤 와일드카드를 만들지 못했습니다.');
+      showToast(`랜덤 와일드카드 슬롯 · ${Number(data.count).toLocaleString()}명 - 이 세션에만 있고 기록에 남지 않습니다`
+        + (data.reroll_on_generate ? '' : ' (생성 때 재굴림이 꺼져 있으면 Random 마다 바뀝니다)'), 'success');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      findRwBusy = false;
+      renderFindFoot();
+      void loadPool();
+    }
+  }
+
+  function renderFindFoot() {
+    const foot = findEl?.querySelector('[data-cqf-foot]');
+    if (foot) foot.hidden = findTab !== 'dex';
+    const genders = findEl?.querySelector('[data-cqf-genders]');
+    if (genders) {
+      genders.hidden = findTab !== 'dex';
+      const counts = findGenderCounts || {};
+      const all = ['girl', 'boy', 'other'].reduce((sum, key) => sum + (Number(counts[key]) || 0), 0);
+      genders.querySelectorAll('[data-cqf-gender]').forEach(button => {
+        const key = button.dataset.cqfGender;
+        const on = key === findGender;
+        button.classList.toggle('is-on', on);
+        button.setAttribute('aria-pressed', on ? 'true' : 'false');
+        const name = (FIND_GENDERS.find(([k]) => k === key) || [])[2] || key;
+        const count = findGenderCounts ? (key === 'all' ? all : Number(counts[key]) || 0) : null;
+        button.title = count == null ? name : `${name} ${count.toLocaleString()}명`;
+      });
+    }
+    const fav = findEl?.querySelector('[data-cqf-fav]');
+    if (fav) {
+      fav.hidden = findTab !== 'dex';
+      fav.classList.toggle('is-on', findFavOnly);
+      fav.setAttribute('aria-pressed', findFavOnly ? 'true' : 'false');
+    }
+    const pfoot = findEl?.querySelector('[data-cqf-pfoot]');
+    if (pfoot) {
+      pfoot.hidden = !(findTab === 'pool' && poolActive());
+      const clear = pfoot.querySelector('[data-cqf-pclear]');
+      const clearLabel = poolBusy === 'clear' ? '지우는 중…' : poolClearArmed ? '한 번 더 누르면 지웁니다' : '풀 비우기';
+      if (clear && clear.textContent !== clearLabel) clear.textContent = clearLabel;
+      if (clear) clear.classList.toggle('is-armed', !!poolClearArmed);
+    }
+    const button = findEl?.querySelector('[data-cqf-rw]');
+    if (!button) return;
+    const show = findTab === 'dex' && !!findDexTotal;
+    button.hidden = !show;
+    const merge = findEl?.querySelector('[data-cqf-merge]');
+    if (merge) {
+      merge.hidden = !(show && poolActive());
+      merge.disabled = !!poolBusy;
+      const mergeLabel = poolBusy === 'merge' ? '합치는 중…' : '풀에 합치기';
+      if (merge.textContent !== mergeLabel) merge.textContent = mergeLabel;
+    }
+    if (!show) return;
+    // 한 줄(사용자 결정 2026-10-21 A안) - 수는 통째로 붙인다(nowrap): 좁을 때 '1,312' 와 '명' 이 갈라지던 것(10-19)을 막는다.
+    // 풀이 있으면 이 단추는 [새 풀](바꿔 끼우기) - 옆의 [풀에 합치기] 와 짝(사용자 결정 2026-10-21).
+    const html = findRwBusy ? '만드는 중…'
+      : poolActive() ? `새 풀<span class="cq-find-rw-n"> · ${Number(findDexTotal).toLocaleString()}명</span>`
+        : `결과 → 랜덤 와일드카드<span class="cq-find-rw-n"> · ${Number(findDexTotal).toLocaleString()}명</span>`;
+    if (button._cqHtml !== html) { button._cqHtml = html; button.innerHTML = html; }
+    button.disabled = findRwBusy;
+  }
+
+  function onFindClick(event) {
+    if (event.target.closest('[data-cqf-rw]')) { void makeRandomWildcard(); return; }
+    if (event.target.closest('[data-cqf-merge]')) { void mergeIntoPool(); return; }
+    if (event.target.closest('[data-cqf-psave]')) { void openWcSave(); return; }
+    if (event.target.closest('[data-cqf-pclear]')) { void clearPool(); return; }
+    const poolRm = event.target.closest('[data-cqf-pool-rm]');
+    if (poolRm) {
+      const row = poolRm.closest('[data-cqf-pool-char]');
+      // 풀 탭 ✕ 는 언제나 빼기 - 그 줄을 그린 풀에서.
+      if (row) void togglePool(row.dataset.cqfPoolGroup || '', row.dataset.cqfPoolChar || '', 'remove', row.dataset.cqfPoolKey || '');
+      return;
+    }
+    const genderButton = event.target.closest('[data-cqf-gender]');
+    if (genderButton) {
+      const next = genderButton.dataset.cqfGender;
+      if (next && next !== findGender) {
+        findGender = next;
+        try { localStorage.setItem(FIND_GENDER_KEY, findGender); } catch (_) { /* 기억 못 해도 지금은 바뀐다 */ }
+        renderFindFoot();
+        void loadFindDex();
+      }
+      return;
+    }
+    if (event.target.closest('[data-cqf-fav]')) {
+      findFavOnly = !findFavOnly;
+      renderFindFoot();
+      void loadFindDex();
+      return;
+    }
+    if (event.target.closest('[data-cqf-gset]')) {
+      // 떠 있는 생성 설정 창(사용자 지시 2026-10-21) - Find 는 그대로 둔다(고치면서 [생성] 을 누른다).
+      if (typeof openGenSettings === 'function') { void openGenSettings(); return; }
+      // 예시 캐릭터의 상세를 연다 - Prefix · Postfix 는 모든 캐릭터에 같이 쓰인다(사용자 지정: hatsune miku).
+      closeFind();
+      openCharacterPage('vocaloid', 'hatsune miku');
+      return;
+    }
+    if (event.target.closest('[data-cqf-gen-busy]')) return;     // 생성 중 - 줄의 [+ 슬롯] 으로 넘기지 않는다
+    const gen = event.target.closest('[data-cqf-gen]');
+    if (gen) {
+      const row = gen.closest('[data-cqf-char]');
+      if (row) {
+        // 고른 캐릭터는 생성 설정 창의 가상 슬롯에도 담긴다(사용자 결정 2026-10-22).
+        try { window.dispatchEvent(new CustomEvent('naia:character-picked', {detail: {group: row.dataset.cqfGroup || '', character: row.dataset.cqfChar || ''}})); } catch (_) {}
+        void generateFindThumb(row.dataset.cqfGroup || '', row.dataset.cqfChar || '');
+      }
+      return;
+    }
+    const tab = event.target.closest('[data-cqf-tab]');
+    if (tab) { setFindTab(tab.dataset.cqfTab); findEl?.querySelector('[data-cqf-q]')?.focus(); return; }
+    const hid = event.target.closest('[data-cqf-hid-char]');
+    if (hid) { void unhideFind(hid.dataset.cqfHidGroup || '', hid.dataset.cqfHidChar || ''); return; }
+    const lib = event.target.closest('[data-cqf-lib]');
+    if (lib) { pickFindLib(Number(lib.dataset.cqfLib), lib.dataset.cqfUuid || ''); return; }
+    const act = event.target.closest('[data-cqf-act]');
+    if (act && act.dataset.cqfAct === 'pool') {
+      // 이름은 펼친 줄(그 동작 줄이 달린 줄)의 것 - findExpand 는 그 줄을 그릴 때와 같다(펼침이 바뀌면 동작 줄이 다시 그려진다).
+      const owner = act.closest('[data-cqf-acts]')?.previousElementSibling;
+      const group = owner?.dataset.cqfGroup || '';
+      const character = owner?.dataset.cqfChar || '';
+      void togglePool(group, character, act.dataset.cqfPoolOp || '', act.dataset.cqfPoolKey || '');
+      return;
+    }
+    if (act) { void findRowAction(act.dataset.cqfAct); return; }
+    const dex = event.target.closest('[data-cqf-char]');
+    if (!dex) return;
+    // 슬롯에 다는 것은 [+ 슬롯] 단추만 - 줄을 누르면 그 아래 Favorite · 숨김 줄을 펴고 접는다(사용자 지시 2026-10-19).
+    if (event.target.closest('[data-cqf-slot]')) { void pickFindDex(dex.dataset.cqfGroup || '', dex.dataset.cqfChar || ''); return; }
+    const key = `${dex.dataset.cqfGroup || ''}\u0000${dex.dataset.cqfChar || ''}`;
+    findExpand = findExpand === key ? '' : key;
+    renderFindList();
+  }
+
+  // ── Find [생성](사용자 지시 2026-10-19) ─────────────────────────────────────
+  //  썸네일이 없는 캐릭터를 Characters 탭 Generate 와 같은 사양으로 한 장 - 누른 만큼 생성 큐에 순서대로 쌓인다(사용자 결정).
+  //  결과가 오면(app.js updateMeta -> noteCharacterResult) 기다림을 풀고, 썸네일이 저장됐으면 목록을 새로 받는다.
+  const findGenPending = new Map();     // request_id -> {key, timer}
+  // 응답보다 먼저 온 결과(서버가 응답 전에 큐를 돌린다) - 응답이 오면 바로 맞춰 본다(Codex 리뷰).
+  const findGenEarly = new Map();       // request_id -> meta
+
+  function findGenWaiting(key) {
+    for (const entry of findGenPending.values()) if (entry.key === key) return true;
+    return false;
+  }
+
+  function clearFindGen(requestId) {
+    const entry = findGenPending.get(requestId);
+    if (!entry) return null;
+    clearTimeout(entry.timer);
+    findGenPending.delete(requestId);
+    return entry;
+  }
+
+  async function generateFindThumb(group, character, extraBody = null) {
+    const key = `${group}\u0000${character}`;
+    if (!group || !character || findGenWaiting(key)) return;
+    const placeholder = `pending-${Date.now()}`;
+    // 응답이 끝내 안 와도 '생성 중' 에 갇히지 않게.
+    findGenPending.set(placeholder, {key, timer: setTimeout(() => { clearFindGen(placeholder); renderFindList(); }, 60000)});
+    renderFindList();
+    try {
+      const res = await fetch('/api/character-viewer/quick-generate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        // 가상 슬롯에서 고친 줄 · 네거티브(생성 설정 창 [생성])가 있으면 함께 - 서버가 그것을 쓴다.
+        body: JSON.stringify({group, character, ...(extraBody && typeof extraBody === 'object' ? extraBody : {})}),
+      });
+      const data = await res.json().catch(() => ({}));
+      clearFindGen(placeholder);
+      if (!res.ok || !data.request_id) throw new Error(data.error || data.message || '생성 요청을 보내지 못했습니다.');
+      // 결과 소식을 놓쳐도(창을 닫았다 열었다) 단추가 영영 '생성 중' 으로 남지 않게 - 5분 뒤 풀고 목록을 새로 받는다.
+      const timer = setTimeout(() => { clearFindGen(data.request_id); if (findEl && findTab === 'dex') scheduleFindDex(); }, 300000);
+      findGenPending.set(data.request_id, {key, timer});
+      const early = findGenEarly.get(data.request_id);
+      if (early) { findGenEarly.delete(data.request_id); noteCharacterResult(early); }
+      // 기본안(사용자 결정 2026-10-19): Characters 탭 옵션이 썸네일 저장을 막고 있으면 알리고 생성은 한다.
+      if (data.save_blocked) {
+        showToast('Characters 탭에서 저장 안 함 · 캐릭터명 숨김 · 코스프레 중 하나가 켜져 있어 썸네일로 저장되지 않습니다.', 'info');
+      }
+    } catch (error) {
+      clearFindGen(placeholder);
+      showToast(error.message || String(error), 'error');
+    }
+    renderFindList();
+  }
+
+  /** app.js 가 결과 메타마다 부른다. Find [생성] 이 기다리던 것이면 풀고, 썸네일이 저장됐으면 목록을 새로 받는다. */
+  function noteCharacterResult(meta) {
+    if (!meta || !meta.character_viewer_request) return;
+    const requestId = String(meta.character_viewer_request_id || '');
+    const entry = clearFindGen(requestId);
+    if (!entry) {
+      // 내 [생성] 인데 응답이 아직이면 잠깐 기억해 둔다(최근 몇 개만).
+      if (requestId.startsWith('character-quick-')) {
+        findGenEarly.set(requestId, meta);
+        while (findGenEarly.size > 8) findGenEarly.delete(findGenEarly.keys().next().value);
+      }
+      return;
+    }
+    if (meta.character_viewer_thumbnail_saved) {
+      // 그 줄만 썸네일 주소를 단다 - 목록을 처음부터 다시 받으면 이어 붙인 쪽 · 스크롤 자리를 잃는다.
+      const [group, character] = entry.key.split('\u0000');
+      // Characters 창도 같은 소식으로 갱신한다(2026-10-22 · 타이머로 짐작하지 않는다).
+      try { window.dispatchEvent(new CustomEvent('naia:character-thumb-changed', {detail: {group, character}})); } catch (_) {}
+      const row = findDexRows.find(item => item.group === group && item.character === character);
+      if (row) {
+        row.thumbnail_url = `/api/character-viewer/thumbnail?${new URLSearchParams({group, character, size: 'grid', v: String(Date.now())})}`;
+        row.has_thumbnail = true;
+      }
+    }
+    renderFindList();
+  }
+
+  function noteCharacterError(meta) {
+    const requestId = String((meta && (meta.character_viewer_request_id || meta.request_id)) || '');
+    if (requestId && findGenPending.has(requestId)) { clearFindGen(requestId); renderFindList(); return; }
+    // 일반 생성 실패는 어느 요청인지 안 싣는다 - 기다리던 것을 다 풀어 [생성] 을 다시 누를 수 있게(Codex 리뷰).
+    if (!requestId && findGenPending.size) {
+      for (const id of [...findGenPending.keys()]) clearFindGen(id);
+      renderFindList();
+    }
+  }
+
+  /** 펼친 줄의 [Favorite] · [숨김]. 목록은 다시 받지 않고 그 줄만 고친다(이어 붙인 쪽 · 스크롤 자리 유지). */
+  async function findRowAction(kind) {
+    if (findActBusy || !findExpand) return;
+    const [group, character] = findExpand.split('\u0000');
+    const row = findDexRows.find(item => item.group === group && item.character === character);
+    if (!row) { findExpand = ''; renderFindList(); return; }
+    findActBusy = true;
+    renderFindList();
+    try {
+      const fav = kind === 'fav';
+      const res = await fetch(fav ? '/api/character-viewer/favorite' : '/api/character-viewer/hidden', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(fav ? {group, character, favorite: !row.favorite} : {group, character, hidden: true}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '처리하지 못했습니다.');
+      const dropRow = () => {
+        findDexRows = findDexRows.filter(item => item !== row);
+        if (findDexTotal != null) findDexTotal = Math.max(0, findDexTotal - 1);
+        findExpand = '';
+      };
+      if (fav) {
+        row.favorite = !!data.favorite;
+        showToast(row.favorite ? `${character} - 즐겨찾기에 넣었습니다` : `${character} - 즐겨찾기에서 뺐습니다`, 'info');
+        try { window.dispatchEvent(new CustomEvent('naia:character-favorite-changed', {detail: {source: 'find'}})); } catch (_) {}
+        if (findFavOnly && !row.favorite) dropRow();       // [★] 보기에서는 빠진다
+      } else {
+        dropRow();
+        showToast(`${character} - 숨겼습니다. 검색 · 랜덤에서 빠지고 Find [제외] 에서 되돌립니다`, 'info');
+        try { window.dispatchEvent(new CustomEvent('naia:character-hidden-changed', {detail: {source: 'find'}})); } catch (error) { /* 없으면 그만 */ }
+      }
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      findActBusy = false;
+      renderFindList();
+    }
+  }
+
+  /** 보관함 -> 슬롯. Manage 의 ↩ 와 같은 명령이다(★ · 그룹은 사본, 히스토리는 옮김 - 서버 규칙). */
+  function pickFindLib(shownIndex, uuid) {
+    // ⚠️ 줄에 적힌 번호는 그릴 때의 것이다 - 그 사이 다른 창이 보관함을 고쳤으면 그 번호에는 다른 캐릭터가 있다.
+    //    **uuid 로 지금 자리를 찾는다**(Codex 리뷰 2026-10-15). 사라졌으면 목록을 새로 그리고 멈춘다.
+    const chars = (lastState && lastState.characters) || [];
+    const index = uuid ? chars.findIndex(item => String(item && item.slot_uuid || '') === uuid) : shownIndex;
+    const character = chars[index];
+    if (!character || String(character.slot_state || '') === 'active') {
+      showToast('그 캐릭터는 보관함에 더 없습니다.', 'info');
+      renderFindList();
+      return;
+    }
+    const dup = duplicateOrdinal(character.prompt, character.uc);
+    if (!dup && slotsAreFull()) { showToast(`활성 캐릭터 슬롯은 최대 ${lastState.max_slots}개입니다.`, 'info'); return; }
+    // 번호는 이 목록을 그릴 때의 것이다 - uuid 를 함께 보내 서버가 그 캐릭터가 **지금 있는 자리**를 찾게 한다.
+    setModuleParam('character', `char_slot_state_${index}`, 'active', {slotUuid: uuid});
+    // 중복이면 서버가 'C{n} 을 켰습니다' 를 말한다 - 여기서 또 말하지 않는다.
+    if (!dup) showToast('슬롯 맨 아래에 담았습니다.', 'info');
+  }
+
+  /** 사전 -> 슬롯. Manage 검색 탭의 [+ 슬롯] 과 같다(이름 = 캐릭터 이름). 변형은 Characters 창 상세보기에서 고른 것(10-22). */
+  async function pickFindDex(group, character, variant = '') {
+    variant = String(variant || '');
+    const key = `${group}\u0000${character}`;
+    if (!character || findPicking) return;
+    findPicking = key;
+    renderFindList();
+    try {
+      const res = await fetch('/api/character-viewer/detail', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        // 옵션을 못 박는다 - 안 넘기면 Characters 탭에 저장된 값(이름 숨김 등)을 읽는다(Manage 와 같은 까닭).
+        body: JSON.stringify({group, character, variant,
+                              options: {hide_charname: false, cosplay_enabled: false, auto_copyright: true}}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '상세를 불러오지 못했습니다.');
+      const prompt = String(data.prompt?.character_prompt || '').trim();
+      if (!prompt) { showToast('담을 프롬프트가 없습니다.', 'info'); return; }
+      const dup = duplicateOrdinal(prompt, '');
+      if (!dup && slotsAreFull()) { showToast(`활성 캐릭터 슬롯은 최대 ${lastState.max_slots}개입니다.`, 'info'); return; }
+      // 한 번에 끝낸다(빈 슬롯을 만들고 번호를 찾아 채우면 그 사이 남의 에코가 끼어 남의 슬롯을 덮는다).
+      setModuleParam('character', 'add_character', JSON.stringify({prompt, uc: '', custom_name: character}));
+      if (!dup) showToast(`${character} 을(를) 슬롯 맨 아래에 담았습니다.`, 'info');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      findPicking = '';
+      renderFindList();
+    }
+  }
+
+  // ── 랜덤 캐릭터 디버그 줄(사용자 지시 2026-10-19) ─────────────────────────────────────
+  // 세션 와일드카드 슬롯(Find [현재 결과 -> 랜덤 와일드카드])이 켜져 있는 동안 패널 아래에 붙는다. PE 디버그와 같은 꼴 · 2줄.
+  //   보이는 캐릭터 - Random · 생성이 굴리면 **마지막으로 뽑힌 것**(A), 히스토리 등으로 그림이 바뀌면 **그 그림의 것**(C).
+  //   [★ favorite] = 캐릭터 탭과 같은 도감 즐겨찾기 · [숨김] = 앞으로 검색에 안 나온다(Find [제외] 에서 되돌린다).
+  //   접으면 이름만(접힘은 이 브라우저에 기억한다).
+  const ROLL_FOLD_KEY = 'naia.cq.rollFold';
+  let rollFold = false;
+  // [자세히] - 이번 캐릭터의 태그 줄을 줄 아래 임시 칸(읽기 전용 · 복사 가능)에 펼친다(사용자 지시 2026-10-19). 이 창에서만.
+  let rollDetail = false;
+  try { rollFold = localStorage.getItem(ROLL_FOLD_KEY) === '1'; } catch (error) { /* 못 읽으면 펼친 채로 */ }
+  // 서버가 마지막으로 확인해 준 옵션 {key, options} - 다음 조작의 바탕. 재조회 답이 늦거나 실패해도 옛 옵션으로 덮지 않는다(Codex 리뷰 21차).
+  let soptLast = null;
+  let rollInfo = null;           // 서버 답 {active, count, source, item}
+  let rollSeq = 0;
+  let rollBusy = false;
+  // 그림이 바뀌었거나 Random 이 굴렸는데 아직 답이 없다 - 지금 보이는 캐릭터는 옛 것이라 [★] [숨김] 을 막는다(Codex 리뷰).
+  let rollStale = false;
+  let rollLastAsk = 'last';      // 마지막으로 무엇을 물었나 - 옵션 바꾸는 사이 버린 답을 다시 물을 때 쓴다('last' | 'image')
+  // 지금 줄이 보는 랜덤 슬롯(uuid + `__키__`) - 풀을 새로 만들면 바뀐다. 바뀌면 옛 캐릭터 · 수를 버리고 다시 묻는다(Codex 리뷰).
+  let rollSlotKey = '';
+  let rollImageTimer = 0;
+
+  // 꺼 둔(✗) 랜덤 슬롯은 없는 것으로 친다 - [📌 고정] 으로 꺼졌을 때도 줄을 내린다(사용자 지시 2026-10-19).
+  const liveSession = character => character && character.session_wildcard && !character.muted;
+
+  function sessionSlot(state) {
+    if (!state || state.virtual || !state.activated) return null;
+    return activeSlots(state).find(({character}) => liveSession(character)) || null;
+  }
+
+  function sessionSlotOrdinal(state) {
+    // 캐릭터 모듈이 꺼져 있으면 랜덤 슬롯도 안 굴린다 - 줄을 내리지 않는다.
+    if (!state || state.virtual || !state.activated) return 0;
+    const at = activeSlots(state).findIndex(({character}) => liveSession(character));
+    return at + 1;
+  }
+
+  /** 서버에 묻는다 - prompts 를 주면 그 그림의 캐릭터에서(C), 안 주면 마지막으로 뽑힌 것(A). ids = 그 그림의 슬롯 id. */
+  async function fetchRoll(prompts, ids = null) {
+    if (!sessionSlotOrdinal(lastState)) { rollInfo = null; renderRoll(); return; }
+    const seq = ++rollSeq;
+    try {
+      const res = await fetch('/api/character-viewer/session-roll', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(Array.isArray(prompts) ? {prompts, ids: Array.isArray(ids) ? ids : []} : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (seq !== rollSeq || !res.ok) return;          // 낡은 답은 버린다
+      rollInfo = data && data.active ? data : null;
+      rollStale = false;
+      // 서버가 지금 말해 준 옵션이 가장 새것이다 - 다른 창에서 바꿨어도 이것을 다음 조작의 바탕으로(Codex 리뷰 22차).
+      if (rollInfo) soptLast = {key: rollInfo.key, options: rollInfo.options || {}};
+    } catch (error) {
+      return;
+    }
+    renderRoll();
+    fitGridHeight();
+  }
+
+  /** 지금 보이는 그림의 메타 주소(PE 디버그와 같은 규칙). 생성 중 중간 그림 · 빈 화면은 null. */
+  function previewMetaUrl() {
+    const preview = document.getElementById('preview');
+    if (!preview || !preview.classList.contains('show') || !preview.getAttribute('src')) return '';
+    const source = preview.dataset.source || '';
+    if (source === 'preview') return '';
+    let path = source === 'saved' ? String(preview.dataset.path || '') : '';
+    if (!path) {
+      try {
+        const url = new URL(preview.getAttribute('src'), location.href);
+        const prefix = '/api/viewer/image/';
+        if (url.pathname.startsWith(prefix)) path = decodeURIComponent(url.pathname.slice(prefix.length));
+      } catch (error) { /* 주소가 아니면 아래로 */ }
+    }
+    if (path) return `/api/viewer/meta?${new URLSearchParams({path, full: '1'}).toString()}`;
+    return source === 'current' ? '/api/result/metadata' : '';
+  }
+
+  /** 그림이 바뀌었다(히스토리를 눌렀거나 결과가 왔다) - 그 그림의 캐릭터 프롬프트로 묻는다. */
+  async function rollFromImage() {
+    rollImageTimer = 0;
+    if (!sessionSlotOrdinal(lastState)) return;
+    const url = previewMetaUrl();
+    if (!url) return;
+    const seq = ++rollSeq;
+    let data = null;
+    try {
+      const res = await fetch(url, {cache: 'no-store'});
+      data = res.ok ? await res.json() : null;
+    } catch (error) {
+      data = null;
+    }
+    if (seq !== rollSeq || !data) return;
+    // 랜덤 슬롯이 그 그림의 몇 번째 캐릭터인가는 **서버가** 가린다 - 그림이 든 슬롯 id 로(없으면 생성과 같은 잣대로 센다).
+    await fetchRoll(characterPromptsOf(data), characterIdsOf(data));
+  }
+
+  /** 메타에서 그 그림의 캐릭터 슬롯 id(`_executed_character_ids` - 슬롯 uuid). 없으면(디스크 PNG) null. */
+  function characterIdsOf(data) {
+    let found = null;
+    const walk = (node, depth) => {
+      if (found || depth > 6 || !node || typeof node !== 'object') return;
+      if (Array.isArray(node._executed_character_ids)) { found = node._executed_character_ids.map(String); return; }
+      for (const value of Object.values(node)) walk(value, depth + 1);
+    };
+    walk(data, 0);
+    return found;
+  }
+
+  /** 메타에서 캐릭터 프롬프트들 - 앱 결과 · 히스토리(`_executed_characters`)와 디스크 PNG(NAI 의 `char_captions`)를 다 본다. */
+  function characterPromptsOf(data) {
+    const found = [];
+    const walk = (node, depth) => {
+      if (found.length || depth > 6 || !node) return;
+      if (typeof node === 'string') {
+        if (node.includes('char_captions') && node.trim().startsWith('{')) {
+          try { walk(JSON.parse(node), depth + 1); } catch (error) { /* JSON 이 아니다 */ }
+        }
+        return;
+      }
+      if (typeof node !== 'object') return;
+      for (const key of ['_executed_characters', 'characters']) {
+        if (Array.isArray(node[key]) && node[key].some(item => typeof item === 'string')) {
+          found.push(...node[key].filter(item => typeof item === 'string'));
+          return;
+        }
+      }
+      if (Array.isArray(node.char_captions)) {
+        found.push(...node.char_captions.map(item => (typeof item === 'string' ? item : item?.char_caption || '')));
+        return;
+      }
+      for (const value of Object.values(node)) walk(value, depth + 1);
+    };
+    walk(data, 0);
+    return found.map(text => String(text || '')).filter(Boolean);
+  }
+
+  function watchPreviewForRoll() {
+    const preview = document.getElementById('preview');
+    if (!preview || preview._cqRollWatch || typeof MutationObserver === 'undefined') return;
+    preview._cqRollWatch = new MutationObserver(records => {
+      if (!records.some(record => record.attributeName === 'src' || record.attributeName === 'data-source')) return;
+      if (preview.dataset.source === 'preview' || !sessionSlotOrdinal(lastState)) return;
+      rollSeq += 1;          // 그림이 바뀌었다 - 지금 날아오는 답(옛 그림 · 옛 Random)은 버린다(Codex 리뷰)
+      rollStale = true;
+      rollLastAsk = 'image';
+      renderRoll();
+      clearTimeout(rollImageTimer);
+      rollImageTimer = setTimeout(() => { void rollFromImage(); }, 150);
+    });
+    preview._cqRollWatch.observe(preview, {attributes: true, attributeFilter: ['src', 'data-source']});
+  }
+
+  function renderRoll() {
+    if (!mount) return;
+    let el = mount.querySelector('.cq-roll');
+    const slot = sessionSlot(lastState);
+    if (!slot) {
+      // 랜덤 슬롯이 정말 없어졌다(지움 · 모듈 끔 · 가상) - 줄도 기억도 버린다.
+      el?.remove();
+      if (rollSlotKey) { rollSlotKey = ''; rollInfo = null; }
+      return;
+    }
+    const ordinal = sessionSlotOrdinal(lastState);
+    if (!visible || posEditing) {
+      // 다른 탭 · POS 편집 동안은 줄만 내린다 - 돌아왔을 때 보던 그림의 캐릭터를 마지막 Random 으로 덮지 않는다(Codex 리뷰).
+      el?.remove();
+      return;
+    }
+    // 풀 = 슬롯 uuid + `__키__`. 글 전체로 보면 뒤에 `, smile` 만 덧붙여도 새 풀로 여겨 보던 그림의 캐릭터를 덮었다(Codex 리뷰).
+    const slotKey = `${slot?.character?.slot_uuid || ''}\u0000${(String(slot?.character?.prompt || '').match(SESSION_TOKEN) || [''])[0]}`;
+    if (slotKey !== rollSlotKey) {
+      // 세션 슬롯이 막 생겼거나(패널이 다시 보이거나) **새 풀로 바뀌었다** - 옛 줄을 버리고 마지막으로 뽑힌 것을 묻는다.
+      rollSlotKey = slotKey;
+      rollInfo = null;
+      watchPreviewForRoll();
+      void fetchRoll(null);
+    }
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'cq-roll';
+      const box = mount.querySelector('.cq-box');
+      if (box) box.after(el); else mount.appendChild(el);
+    }
+    const item = rollInfo && rollInfo.item;
+    const posts = item && Number.isFinite(Number(item.danbooru_posts)) && item.danbooru_posts !== null
+      ? `<span class="cq-roll-n">${Number(item.danbooru_posts).toLocaleString()}</span>` : '';
+    const empty = !rollInfo ? '…'
+      : rollInfo.source === 'image' ? '이 그림에는 랜덤 캐릭터가 없습니다'
+        : rollInfo.unresolved ? '어느 캐릭터인지 알 수 없습니다(출력 옵션)' : '아직 뽑히지 않았습니다';
+    // 첫 줄(이름 줄)을 누르면 접고 편다 - 따로 접기 단추를 두지 않는다 · 슬롯 번호(C{n})는 숨긴다(사용자 지시 2026-10-19).
+    const line1 = `<div class="cq-roll-l cq-roll-head" data-cq-roll-fold="1" role="button" tabindex="0"`
+      + ` aria-expanded="${rollFold ? 'false' : 'true'}" title="${rollFold ? '펼치기' : '접기'}">`
+      + (item ? `<b class="cq-roll-name">${escHtml(item.character)}</b>${rollFold ? '' : posts}`
+        + (rollFold ? '' : `<span class="cq-roll-g">${escHtml(item.group)}</span>`)
+        : `<span class="cq-roll-dim">${escHtml(empty)}</span>`)
+      + `</div>`;
+    const line2 = rollFold ? ''
+      : `<div class="cq-roll-l"><span class="cq-roll-k">랜덤</span>`
+        + `<span class="cq-roll-dim">${Number(rollInfo && rollInfo.count || 0).toLocaleString()}명</span>`
+        + (item
+          ? `<button type="button" class="cq-roll-btn${rollDetail ? ' is-on' : ''}" data-cq-roll-detail="1"`
+            + ` aria-pressed="${rollDetail ? 'true' : 'false'}" title="이번 캐릭터에 쓴 태그를 아래에 펼칩니다">자세히</button>`
+            + `<button type="button" class="cq-roll-btn" data-cq-roll-pin="1"${rollBusy || rollStale || soptBusy || !item.line ? ' disabled' : ''}`
+            + ` title="랜덤 슬롯을 끄고 이 캐릭터를 맨 아래 슬롯에 켭니다">📌 고정</button>`
+            + `<button type="button" class="cq-roll-btn${item.favorite ? ' is-fav' : ''}" data-cq-roll-fav="1"${rollBusy || rollStale ? ' disabled' : ''}>`
+            + `${item.favorite ? '★ favorite 됨' : '★ favorite'}</button>`
+            + `<button type="button" class="cq-roll-btn${item.hidden ? ' is-hid' : ''}" data-cq-roll-hide="1"${rollBusy || rollStale ? ' disabled' : ''}>`
+            + `${item.hidden ? '숨김 취소' : '숨김'}</button>`
+          : '')
+        + `</div>`;
+    // [자세히] 를 켜면 셋째 칸 = 태그 줄(읽기 전용 textarea - 사용자가 직접 골라 복사한다).
+    // [복사] 단추는 두지 않는다 - 그대로 쓰려면 [📌 고정] 이 있다(사용자 지시 2026-10-19).
+    const detail = !rollFold && rollDetail && item && item.line
+      ? `<div class="cq-roll-detail"><textarea class="cq-roll-tags" readonly rows="3" spellcheck="false"`
+        + ` aria-label="이번 캐릭터 태그">${escHtml(item.line)}</textarea></div>`
+      : '';
+    const html = line1 + line2 + detail;
+    if (el._cqHtml !== html) { el._cqHtml = html; el.innerHTML = html; }
+    // 접히면 흐리게 · CHARACTER 도 접혀 있으면 그 접힌 폭과 맞춘다(style.css `.cq-roll.is-fold`).
+    el.classList.toggle('is-fold', rollFold);
+    paintSessionOptions();
+  }
+
+  // ── 랜덤 슬롯 출력 옵션(사용자 지시 2026-10-19 · 결정 = 목업 기본안) ──
+  //   [괄호 제거] 체크 · [작품명 제거] [캐릭터명 제거] 는 함께 켤 수 있다 · [이름+작품만] [이름만] 은 묶음(누르면 나머지를 끈다).
+  //   수명 = 그 슬롯(풀). 서버가 풀을 원래 줄에서 다시 만든다(`/api/character-viewer/session-options`).
+  let soptBusy = false;
+  // 사용자가 고른 옵션 {key, options} - 누르는 즉시 화면에 보이고, 서버로는 가장 마지막 것만 차례로 보낸다(사용자 제보 2026-10-19:
+  // 보내고 다시 읽는 동안 단추를 잠갔더니 그사이 누른 것이 버려지고(괄호 제거가 세 번 안 먹음) 잠금/풀림이 깜박였다).
+  let soptWanted = null;
+
+  function soptShown() {
+    const key = rollInfo && rollInfo.key;
+    if (soptWanted && soptWanted.key === key) return soptWanted.options;
+    if (soptLast && soptLast.key === key) return soptLast.options;
+    return (rollInfo && rollInfo.options) || {};
+  }
+
+  function paintSessionOptions() {
+    const box = mount && mount.querySelector('[data-cq-sopt]');
+    if (!box) return;
+    const o = soptShown();
+    const preset = o.drop_features ? (o.drop_copyright ? 'no' : 'nc') : '';
+    // 첫 조회 전(풀 키를 모른다)에만 막는다 - 보내는 중에는 막지 않는다(누른 것은 모아 두었다가 이어서 보낸다).
+    const locked = !rollInfo || !rollInfo.key;
+    const btn = (key, label, on) => `<button type="button" class="cq-sopt-btn${on ? ' is-on' : ''}" data-cq-sopt-k="${key}"`
+      + `${locked ? ' disabled' : ''}>${label}</button>`;
+    const html = `<div class="cq-sopt-row">`
+      + `<label class="cq-sopt-chk"><input type="checkbox" data-cq-sopt-paren="1"${o.parens ? ' checked' : ''}`
+      + `${locked ? ' disabled' : ''}><span>괄호 제거</span></label>`
+      + btn('cp', '작품명 제거', !!o.drop_copyright && !o.drop_features)
+      + btn('nm', '캐릭터명 제거', !!o.drop_name)
+      // 둘째 줄 = 묶음 둘. 나갈 줄 미리보기는 두지 않는다 - 디버그 줄이 결과를 보인다(사용자 지시 2026-10-19).
+      + `</div><div class="cq-sopt-row">`
+      + btn('nc', '이름+작품만', preset === 'nc')
+      + btn('no', '이름만', preset === 'no')
+      // 지금 풀(숨김 뺀 인원 · 지금 옵션의 줄)을 와일드카드 파일로(사용자 지시 2026-10-19).
+      + `<button type="button" class="cq-sopt-btn cq-sopt-save" data-cq-wcsave="1"${locked ? ' disabled' : ''}`
+      + ` title="지금 랜덤 풀(숨긴 캐릭터 빼고)을 와일드카드 파일로 저장합니다">와일드카드로 저장</button>`
+      + `</div>`
+      // 셋째 줄 - 세션 와일드카드 창(사용자 결정 2026-10-21): 풀에 실제로 든 줄을 떠 있는 창으로 본다.
+      + `<button type="button" class="cq-sopt-open" data-cq-swopen="1"`
+      + ` title="지금 랜덤 풀(세션 와일드카드)에 든 줄을 떠 있는 창으로 봅니다">세션 와일드카드 펼치기 ↗</button>`;
+    if (box._cqHtml !== html) { box._cqHtml = html; box.innerHTML = html; }
+    // 브라우저가 먼저 바꿔 둔 체크 상태를 보이는 값에 맞춘다(같은 HTML 이면 갈아 끼우지 않으므로).
+    const check = box.querySelector('[data-cq-sopt-paren]');
+    if (check && check.checked !== !!o.parens) check.checked = !!o.parens;
+  }
+
+  function setSessionOptions(key) {
+    // 첫 조회가 오기 전(풀 키를 모른다)에는 못 바꾼다 - 빈 옵션 · 빈 키로 서버 설정을 덮었다(Codex 리뷰 23차).
+    if (!rollInfo || !rollInfo.key) return;
+    const o = {...soptShown()};
+    if (key === 'paren') o.parens = !o.parens;
+    if (key === 'cp') { o.drop_copyright = !(o.drop_copyright && !o.drop_features); o.drop_features = false; }
+    if (key === 'nm') { o.drop_name = !o.drop_name; o.drop_features = false; }
+    if (key === 'nc') { const on = !(o.drop_features && !o.drop_copyright); o.drop_features = on; o.drop_copyright = false; o.drop_name = false; }
+    if (key === 'no') { const on = !(o.drop_features && o.drop_copyright); o.drop_features = on; o.drop_copyright = on; o.drop_name = false; }
+    soptWanted = {key: rollInfo.key, options: o};
+    paintSessionOptions();
+    if (!soptBusy) void flushSessionOptions();
+  }
+
+  const sameOptions = (a, b) => ['parens', 'drop_copyright', 'drop_name', 'drop_features']
+    .every(name => !!(a && a[name]) === !!(b && b[name]));
+
+  /** 고른 옵션을 서버로 - 보내는 사이 또 누르면 끝난 뒤 마지막 것을 이어서 보낸다. 다 보내면 결과를 서버에서 다시 읽는다. */
+  async function flushSessionOptions() {
+    soptBusy = true;
+    // 지금 날아오는 조회 답은 옛 옵션의 줄을 든다 - 버린다. 끝날 때까지 [📌 고정] 은 막는다(Codex 리뷰 15차).
+    rollSeq += 1;
+    renderRoll();
+    try {
+      while (soptWanted && rollInfo && soptWanted.key === rollInfo.key
+             && !(soptLast && soptLast.key === soptWanted.key && sameOptions(soptLast.options, soptWanted.options))) {
+        const wanted = soptWanted;
+        const item = rollInfo.item;
+        const res = await fetch('/api/character-viewer/session-options', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({...wanted.options, key: wanted.key, group: item?.group || '', character: item?.character || ''}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || '옵션을 바꾸지 못했습니다.');
+        soptLast = {key: data.key, options: data.options || wanted.options};
+        if (rollInfo && rollInfo.key === data.key) {
+          rollInfo.options = soptLast.options;
+          if (Number.isFinite(Number(data.count))) rollInfo.count = Number(data.count);
+          if (rollInfo.item && rollInfo.item === item && data.line) rollInfo.item.line = data.line;
+        }
+      }
+      soptWanted = null;
+    } catch (error) {
+      soptWanted = null;            // 서버 값으로 되돌려 보인다
+      showToast(error.message || String(error), 'error');
+    }
+    // 줄 · 옵션 · 수를 **서버에서 다시 읽는다**(서버가 진실 - 그사이 시작한 조회가 옛 옵션을 들고 와도 덮인다 · Codex 리뷰 16차).
+    rollStale = true;
+    renderRoll();
+    try {
+      await (rollLastAsk === 'image' && previewMetaUrl() ? rollFromImage() : fetchRoll(null));
+    } finally {
+      soptBusy = false;
+      renderRoll();
+      // 다시 읽는 사이 또 눌렀으면 이어서 보낸다.
+      if (soptWanted) void flushSessionOptions();
+    }
+  }
+
+  // ── [와일드카드로 저장](사용자 지시 2026-10-19) ─────────────────────────────
+  //  지금 세션 풀에서 숨기지 않은 인원을 지금 출력 옵션의 줄 그대로 와일드카드 파일로 쓴다. 위치 = 와일드카드 관리 모듈의
+  //  Browse Files 와 같은 폴더 목록(안 고르면 최상층) · 같은 폴더에 같은 이름은 저장하지 않는다. 랜덤 슬롯은 그대로 둔다.
+  let wcSave = null;          // {back, key, folder, tree, busy}
+
+  function closeWcSave() {
+    if (!wcSave) return;
+    wcSave.back.remove();
+    document.removeEventListener('keydown', onWcSaveKey, true);
+    wcSave = null;
+  }
+
+  function onWcSaveKey(event) {
+    if (event.key !== 'Escape') return;
+    event.stopPropagation();
+    closeWcSave();
+  }
+
+  /** 그 폴더(빈 글 = 최상층)에 바로 든 파일 이름들(.txt 뺀 · 소문자) - 같은 이름 검사용. */
+  function wcSaveNames(folder) {
+    const names = new Set();
+    for (const item of (wcSave && wcSave.tree) || []) {
+      if (!folder && item.type === 'file') names.add(String(item.name || '').replace(/\.txt$/i, '').toLowerCase());
+      if (folder && item.type === 'folder' && item.name === folder) {
+        for (const file of item.files || []) {
+          const rest = String(file.path || '').slice(folder.length + 1);
+          if (rest && !rest.includes('/')) names.add(rest.replace(/\.txt$/i, '').toLowerCase());
+        }
+      }
+    }
+    return names;
+  }
+
+  function wcSaveCheck() {
+    if (!wcSave) return '';
+    const input = wcSave.back.querySelector('[data-wcs-name]');
+    const errEl = wcSave.back.querySelector('[data-wcs-err]');
+    const name = String(input?.value || '').trim().replace(/\.txt$/i, '');
+    let error = '';
+    if (!name) error = '이름을 적으세요.';
+    else if (/[\\/:*?"<>|]/.test(name) || name.startsWith('.')) error = '이름에 / \\ : * ? " < > | 는 쓸 수 없습니다.';
+    else if (wcSaveNames(wcSave.folder).has(name.toLowerCase())) error = '이 폴더에 같은 이름이 있습니다.';
+    if (errEl) { errEl.textContent = error; errEl.classList.remove('is-ok'); }
+    const ok = wcSave.back.querySelector('[data-wcs-ok]');
+    if (ok) ok.disabled = Boolean(error) || wcSave.busy;
+    return error;
+  }
+
+  function paintWcSaveTree() {
+    if (!wcSave) return;
+    const treeEl = wcSave.back.querySelector('[data-wcs-tree]');
+    const whereEl = wcSave.back.querySelector('[data-wcs-where]');
+    const folder = wcSave.folder;
+    let html = `<button type="button" class="cq-wcs-row is-root${folder ? '' : ' is-sel'}" data-wcs-folder="">(최상층)</button>`;
+    // 폴더만 보인다 - 파일(.txt)은 목록에 두지 않는다(사용자 지시 2026-10-19). 같은 이름 검사는 그대로 tree 로 한다.
+    for (const item of wcSave.tree) {
+      if (item.type !== 'folder') continue;
+      const sel = item.name === folder;
+      html += `<button type="button" class="cq-wcs-row is-folder${sel ? ' is-sel' : ''}" data-wcs-folder="${escHtml(item.name)}">`
+        + `📁 ${escHtml(item.name)} <span class="cq-wcs-n">(${(item.files || []).length})</span></button>`;
+    }
+    treeEl.innerHTML = html;
+    if (whereEl) whereEl.textContent = folder ? `${folder}/` : '(최상층)';
+    wcSaveCheck();
+  }
+
+  async function openWcSave() {
+    closeWcSave();
+    let info = null;
+    try {
+      const res = await fetch('/api/character-viewer/session-save', {cache: 'no-store'});
+      info = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(info.error || '랜덤 슬롯이 없습니다.');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+      return;
+    }
+    const back = document.createElement('div');
+    back.className = 'cq-wcs-back';
+    back.innerHTML = `<div class="cq-wcs" role="dialog" aria-label="와일드카드로 저장">`
+      + `<div class="cq-wcs-head"><b>와일드카드로 저장</b><span class="cq-wcs-dim">숨김 뺀 ${Number(info.count || 0).toLocaleString()}명</span>`
+      + `<button type="button" class="cq-wcs-x" data-wcs-close="1" aria-label="닫기">×</button></div>`
+      + `<div class="cq-wcs-tree" data-wcs-tree></div>`
+      + `<div class="cq-wcs-form">`
+      + `<div class="cq-wcs-line"><span class="cq-wcs-dim">위치</span><span data-wcs-where></span></div>`
+      + `<div class="cq-wcs-line"><span class="cq-wcs-dim">이름</span><input type="text" class="cq-wcs-name" data-wcs-name`
+      + ` spellcheck="false" autocomplete="off" placeholder="idolmaster_girls"><span class="cq-wcs-dim">.txt</span></div>`
+      + `<div class="cq-wcs-err" data-wcs-err></div></div>`
+      + `<div class="cq-wcs-foot"><button type="button" class="cq-wcs-btn" data-wcs-close="1">취소</button>`
+      + `<button type="button" class="cq-wcs-btn is-ok" data-wcs-ok="1">저장</button></div></div>`;
+    document.body.appendChild(back);
+    wcSave = {back, key: info.key, folder: '', tree: Array.isArray(info.tree) ? info.tree : [], busy: false};
+    back.addEventListener('mousedown', event => { if (event.target === back) closeWcSave(); });
+    back.addEventListener('click', event => {
+      if (event.target.closest('[data-wcs-close]')) { closeWcSave(); return; }
+      const row = event.target.closest('[data-wcs-folder]');
+      if (row && wcSave) { wcSave.folder = row.dataset.wcsFolder || ''; paintWcSaveTree(); return; }
+      if (event.target.closest('[data-wcs-ok]')) void saveWcSave();
+    });
+    back.addEventListener('input', event => { if (event.target.closest('[data-wcs-name]')) wcSaveCheck(); });
+    back.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.closest('[data-wcs-name]')) { event.preventDefault(); void saveWcSave(); }
+    });
+    document.addEventListener('keydown', onWcSaveKey, true);
+    paintWcSaveTree();
+    back.querySelector('[data-wcs-name]')?.focus();
+  }
+
+  async function saveWcSave() {
+    if (!wcSave || wcSave.busy || wcSaveCheck()) return;
+    const state = wcSave;
+    const name = String(state.back.querySelector('[data-wcs-name]')?.value || '').trim();
+    state.busy = true;
+    wcSaveCheck();
+    try {
+      const res = await fetch('/api/character-viewer/session-save', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({key: state.key, folder: state.folder, name}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '저장하지 못했습니다.');
+      if (wcSave === state) closeWcSave();
+      showToast(`${data.wildcard} 로 저장했습니다 (${Number(data.count || 0).toLocaleString()}줄).`, 'success');
+    } catch (error) {
+      state.busy = false;
+      if (wcSave !== state) return;
+      wcSaveCheck();
+      const errEl = state.back.querySelector('[data-wcs-err]');
+      if (errEl) errEl.textContent = error.message || String(error);
+    }
+  }
+
+  /** [📌 고정](사용자 결정 2026-10-19) - 랜덤 슬롯을 끄고, 보이는 캐릭터를 지금 옵션의 줄로 맨 아래 슬롯에 켠다. 기존 길만 쓴다
+   *  (add_character - 같은 글이 이미 있으면 서버가 그 슬롯을 켠다 · char_muted). */
+  async function pinRoll() {
+    const item = rollInfo && rollInfo.item;
+    if (!item || !item.line || rollBusy || rollStale || soptBusy) return;
+    const dup = duplicateOrdinal(item.line, '');
+    if (!dup && slotsAreFull()) { showToast(`활성 캐릭터 슬롯은 최대 ${lastState.max_slots}개입니다.`, 'info'); return; }
+    // 넣기와 끄기는 서버가 한 잠금 안에서 한다 - 넣기가 막히면 끄지 않는다(Codex 리뷰 23차).
+    rollBusy = true;
+    renderRoll();
+    try {
+      const res = await fetch('/api/character-viewer/session-pin', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({key: rollInfo.key, group: item.group, character: item.character}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '고정하지 못했습니다.');
+      const slot = sessionSlot(lastState);
+      if (slot) openSlots.delete(slot.index);
+      showToast(`${item.character} 을(를) 맨 아래 슬롯에 켜고 랜덤 슬롯을 껐습니다.`, 'info');
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      rollBusy = false;
+      renderRoll();
+    }
+  }
+
+  async function rollToggle(kind) {
+    const item = rollInfo && rollInfo.item;
+    if (!item || rollBusy || rollStale) return;
+    const sentInfo = rollInfo;            // 응답이 올 때 줄이 다른 풀 · 다른 캐릭터면 수를 덮지 않는다(Codex 리뷰)
+    rollBusy = true;
+    renderRoll();
+    try {
+      const fav = kind === 'fav';
+      const res = await fetch(fav ? '/api/character-viewer/favorite' : '/api/character-viewer/hidden', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(fav
+          ? {group: item.group, character: item.character, favorite: !item.favorite}
+          : {group: item.group, character: item.character, hidden: !item.hidden}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '바꾸지 못했습니다.');
+      if (fav) {
+        item.favorite = !!data.favorite;
+        // 캐릭터 탭이 들고 있는 목록(즐겨찾기 보기 포함)도 낡았다 - 다음에 열 때 다시 읽게 한다(Codex 리뷰).
+        try { window.dispatchEvent(new CustomEvent('naia:character-hidden-changed')); } catch (error) { /* 없으면 그만 */ }
+        showToast(item.favorite ? `${item.character} - 즐겨찾기에 넣었습니다` : `${item.character} - 즐겨찾기에서 뺐습니다`, 'info');
+      } else {
+        afterHiddenChanged();
+        item.hidden = !!data.hidden;
+        if (rollInfo === sentInfo && Number.isFinite(Number(data.session_count))) rollInfo.count = Number(data.session_count);
+        showToast(item.hidden ? `${item.character} - 숨겼습니다. 검색 · 랜덤에서 빠지고 Find [제외] 에서 되돌립니다`
+          : `${item.character} - 숨김을 풀었습니다`, 'info');
+        hidRows = null;
+        if (findEl && findTab === 'hid') void loadHidden();
+      }
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    } finally {
+      rollBusy = false;
+      renderRoll();
+    }
+  }
+
+  /** 숨김이 바뀌었다 - 들고 있던 검색 목록은 낡았다. Find 사전 목록은 비워(지금 보고 있으면 다시 읽고), 캐릭터 탭에는
+   *  다음에 열 때 다시 읽으라고 알린다(Codex 리뷰). */
+  function afterHiddenChanged() {
+    findDexSeq += 1;
+    findDexLoading = false;
+    findDexRows = [];
+    if (findEl && findTab === 'dex') void loadFindDex();
+    try { window.dispatchEvent(new CustomEvent('naia:character-hidden-changed', {detail: {source: 'find'}})); } catch (error) { /* 없으면 그만 */ }
+  }
+
+  /** Random 이 굴렸다 - 기다리던 그림 읽기는 접고(그보다 Random 이 나중이다) 마지막으로 뽑힌 것을 보인다(A). */
+  function noteRandom() {
+    clearTimeout(rollImageTimer);
+    rollImageTimer = 0;
+    rollStale = true;
+    rollLastAsk = 'last';
+    renderRoll();
+    void fetchRoll(null);
+  }
+
+  // ── Find [제외] - 숨긴 캐릭터 목록. 줄을 누르면 숨김을 푼다. ──
+  async function loadHidden() {
+    const seq = ++hidSeq;
+    hidLoading = true;
+    renderFindList();
+    try {
+      const res = await fetch('/api/character-viewer/hidden', {cache: 'no-store'});
+      const data = await res.json().catch(() => ({}));
+      if (seq !== hidSeq) return;
+      if (!res.ok) throw new Error(data.error || '제외 목록을 불러오지 못했습니다.');
+      hidRows = Array.isArray(data.items) ? data.items : [];
+    } catch (error) {
+      if (seq !== hidSeq) return;
+      hidRows = [];
+      showToast(error.message || String(error), 'error');
+    }
+    hidLoading = false;
+    renderFindList();
+  }
+
+  async function unhideFind(group, character) {
+    try {
+      const res = await fetch('/api/character-viewer/hidden', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({group, character, hidden: false}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '되돌리지 못했습니다.');
+      showToast(`${character} - 다시 검색에 나옵니다`, 'info');
+      afterHiddenChanged();
+      const item = rollInfo && rollInfo.item;
+      if (item && item.group === group && item.character === character) { item.hidden = false; renderRoll(); }
+    } catch (error) {
+      showToast(error.message || String(error), 'error');
+    }
+    void loadHidden();
+  }
+
   function setVisible(next) {
     visible = !!next;
     // 보이기로 했으면 **다시 그린다.**
@@ -1231,11 +3355,15 @@ export function createCharacterQuickPanel({
     if (mount) mount.classList.toggle('open', visible && !posEditing);
     // 패널이 사라지면 편집도 끝난다 - 무대만 남으면 나갈 문이 없다.
     if (!visible && posEditing) setPosEditing(false);
+    if (!visible) closeFind();
+    renderRoll();
     syncViewerShift();
   }
 
   function render(state, force) {
     if (state) lastState = state;
+    if (state) schedulePoolRefresh();          // 슬롯 · 풀이 다른 길(숨김 · 고정 · 랜덤 슬롯 끄기)로도 바뀐다
+    if (state) settleRefresh(state);
     if (!visible) return;
     const current = lastState;
     if (!current) return;
@@ -1256,7 +3384,10 @@ export function createCharacterQuickPanel({
     ensureMount();
     const nextSignature = signature(current);
     if (!force && nextSignature === lastSignature) {
-      syncValues(current); bindAssist(); fitGridHeight();
+      syncValues(current); bindAssist(); renderRoll(); fitGridHeight();
+      // 보관함은 서명에 없다(활성 슬롯 구조만 본다) - 다른 창이 보관함을 고친 상태도 이 길로 온다. Find 의 보관함
+      // 목록은 여기서도 고친다(Codex 리뷰 2026-10-15). 내용이 같으면 `renderFindList` 가 갈아 끼우지 않는다.
+      if (findEl && findTab === 'lib') renderFindList();
       // ⚠️ 여기서도 무대를 다시 그린다. 프롬프트를 고쳐도 서명은 그대로라(내용은
       //    서명에 없다) 이 경로로 빠지는데, 칩 이름은 프롬프트에서 나온다 -
       //    빼먹으면 편집 중 칩이 옛 이름에 굳는다(실측).
@@ -1277,8 +3408,21 @@ export function createCharacterQuickPanel({
         // (여기에는 비활성 무리가 보이지 않는다).
         + `<div class="cq-foot">`
         + `<button type="button" class="cq-add" data-cq-add="1">+ Add Character</button>`
-        + `<button type="button" class="cq-manage" data-cq-manage="1">Manage</button>`
-        + `</div></div>`
+        // 캐릭터 모듈 창의 "Generate 때 와일드카드 재굴림" 과 **같은 값**(`reroll_on_generate`)이다 - 끄면 Random 이
+        // 굴린 값을 Generate 가 그대로 쓰고, 바꾸고 싶을 때 [Refresh] 를 누른다. 예전엔 아래 줄에 긴 글로 따로 있어
+        // 패널 밑으로 밀려 보였다(사용자 지정 2026-09-30: 디자인 개선) - [Add] 줄의 켜고 끄는 단추로 올린다.
+        + (current.virtual
+          ? ''
+          : `<label class="cq-reroll" title="켜면 Generate 때마다 캐릭터 와일드카드를 새로 굴립니다.`
+            + ` 끄면 Random · Refresh 가 굴린 값을 그대로 씁니다."><input type="checkbox" data-cq-reroll="1"`
+            + `${current.reroll_on_generate ? ' checked' : ''}><span>생성 때 재굴림</span></label>`)
+        // ⚠️ 모바일에서는 **Manage 를 내보내지 않는다**(사용자 지정 2026-09-03).
+        //    이 버튼이 여는 캐릭터 모듈 팝업은 좁은 화면에 맞춰져 있지 않아, 열면
+        //    화면을 덮고 빠져나오기 어렵다. 여기서 안 그리는 것이 가장 확실하다.
+        + (isNarrowViewport()
+          ? ''
+          : `<button type="button" class="cq-manage" data-cq-manage="1">Manage</button>`)
+        + `</div>`
       : '';
     // 머리는 **버튼 하나가 아니라 줄**이다. 활성화 토글과 POS 를 나란히 두어야
     // 하는데, <button> 안에 <input> 이나 <button> 을 넣으면 마크업이 깨지고
@@ -1297,10 +3441,20 @@ export function createCharacterQuickPanel({
     } else {
       randomPosForced = false;
     }
+    // V3(위치 규칙 none)는 위치도 캐릭터 캡션도 안 나간다 - POS 를 걷고, 편집 중이면 나간다.
+    const noPos = posPolicy(current) === 'none';
+    if (noPos && posEditing) setPosEditing(false);
+    else if (noPos && posPeek) setPosPeek(false);
     const posMode = posBlockedByRandom() ? 'auto' : posModeOf(current);
-    const custom = posMode === 'custom';
+    const custom = posMode === 'custom' && !noPos;
     const posLocked = hasConnectedSlot(current) || posBlockedByRandom();
-    mount.innerHTML = `<div class="cq-box${open ? ' is-open' : ''}">`
+    // ⚠️ 이 아래 `innerHTML` 이 `.cq-grid` 를 **새 요소로 갈아치운다** - 스크롤이 0 으로
+    //    돌아간다. 서명이 바뀌는 일은 편집 중에도 일어나므로(해상도 변경 · Rnd Res 로
+    //    생성 · 슬롯 접기 · Connect · POS 전환 · 활성화 토글), 길게 적던 사용자는 보던
+    //    자리를 잃는다(사용자 제보: "프롬 적는데 자꾸 스크롤이 맨 위로 갱신된다").
+    //    실측: 해상도 하나만 바꿔도 284 -> 0. 자리는 여기서 쥐고 아래에서 되돌린다.
+    const keepScroll = mount.querySelector('.cq-grid')?.scrollTop || 0;
+    mount.innerHTML = `<div class="cq-box${open ? ' is-open' : ''}${noPos ? ' is-stored-only' : ''}">`
       + `<div class="cq-head-row">`
       + `<button type="button" class="cq-head" data-cq-head="1"`
       + ` aria-expanded="${open ? 'true' : 'false'}">`
@@ -1313,7 +3467,10 @@ export function createCharacterQuickPanel({
       // ⚠️ 머리 **버튼 안이 아니라 줄의 형제**로 둔다. 버튼은 `flex:1` 로 눌리는데
       //    안에는 `min-width:78px` 인 제목이 있어, 배지를 넣으면 버튼 밖으로 삐져나와
       //    옆의 `활성화` 를 덮는다(실측: 버튼 오른쪽 끝 145 vs 배지 161).
-      + (lastState && lastState.virtual ? `<span class="cq-virtual">가상</span>` : '')
+      // `virtual_label` = 어느 쪽의 가상인가(인셋 - 2026-10-18). 없으면 인페인트 세션이다.
+      + (lastState && lastState.virtual
+        ? `<span class="cq-virtual">가상${lastState.virtual_label ? ` · ${escHtml(lastState.virtual_label)}` : ''}</span>`
+        : '')
       + `<label class="cq-enable"><input type="checkbox" data-cq-enable="1"`
       + `${enabled ? ' checked' : ''}><span>활성화</span></label>`
       // POS 세 상태. AUTO 는 고정 자리, CUSTOM 은 슬롯이 기억한 자리, RAND 는
@@ -1321,20 +3478,50 @@ export function createCharacterQuickPanel({
       // 편집 버튼이 생긴다 - RAND 의 자리는 누를 시점에 아직 존재하지 않는다.
       // Connect 중에는 CUSTOM 에 못 박힌다 - 자물쇠를 붙여 "왜 안 바뀌는가" 를
       // 누르기 전에 알려 준다(누르면 토스트가 이유를 말한다).
-      + `<button type="button" class="cq-pos is-${posMode}${posLocked ? ' is-locked' : ''}"`
+      + (noPos
+        ? `<span class="cq-pos is-none" data-naia-guide="V3 는 캐릭터 프롬프트와 위치를 쓰지 않습니다.\n캐릭터는 보관만 되고, V4.5 / V5 로 바꾸면 다시 실립니다.">보관만 (V3)</span>`
+        : '')
+      + (noPos ? '' : `<button type="button" class="cq-pos is-${posMode}${posLocked ? ' is-locked' : ''}"`
       + (posLocked
-          ? ' data-naia-guide="Connect 를 쓰는 동안에는 POS 가 CUSTOM 으로 고정됩니다.\\n같은 캐릭터를 칸마다 직접 앉히는 기능이라 AUTO/RAND 가 자리를 정하면 안 됩니다."'
+          ? ' data-naia-guide="Connect 를 쓰는 동안에는 POS 가 CUSTOM 으로 고정됩니다.\\n같은 캐릭터를 칸마다 직접 앉히는 기능이라 AI&#39;s Choice/RAND 가 자리를 정하면 안 됩니다."'
           : '')
-      + ` data-cq-posmode="1">POS : ${POS_LABEL[posMode]}${posLocked ? ' &#128274;' : ''}</button>`
+      + ` data-cq-posmode="1">POS : ${POS_LABEL[posMode]}${posLocked ? ' &#128274;' : ''}</button>`)
       + (custom
           ? `<button type="button" class="cq-pos cq-pos-edit" data-cq-posedit="1">POS</button>`
           : '')
       + `<span class="cq-count">${slots.length}</span>`
-      + `</div><div class="cq-body">${body}</div></div>`;
+      + `</div><div class="cq-body">${body}</div></div>`
+      // [Find] - 패널 **바깥**, Manage 옆(오른쪽 아래 모서리)에 뜬다(사용자 지정 2026-10-15). 상자는 overflow 로
+      // 자르므로 상자의 형제로 둔다. 가상(인페인트 세션) · 좁은 화면 · 접힘에는 내지 않는다.
+      + (findAvailable(current)
+          ? `<div class="cq-find-bar">`
+            + `<button type="button" class="cq-find${findEl ? ' is-on' : ''}" data-cq-find="1"`
+            + ` aria-label="캐릭터 찾기 - 캐릭터 · 작품 · 히스토리 · 즐겨찾기">`
+            + `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="M10.5 10.5 14 14"/></svg>`
+            + `Find</button>`
+            // [필터] - 검색 · 제외 판을 연다(사용자 지시 2026-10-19 · 이름 = 필터). 고른 낱말이 있으면 수를 단다.
+            + `<button type="button" class="cq-find cq-feat-btn${featEl ? ' is-on' : ''}${featCount() ? ' has-terms' : ''}"`
+            + ` data-cq-feat="1" aria-label="필터 - 색 · 특징 · 가슴 · 작품으로 찾고 뺍니다">`
+            + `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11l-4.2 5v4l-2.6 1.2V8.5z"/></svg>`
+            + `필터${featCount() ? ` · ${featCount()}` : ''}</button></div>`
+          : '');
     lastSignature = nextSignature;
+    // Find 창은 body 에 떠 있다 - 단추가 사라졌으면 닫고, 남았으면 새 상태로 목록(중복 표)을 고치고 다시 붙인다.
+    if (findEl) {
+      if (findAvailable(current)) renderFindList(); else closeFind();
+    }
     syncValues(current);
     bindAssist();          // 렌더가 칸을 새로 만들었다 - 반드시 다시 건다
+    renderRoll();          // 패널을 통째로 갈아 끼웠다 - 디버그 줄을 다시 붙인다(높이 재기 전에)
     fitGridHeight();
+    placeFindBar();
+    // 쥐고 있던 스크롤을 되돌린다. **`syncValues`(칸 높이) 와 `fitGridHeight`(높이 상한)
+    // 뒤라야 한다** - 그 둘이 scrollHeight 와 clientHeight 를 정하므로, 먼저 넣으면
+    // 브라우저가 아직 짧은 내용에 맞춰 다시 잘라낸다.
+    if (keepScroll) {
+      const grid = mount.querySelector('.cq-grid');
+      if (grid) grid.scrollTop = keepScroll;
+    }
     syncViewerShift();
     if (posEditing) renderStage();      // 좌표가 서버에서 돌아오면 원도 맞춘다
   }
@@ -1343,7 +3530,7 @@ export function createCharacterQuickPanel({
   // ⚠️ 무대도 함께 다시 그린다. 띠의 폭은 px 로 넣으므로 창이 좁아져도 스스로
   //    줄지 않는다 - 다시 그려야 칩이 접히고 그만큼 무대가 내려간다(실측).
   // 미는 양은 뷰어 상자에서 나온다 - 창이 바뀌면 그것도 같이 다시 재야 한다.
-  window.addEventListener('resize', () => { fitGridHeight(); syncViewerShift(); renderStage(); });
+  window.addEventListener('resize', () => { fitGridHeight(); syncViewerShift(); renderStage(); placeFindBar(); positionFind(); });
   // ⚠️ resize 만으로는 모자란다. GENERATION INFO 패널은 **창과 무관하게** 높이가
   //    변한다(히스토리 항목을 고르면 내용이 늘어난다) - 그때 경계가 올라오는데
   //    창은 그대로라 resize 가 오지 않는다. 그 요소를 직접 지켜본다.
@@ -1391,5 +3578,27 @@ export function createCharacterQuickPanel({
     }
   }
 
-  return {render, setVisible, isOpen: () => open};
+  // 폭이 기준선을 넘나들면 Manage 버튼의 유무가 뒤집힌다. 다시 그려 주지 않으면
+  // 창을 넓힌 뒤에도 버튼이 안 돌아오고, 좁힌 뒤에도 남아 있다.
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    window.matchMedia('(max-width: 767px)')
+      .addEventListener?.('change', () => render(null, true));
+  }
+
+  // noteRandom - Random 이 굴렸다(그림이 없어도) - 마지막으로 뽑힌 캐릭터를 보인다(A).
+  /** Characters 창(characterWindow.mjs)이 Find 와 **같은 길**로 일하도록 내준다(사용자 결정 2026-10-22: 따로 두되 인프라는 같이).
+   *  슬롯 담기 = pickFindDex(중복이면 그 슬롯을 켠다 · 슬롯 한도) · 풀 = togglePool(지금 풀 키 · 없으면 1명 풀을 만든다) ·
+   *  생성 = generateFindThumb(Find [생성] 과 같은 quick-generate · 결과 소식도 같은 자리에서 받는다). */
+  const characterActions = {
+    addToSlot: (group, character, variant = '') => pickFindDex(group, character, variant),
+    poolAdd: async (group, character) => {
+      await loadPool();                                          // 지금 풀 키(그사이 바뀌었을 수 있다)
+      await togglePool(group, character, 'add', poolActive() ? poolInfo.key : '');
+    },
+    generateThumb: (group, character, body = null) => generateFindThumb(group, character, body),
+    openGenSettings: () => (typeof openGenSettings === 'function' ? openGenSettings() : null),
+    openPoolWindow: () => openPoolWindow(),
+  };
+
+  return {render, setVisible, isOpen: () => open, noteRandom, noteCharacterResult, noteCharacterError, characterActions};
 }

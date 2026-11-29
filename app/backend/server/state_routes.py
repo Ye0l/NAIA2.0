@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, Request
@@ -36,6 +38,51 @@ def register_state_routes(
         if payload is None:
             return JSONResponse({"error": "prompt run not found"}, status_code=404)
         return payload
+
+    @app.post("/api/session/prepare-shutdown")
+    async def api_session_prepare_shutdown():
+        """종료 전 저장(사용자 2026-10-18): Electron 이 백엔드를 강제로 끄기(taskkill /F) **전에** 부르고 답을 기다린다.
+        Tag Filter 이어 하기 색인(core/tag_filter_remaining)을 쓰고, 같은 때에 AI 모델 엔진(llama-server)을 정리한다 —
+        새로 올리기를 막고 도는 요청을 최대 5초 기다린 뒤 내린다(Electron 은 8초 기다린다). 실패해도 종료는 막지 않는다."""
+        from app.backend.server.boost_v2_service import shutdown_boost_runtime
+        from core.tag_filter_remaining import save_remaining
+
+        remaining, llm = await asyncio.gather(
+            run_in_thread(save_remaining, session_context),
+            run_in_thread(shutdown_boost_runtime, session_context, 5.0),
+            return_exceptions=True,
+        )
+        if isinstance(llm, BaseException):
+            llm = {"error": ascii(str(llm))}
+        if isinstance(remaining, BaseException):
+            return {"ok": False, "error": ascii(str(remaining)), "llm": llm}
+        return {"ok": True, "tag_filter_remaining": remaining, "llm": llm}
+
+    @app.post("/api/generation/cancel")
+    async def api_generation_cancel(req: Request):
+        """지금 도는 로컬 생성(외부 ComfyUI · 내장 ANIMA) **한 장**을 멈춘다(core/local_generation_cancel.py).
+        도는 것이 없으면 아무것도 하지 않는다 · NAI · WebUI 는 멈출 수 없다고 답한다(accepted=false).
+        본문 ``{"request_id": ...}`` 가 있으면 그 장이 지금 도는 장일 때만 멈춘다(아니면 accepted=false · reason not_running).
+        본문이 없으면 지금 도는 장을 멈춘다(하위 호환).
+        큐에 쌓인 다른 Generate 는 건드리지 않는다. 마무리(status 'cancelled' · 토스트 · 다음 장)는 러너가 WS 로 알린다."""
+        from core.local_generation_cancel import cancel_local_generation
+
+        # 본문이 **없으면** 지금 도는 장(하위 호환). 본문이 있는데 읽을 수 없거나 request_id 가 글이 아니면 아무것도 멈추지
+        # 않는다 — 깨진 요청이 '지금 도는 장' 으로 읽혀 다음 장을 멈추면 안 된다(Codex 리뷰 11-12).
+        bad = {"ok": True, "accepted": False, "reason": "bad_request", "message": "요청을 읽을 수 없습니다."}
+        raw = await req.body()
+        payload: Any = {}
+        if raw.strip():
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                return bad
+        if not isinstance(payload, dict):
+            return bad
+        request_id = payload.get("request_id")
+        if "request_id" in payload and not isinstance(request_id, str):   # null 도 글이 아니다
+            return bad
+        return cancel_local_generation(session_context, request_id=(request_id or "").strip() or None)
 
     @app.get("/api/queue/state")
     async def api_queue_state():

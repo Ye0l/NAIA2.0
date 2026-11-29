@@ -6,7 +6,7 @@
 <title>NAIA Remote</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500&family=Outfit:wght@300;400;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261120-mem">
+<link rel="stylesheet" href="style.css?v=20261129-merge">
 <script>
 // 텍스트 입력창 폰트(--font-editor) 를 첫 페인트 전에 복원한다. 이 스크립트가 없으면
 // 저장된 폰트가 모듈 로드 후에야 적용돼 화면이 한 번 튄다.
@@ -31,6 +31,12 @@
 </script>
 </head>
 <body>
+<!-- 첫 상태(저장된 프롬프트 · 설정)가 오기 전의 빈 기본값 화면을 가린다 - init_complete 에서 걷힌다(2026-10-22). -->
+<div class="state-veil" id="stateVeil" role="status" aria-live="polite">
+  <div class="state-veil-spinner"></div>
+  <div class="state-veil-text" id="stateVeilText">이전 작업 상태를 불러오는 중…</div>
+  <div class="state-veil-bar"><div class="state-veil-bar-fill"></div></div>
+</div>
 <div class="gen-progress" id="genProgress"><div class="gen-progress-bar" id="genProgressBar"></div><div class="gen-progress-bar2" id="genProgressBar2"></div></div>
 
 <header class="shell-toolbar">
@@ -47,10 +53,13 @@
   <div class="mem-pill hidden" id="memPill" data-naia-guide="NAIA 백엔드 메모리"><span class="mem-label">MEM</span><span class="mem-value" id="memValue">—</span></div>
   <div class="anlas-pill hidden" id="anlasPill" title="NAI subscription"><span class="anlas-label">Anlas</span><span class="anlas-value" id="anlasValue">—</span></div>
   <div class="mode-api-combo" id="modeApiCombo">
-    <select class="mode-select" id="modeSelect" onchange="setMode(this.value)">
+    <select class="mode-select" id="modeSelect" onchange="onModeSelectChange(this)">
       <option value="NAI">NAI</option>
       <option value="WEBUI">WEBUI</option>
       <option value="COMFYUI">COMFYUI</option>
+      <!-- ANIMA = COMFYUI 모드를 NAIA 관리형 엔진으로 돌리는 것(api_mode 는 COMFYUI 그대로 - 계약 FR-S1).
+           value 가 같아 modeSelect.value 를 읽는 곳은 COMFYUI 를 본다. 칸 고르기 · 잠금은 app.js paintComfyEngineOptions. -->
+      <option value="COMFYUI" data-engine="managed">ANIMA</option>
     </select>
     <button class="setup-launcher" id="setupLauncher" onclick="openApiPopup()" title="API Configuration">API</button>
   </div>
@@ -69,6 +78,8 @@
         <p class="setup-sub">생성 백엔드를 연결합니다 — NovelAI / WebUI / ComfyUI</p>
       </div>
       <div class="setup-header-actions">
+        <button class="setup-no-api" id="setupNoApi" type="button"
+                title="API 연결 없이 NAI 참조 도구를 사용합니다. 이 선택은 재시작하면 해제됩니다.">NO API 모드</button>
         <button class="setup-reprobe" id="setupReprobe" onclick="reprobeApiConnections()"
                 title="저장된 백엔드들의 연결 상태를 다시 확인합니다">연결 다시 확인</button>
         <button class="setup-close" id="setupClose" onclick="closeApiPopup()" aria-label="닫기">&times;</button>
@@ -94,9 +105,25 @@
           <span class="setup-nav-sub" id="setupNavSubComfyui">미설정</span>
           <span class="setup-nav-dot" id="setupDotComfyui"></span>
         </button>
+        <!-- ANIMA — NAIA 가 설치 · 관리하는 전용 ComfyUI(사용자 지정 2026-09-27: 03 COMFYUI 다음 04 자리).
+             이름 밑 글자 · 점은 js/features/animaSetupPanel.mjs 가 채운다. -->
+        <button class="setup-nav-item" data-tab="anima" onclick="switchSetupTab('anima')" role="tab">
+          <span class="setup-nav-num">04</span>
+          <span class="setup-nav-name">ANIMA</span>
+          <span class="setup-nav-sub" id="setupNavSubAnima">확인 중</span>
+          <span class="setup-nav-dot" id="setupDotAnima"></span>
+        </button>
+        <!-- Assist · Auto Boost 가 함께 쓰는 앱 내장 AI 모델(엔진 · 모델 · CPU/GPU 모드) — 사용자 지정 2026-09-26.
+             이름 밑 글자 · 점은 js/features/llmSetupPanel.mjs 가 채운다. -->
+        <button class="setup-nav-item" data-tab="ai" onclick="switchSetupTab('ai')" role="tab">
+          <span class="setup-nav-num">05</span>
+          <span class="setup-nav-name">AI ASSIST</span>
+          <span class="setup-nav-sub" id="setupNavSubAi">확인 중</span>
+          <span class="setup-nav-dot" id="setupDotAi"></span>
+        </button>
         <!-- GROK 연동 (제거 가능): 이미지 우클릭 I2I 전용 보조 백엔드 -->
         <button class="setup-nav-item" data-tab="grok" onclick="switchSetupTab('grok')" role="tab">
-          <span class="setup-nav-num">04</span>
+          <span class="setup-nav-num">06</span>
           <span class="setup-nav-name">GROK</span>
           <span class="setup-nav-sub" id="setupNavSubGrok">미설정</span>
           <span class="setup-nav-dot" id="setupDotGrok"></span>
@@ -157,6 +184,22 @@
           </div>
           <div class="setup-result" id="setupResultComfyui"></div>
           <!-- ComfyUI model / sampling mode 은 Params 패널(데스크탑 동기화)에서 관리 — 데스크탑 우선. -->
+        </div>
+        <!-- ANIMA — 관리형 엔진 설치 · 동의 · 상태. 내용은 animaSetupPanel.mjs 가 그린다(백엔드 /api/anima-engine/*). -->
+        <div class="setup-tab-pane" data-pane="anima">
+          <div id="setupAnimaSection" style="display:flex;flex-direction:column;gap:10px">
+            <div class="setup-meta-line"><span>엔진</span><span class="setup-meta-val">NAIA 관리형 ComfyUI · Spectrum 고정 그래프</span></div>
+            <div class="setup-meta-line"><span>상태</span><span class="setup-meta-val" data-anima-status>확인 중…</span></div>
+            <div data-anima-body style="display:flex;flex-direction:column;gap:10px;margin-top:4px"></div>
+          </div>
+        </div>
+        <!-- AI ASSIST — 앱 내장 llama-server 의 엔진 · 모델 · 모드(받는 곳은 여기 하나). 내용은 llmSetupPanel.mjs 가 그린다. -->
+        <div class="setup-tab-pane" data-pane="ai">
+          <div id="setupLlmSection" style="display:flex;flex-direction:column;gap:10px">
+            <div class="setup-meta-line"><span>쓰는 곳</span><span class="setup-meta-val">Assist(Ctrl+O) · Auto Boost</span></div>
+            <div class="setup-meta-line"><span>상태</span><span class="setup-meta-val" data-llm-status>확인 중…</span></div>
+            <div data-llm-body style="display:flex;flex-direction:column;gap:10px;margin-top:4px"></div>
+          </div>
         </div>
         <!-- GROK 연동 (제거 가능): 이미지 우클릭 → I2I/I2V 전용. 단독 생성/자동화 아님. 번들 progrok OAuth. -->
         <div class="setup-tab-pane" data-pane="grok">
@@ -303,26 +346,27 @@
 </div>
 
 <!-- WEBUI Custom Payload Editor -->
-<div class="module-popup module-popup-webui-custom" id="webuiCustomPayloadPopup" role="dialog" aria-labelledby="webuiCustomPayloadTitle" aria-modal="false">
-  <div class="module-popup-header">
-    <span class="module-popup-title" id="webuiCustomPayloadTitle">Custom Payload — alwayson_scripts</span>
-    <div class="module-popup-actions">
-      <button class="history-close" aria-label="닫기" onclick="closeWebuiCustomPayloadEditor()">&times;</button>
-    </div>
-  </div>
-  <div class="module-popup-body webui-custom-payload-popbody">
-    <div class="webui-custom-payload-guide">WEBUI 생성 결과의 <strong>alwayson_scripts</strong> JSON을 붙여넣으세요. 예: <code>{"ControlNet": {"args": [ ... ]}}</code> — 생성 payload 전체를 붙여넣어도 alwayson_scripts만 사용합니다. <strong>Apply</strong>를 눌러야 적용됩니다.</div>
+<!-- Custom Payload 본문 - 처음 열 때 떠 있는 창(draggablePanel)으로 옮겨 담는다(webuiCustomPayload.mjs · 사용자 지시 2026-11-21) -->
+<!-- ⚠️ style.css 의 .webui-custom-payload-popbody{display:flex} 가 [hidden] 을 이긴다 - 창에 담기 전까지는 인라인으로 숨긴다 -->
+<div class="webui-custom-payload-popbody" id="webuiCustomPayloadPopup" hidden style="display:none">
+    <div class="webui-custom-payload-guide">WEBUI 생성 결과의 <strong>alwayson_scripts</strong> JSON을 붙여넣으세요. 예: <code>{"ControlNet": {"args": []}}</code> — 생성 payload 전체를 붙여넣어도 alwayson_scripts만 사용합니다. <strong>Apply</strong>를 눌러야 적용됩니다.</div>
     <textarea id="pWebuiCustomPayload" class="webui-custom-payload-text mod-textarea" spellcheck="false"
-              placeholder='{"ControlNet": {"args": [ ... ]}}'
+              placeholder='{"ControlNet": {"args": []}}'
               oninput="onWebuiCustomPayloadInput()"></textarea>
+    <div id="webuiPayloadReview">
+      <table id="webuiPayloadTable" hidden>
+        <thead><tr><th>사용</th><th>스크립트</th><th>WebUI 확인</th><th>args 수</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="webuiPayloadIssues" aria-live="polite"></div>
+    </div>
     <div class="webui-custom-payload-footer">
-      <span class="webui-custom-payload-hint" id="webuiCustomPayloadHint"></span>
+      <button type="button" class="mod-btn-secondary" onclick="applyWebuiCustomPayload(true)">정본으로 보기</button>
       <div class="webui-custom-payload-actions">
         <button type="button" class="mod-btn-secondary" onclick="closeWebuiCustomPayloadEditor()">Cancel</button>
         <button type="button" class="mod-btn-secondary mod-btn-secondary--accent" onclick="applyWebuiCustomPayload()">Apply</button>
       </div>
     </div>
-  </div>
 </div>
 
 <!-- Refine (심층검색) is now a tab of the module popup (#refineView) — see refinePanel.mjs -->
@@ -369,8 +413,8 @@
 <div class="pe-popup" id="peOllamaBoostPanel">
   <div class="module-popup-header">
     <span class="module-popup-titlewrap">
-      <span class="module-popup-title">Ollama Boost Settings</span>
-      <button type="button" class="header-guide-btn" data-naia-guide="Ollama Boost — 로컬 Ollama로 프롬프트를 자연어 배경/구도/분위기로 보강합니다.\n\n자연어 가중치 — 보강된 자연어 프롬프트에 부여할 가중치입니다. NAI는 {v}::..:: , 로컬(WEBUI/COMFYUI)은 (..:v) 구문으로 적용됩니다.\n\nEffort — 보강 자연어의 길이·창의성입니다. 간결(concise) / 표준(standard) / 풍부(rich).\n\nInput 구성 — Ollama에 보낼 입력에 PE Prefix / PE Postfix / e621 Auto-Boost 태그를 포함할지 선택합니다. (포함되는 태그의 가중치 구문은 자동으로 제거됩니다.)">ⓘ 가이드</button>
+      <span class="module-popup-title">AI 부스트 설정</span>
+      <button type="button" class="header-guide-btn" data-naia-guide="AI 부스트 — 앱 내장 AI 모델(API 설정 › AI 모델)로 Random 결과 끝에 장면 묘사(인물·구도·디테일·조명·분위기) 섹션을 붙입니다.\n\n끈 섹션은 출력에서 빠지고, 선호 문구는 장면에 어울릴 때만 반영됩니다. 모델 입력에서 색상 태그는 항상 뺍니다.">ⓘ 가이드</button>
     </span>
     <button class="history-close" onclick="closePeOllamaBoostPanel()">&times;</button>
   </div>
@@ -419,7 +463,7 @@
   <div class="module-popup-header">
     <span class="module-popup-titlewrap">
       <span class="module-popup-title">Tag Filter</span>
-      <button type="button" class="header-guide-btn" data-naia-guide="Tag Filter — 랜덤 프롬프트를 뽑아오는 검색 데이터셋을 미리 좁혀, 지정한 태그가 든(또는 들지 않은) 행에서만 프롬프트가 생성되게 합니다.\n\nRating (G/S/Q/E) — 포함할 콘텐츠 등급(General/Sensitive/Questionable/Explicit). 켜진 등급만 검색 대상이 됩니다.\n\ninclude tag — 입력한 태그를 모두 포함하는 행만 남깁니다(AND). exclude tag — 해당 태그가 든 행을 제외합니다. 입력 후 Enter로 칩이 추가되고, 2글자 이상 입력하면 자동완성이 뜹니다.\n\n매칭 방식 — 기본은 부분 문자열 포함 검사입니다(대소문자 무시, _는 공백으로 처리). 예: 'girl'은 1girl·cowgirl까지 함께 잡힙니다.\n\n퍼펙트 매칭 — 칩을 클릭하면 [퍼펙트 매칭 적용] 버튼이 열립니다. 적용된 칩은 파랗게 표시되고 앞에 *가 붙습니다(SEARCH의 *tag와 같은 규약). 다시 눌러 해제할 수 있고, 입력창에 *girl처럼 직접 쳐도 됩니다. 태그 전체가 정확히 일치하는 행만 남습니다 - *sky는 'cloudy sky'·'night sky'를 끌어오지 않습니다.\n\n칩을 추가/제거하면 자동으로 즉시 적용됩니다(별도 Search/Assign 버튼 없음). 적용된 행 수는 RATING 옆 라벨에 표시됩니다.\n\nSave Filter — 현재 태그 조합(include/exclude)을 이름 붙여 저장합니다(등급은 저장 안 함). Filters — 저장된 필터를 클릭해 불러오거나 ×로 삭제합니다(기기 간 공유). Clear — 필터를 모두 해제합니다.">ⓘ 가이드</button>
+      <button type="button" class="header-guide-btn" data-naia-guide="Tag Filter — 랜덤 프롬프트를 뽑아오는 검색 데이터셋을 미리 좁혀, 지정한 태그가 든(또는 들지 않은) 행에서만 프롬프트가 생성되게 합니다.\n\nRating (G/S/Q/E) — 포함할 콘텐츠 등급(General/Sensitive/Questionable/Explicit). 켜진 등급만 검색 대상이 됩니다.\n\ninclude tag — 입력한 태그를 모두 포함하는 행만 남깁니다(AND). exclude tag — 해당 태그가 든 행을 제외합니다. 입력 후 Enter로 칩이 추가되고, 2글자 이상 입력하면 자동완성이 뜹니다.\n\n매칭 방식 — 기본은 부분 문자열 포함 검사입니다(대소문자 무시, _는 공백으로 처리). 예: 'girl'은 1girl·cowgirl까지 함께 잡힙니다.\n\n퍼펙트 매칭 — 칩을 클릭하면 [퍼펙트 매칭 적용] 버튼이 열립니다. 적용된 칩은 파랗게 표시되고 앞에 *가 붙습니다(SEARCH의 *tag와 같은 규약). 다시 눌러 해제할 수 있고, 입력창에 *girl처럼 직접 쳐도 됩니다. 태그 전체가 정확히 일치하는 행만 남습니다 - *sky는 'cloudy sky'·'night sky'를 끌어오지 않습니다.\n\n칩을 추가/제거하면 자동으로 즉시 적용됩니다(별도 Search/Assign 버튼 없음). 적용된 행 수는 RATING 옆 라벨에 표시됩니다.\n\n스테이징 — 검색해 보고 마음에 들면 [+ 담기]. 칩은 남으니 몇 개만 고쳐 다음 검색을 이어 갑니다. 담은 것은 **합치기를 눌러야** 풀에 들어갑니다 — [커밋 (적용)] = 켜진 담은 것들을 지금 검색에 합쳐 겁니다(칩은 그 전에도 계속 자동으로 걸려 있습니다). [커밋 취소] = 마지막 합치기를 무릅니다. 담은 줄을 누르면 [임시 적용](그 조합만 걸어 보기) · [적용 취소](원래 조건으로)가 나옵니다. 입력칸이 비어 있어도 [커밋 (적용)] 은 지금 조건을 다시 겁니다(풀을 다 썼을 때).\n\n칩을 누르면 그 태그의 정보 카드가 아래 빈 자리에 보입니다.\n\nSave Filter — 현재 태그 조합(include/exclude)을 이름 붙여 저장합니다(등급은 저장 안 함). Filters — 저장된 필터를 클릭해 불러오거나 ×로 삭제합니다(기기 간 공유). Clear — 각 칸 오른쪽 끝, 그 칸의 칩만 비웁니다.">ⓘ 가이드</button>
     </span>
     <button class="history-close" onclick="closeTagFilter()">&times;</button>
   </div>
@@ -427,6 +471,10 @@
     <div class="tag-filter-rating-row">
       <span class="tag-filter-section-label">Rating</span>
       <span class="tag-filter-count" id="tagFilterCount" title="현재 필터에 매칭되는 행 수"></span>
+      <button type="button" class="tag-filter-reapply" id="tagFilterReapplyBtn" hidden
+              data-naia-guide="같은 조건으로 다시 걸어 처음 수로 채웁니다 - 이미 쓴 행도 다시 뽑힐 수 있습니다.&#10;&#10;필터가 풀렸을 때(Search [Restore] · 검색) 는 수 자리에 '풀림' 이 뜨고 이 단추가 파랗게 바뀝니다 - 누르면 칩 조건을 다시 겁니다.">↻ 재적용</button>
+      <button type="button" class="tag-filter-reapply tag-filter-evc" id="tagFilterEventCompressBtn" onclick="openEventCompressWindow()"
+              data-naia-guide="이벤트 압축 창을 엽니다.&#10;&#10;이벤트 = 지금 PE 전처리(캐릭터 특징 · 색상 등 제거)를 건 뒤 남는 태그. 문자열은 달라도 전처리 뒤 같은 프롬프트가 되는 행들을 한 이벤트로 묶어 크기순으로 보여 줍니다.&#10;&#10;[커밋] = 걸러진 이벤트마다 1행으로 Tag Filter 를 좁힙니다 · [재적용] 으로 되돌립니다.">⇊ 압축</button>
       <div class="module-rating-bar">
         <button class="rating-btn active" data-r="g" onclick="toggleRating('g')">G</button>
         <button class="rating-btn active" data-r="s" onclick="toggleRating('s')">S</button>
@@ -436,19 +484,28 @@
     </div>
     <div class="tag-filter-input-row">
       <input class="tag-filter-input" id="tagFilterInput" placeholder="include tag..." autocomplete="off">
+      <button type="button" class="tf-clear" data-tf-clear="include" onclick="clearTagFilterList('include')" disabled
+              data-naia-guide="include 칩과 입력 글자를 비웁니다(스테이징은 그대로).">Clear</button>
     </div>
     <div class="tag-filter-ac" id="tagFilterAc"></div>
     <div class="tag-filter-chips" id="tagFilterChips"></div>
     <div class="tag-filter-input-row exclude">
       <input class="tag-filter-input" id="tagFilterExcludeInput" placeholder="exclude tag..." autocomplete="off">
+      <button type="button" class="tf-clear" data-tf-clear="exclude" onclick="clearTagFilterList('exclude')" disabled
+              data-naia-guide="exclude 칩과 입력 글자를 비웁니다(스테이징은 그대로).">Clear</button>
     </div>
     <div class="tag-filter-chips" id="tagFilterExcludeChips"></div>
+    <div class="tag-filter-actions tag-filter-preset-actions">
+      <button class="tag-filter-btn-action save" onclick="toggleSaveTagFilterRow()">Save Filter</button>
+      <button class="tag-filter-btn-action filters" id="tagFilterPresetsBtn" onclick="toggleTagFilterPresets()">Filters</button>
+    </div>
     <div class="tag-filter-save-row" id="tagFilterSaveRow" hidden>
       <input class="tag-filter-input" id="tagFilterPresetName" placeholder="filter 이름..." autocomplete="off"
              onkeydown="if(event.key==='Enter'){event.preventDefault();confirmSaveTagFilterPreset();}">
       <button class="tag-filter-btn-action save" onclick="confirmSaveTagFilterPreset()">저장</button>
     </div>
     <div class="tag-filter-presets" id="tagFilterPresets" hidden></div>
+    <div class="tfb" id="tagFilterBranches"></div>
     <div class="tag-filter-stop-row">
       <button type="button" class="opt-toggle tag-filter-stop-toggle" id="optStopAutogenOnExhaust"
               data-option="stop_autogen_on_tag_exhaust" data-checked="false" aria-pressed="false"
@@ -458,12 +515,7 @@
         <span class="opt-label">Auto Gen 상태에서 태그 소진시 자동 중단</span>
       </button>
     </div>
-    <div class="tag-filter-actions">
-      <button class="tag-filter-btn-action assign" id="tagFilterCommitBtn" onclick="commitPendingTagFilterText()" disabled>Commit</button>
-      <button class="tag-filter-btn-action save" onclick="toggleSaveTagFilterRow()">Save Filter</button>
-      <button class="tag-filter-btn-action filters" onclick="toggleTagFilterPresets()">Filters</button>
-      <button class="tag-filter-btn-action clear" onclick="clearTagFilter()">Clear</button>
-    </div>
+    <div class="tag-filter-info-host" id="tagFilterInfoHost"></div>
   </div>
   <div class="panel-lock" id="tagFilterLock" aria-hidden="true"><div class="panel-lock-box"><div class="ui-lock-spinner"></div><div class="panel-lock-caption"></div></div></div>
   <!-- 라이브 검색이 활성 태그필터를 해제한 뒤의 '해제됨' 상태(블러 + 재적용/초기화). -->
@@ -501,7 +553,13 @@
         <button class="tab-btn fn-menu-trigger" id="fnMenuTrigger" data-tab="preset" onclick="toggleFnMenu(event)" aria-haspopup="menu" aria-expanded="false"><span class="tab-icon">&#9638;</span><span>Fn</span></button>
       </div>
       <div class="fn-menu" id="fnMenu" role="menu" hidden>
+        <!-- Preset(구판 이벤트 · 의상 · 표정 탭) 진입로는 **회수했다**(사용자 지시 2026-11-20).
+             대신 [프롬프트 도구] > [Presets 벤치] 창을 쓴다. 패널은 그대로 떠 있다 -
+             `preset:` 자동완성이 그 인스턴스에서 데이터를 받기 때문이다(tagAssist getEventPresetPanel).
+             되살리려면 이 주석을 걷고 app.js 의 `FN_QUICK_ITEMS` 짝도 함께 풀면 된다.
         <button type="button" role="menuitem" onclick="openFnPreset()"><span>&#9638;</span><span>Preset</span></button>
+        -->
+        <button type="button" role="menuitem" onclick="openFnPresets()"><span>&#9636;</span><span>Presets</span></button>
         <button type="button" role="menuitem" onclick="openFnSequence()"><span>&#9654;</span><span>Sequence</span></button>
         <!-- I.Sequence 진입로는 **일부러 닫아 뒀다**(사용자 지정 2026-08-28).
              기능은 살아 있다 - 백엔드·패널·테스트 전부 그대로고, 라이브로
@@ -513,6 +571,8 @@
         -->
         <button type="button" role="menuitem" onclick="openFnV5Scene()"><span>&#127916;</span><span>V5 Scene</span></button>
         <button type="button" role="menuitem" onclick="openTranslatorPopup()"><span>あ</span><span>Translate</span></button>
+        <!-- 레퍼런스 인셋은 NAI 전용 - 로컬 생성 모드에서는 app.js `syncReferenceInsetModeGate` 가 숨긴다. -->
+        <button type="button" role="menuitem" id="fnReferenceInsetItem" onclick="openFnReferenceInset()"><span>&#9703;</span><span>레퍼런스 인셋</span></button>
       </div>
       <div class="tab-content">
         <div class="tab-page active" id="tabPrompt">
@@ -550,7 +610,9 @@
                 <span id="artistThumbResultEmpty">Waiting for generated image...</span>
               </div>
             </section>
-            <div class="prompt-token-footer" id="promptTokenFooter">
+            <!-- 인페인트 프롬프트 스왑 칩 줄(사용자 지정 2026-11-03). V5 캔버스 세션이 이 칸을 빌릴 때만 뜬다. -->
+            <div class="inpaint-swap-host" id="inpaintSwapRow" hidden></div>
+            <div class="prompt-token-footer has-draft-pill" id="promptTokenFooter">
               <span id="promptTokenLabel">Estimated Tokens : 0 (Main 0 + Character 0)</span>
               <div class="activated-summary hidden" id="activatedSummary" aria-live="polite"></div>
               <!-- 투명 배경. **NAI V5 일 때만** 보인다(app.js 가 hidden 을 제어).
@@ -559,11 +621,21 @@
                       aria-pressed="false" onclick="toggleTransparentBackground()">
                 <span class="transparent-bg-mark" id="transparentBgMark">x</span>투명 BG
               </button>
+              <!-- Draft Mode(사용자 구상 2026-11-07). 모든 백엔드에서 보인다 - 켜면 메인 칸이 포함 · 제외 · Extra 칩 판이 된다
+                   (draftMode.mjs). 표시는 투명 BG 와 같다: 꺼지면 x · 켜지면 v. -->
+              <button type="button" class="draft-pill" id="draftPill" aria-pressed="false" title="Draft Mode">
+                <span class="draft-pill-mark">x</span>Draft
+              </button>
             </div>
           </div>
           <!-- Interactive Mode: 프롬프트를 의미 슬롯으로 분해한 블록 리스트.
                Interactive 토글이 켜졌을 때만 표시된다(모듈이 hidden 을 제어). -->
           <div class="ia-blocks" id="iaBlocks" hidden></div>
+          <!-- Assets 신 사양(V5) 캐릭터 제작: 일곱 블록 줄. Assets 창의 [신 사양] 탭이 떠 있는 동안만
+               프롬프트 자리를 덮는다(모듈이 hidden 을 제어). 메인 프롬프트 글에는 쓰지 않는다. -->
+          <div class="cb5-blocks" id="cbBlocks" hidden></div>
+          <!-- Presets 벤치: 오른쪽 Presets 탭이 떠 있는 동안 프롬프트 자리를 덮는 칸 편집(모듈이 hidden 을 제어). -->
+          <div id="pbBlocks" hidden></div>
           <!-- Tag search bar (reserved for future: event/outfit/preset) -->
           <div class="tag-search-bar" id="tagSearchBar" style="display:none">
             <input class="tag-search-input" id="tagSearchInput" type="text" placeholder="태그 검색 (한글/영문)..." autocomplete="off">
@@ -583,11 +655,14 @@
                 <button type="button" class="param-manage-btn mode-nai"
                         onclick="openNaiModelManager()">Add / Manage Models</button>
                 <select class="param-select" id="pModel" onchange="onModelSelectChange(this.value)"></select>
+                <!-- 관리형 ANIMA 전용(09-30) — 모델 폴더 열기 · 내장 ComfyUI 새로고침. 보이기 = app.js syncAnimaModelManageButton -->
+                <button type="button" class="param-manage-btn" id="animaModelManageBtn" hidden
+                        onclick="openAnimaModelManage(event)">Manage</button>
               </div>
             </div>
             <div class="param-row">
               <span class="param-label">Sampler</span>
-              <select class="param-select" id="pSampler" onchange="setParam('sampler',this.value)"></select>
+              <select class="param-select" id="pSampler" onchange="onSamplerSelectChange(this.value)"></select>
             </div>
             <div class="param-row">
               <span class="param-label">Scheduler</span>
@@ -691,7 +766,7 @@
               <div class="param-row webui-custom-payload-row">
                 <span class="param-label" title="WEBUI 확장(ControlNet/ADetailer 등)의 alwayson_scripts를 매 생성에 주입합니다. Edit로 payload를 붙여넣고 Apply 하세요.">Custom Payload</span>
                 <div class="webui-custom-payload-ctl">
-                  <button type="button" class="webui-custom-payload-edit" id="pWebuiCustomEditBtn" onclick="openWebuiCustomPayloadEditor()">Edit</button>
+                  <button type="button" class="webui-custom-payload-edit" id="pWebuiCustomEditBtn" onclick="openWebuiCustomPayloadEditor()">Edit · off</button>
                   <input type="checkbox" class="param-check" id="pWebuiCustomEnable" onchange="setWebuiCustomPayloadEnabled(this.checked)">
                 </div>
               </div>
@@ -724,8 +799,11 @@
         </div>
         <div class="tab-page" id="tabNegative">
           <span class="section-label">Negative Prompt</span>
+          <!-- 인페인트 세션 중에는 세션 네거티브를 고친다(사용자 지정 2026-11-05). 메인 칸과 같은 녹색 표시. -->
+          <span class="prompt-inpaint-badge" id="negativeInpaintBadge" hidden>Inpaint</span>
           <div class="prompt-highlight-wrap prompt-plain-wrap">
             <textarea class="prompt-edit neg" id="negEdit" placeholder="negative prompt..."></textarea>
+            <textarea class="prompt-edit neg" id="sessionNegEdit" placeholder="인페인트 네거티브..." hidden></textarea>
             <div class="prompt-token-footer" id="negativeTokenFooter">
               <span id="negativeTokenLabel">Estimated Tokens : 0</span>
             </div>
@@ -745,32 +823,42 @@
       <!-- Module bar -->
         <div class="assistants-section">
           <div class="assistants-label">
-            <span class="assistants-title">Tools &amp; Assistants <span class="assistants-info">i</span></span>
+            <!-- Snapshot 은 제목 옆에 따로 선다(사용자 지정 2026-10-04) - 오른쪽 도구 묶음(창을 여닫는 칩)과
+                 달리 "지금 설정을 통째로 담는" 프로젝트 저장이라 색도 다르다(연보라). 제목과 한 덩어리로 묶어야
+                 `.assistants-label` 의 space-between 이 이 단추를 가운데로 띄우지 않는다. -->
+            <span class="assistants-title">Tools &amp; Assistants <span class="assistants-info">i</span>
+              <button type="button" class="ia-mode-toggle snapshot-open-btn" id="snapshotBtn" aria-haspopup="dialog"
+                      data-naia-guide="Snapshot. 지금 설정을 그림 한 장과 함께 통째로 담아 두고, 항목을 골라 되돌립니다 — 프롬프트 · 네거티브 · 생성 설정 · 프롬프트 엔지니어링 · 캐릭터 · 조건부 · Vibe/Reference, 고르면 Tag Filter 와 데이터셋까지. NAI V4.5 · V5 에서 씁니다.">
+                <span>Snapshot</span>
+              </button>
+            </span>
             <!-- 오른쪽 도구 묶음. `.assistants-label` 이 space-between 이라 이 둘을 형제로
-                 두면 사이가 벌어진다 — 한 번 더 감싸서 Ollama 버튼에 붙인다. -->
+                 두면 사이가 벌어진다 — 한 번 더 감싸서 도구 단추끼리 붙인다. -->
             <div class="assistants-actions">
               <button type="button" class="ia-mode-toggle" id="iaModeToggle" aria-pressed="false"
                       data-naia-guide="Interactive 모드. 프롬프트를 캐릭터/의상/액션/표정/구도/배경 슬롯으로 나눠 편집합니다. 켜져 있는 동안 Prompt Fixed와 WC Solo는 사용할 수 없습니다(블록에서 프롬프트를 직접 조립하므로 충돌합니다).">
                 <span>Interactive</span>
               </button>
-              <!-- Assist / Chat 두 칸이던 것을 한 칸으로 합쳤다(사용자 지정) - 자주
-                   쓰이지 않는 기능이 상단 바를 두 칸이나 먹고 있었다. 누르면 무엇을
-                   열지 고른다. 래퍼(.assistants-ollama-segment)는 그대로 둔다 -
-                   `:last-child` 규칙이 있어 한 칸이어도 테두리가 맞는다. -->
-              <div class="assistants-ollama-segment" role="group" aria-label="Ollama tools">
-                <button type="button" class="assistants-ollama-btn" id="ollamaBtn" aria-label="Ollama"
-                        data-naia-guide="Ollama 도구. 누르면 Assist(태그 추천·프롬프트 보강)와 Chat(자유 대화) 중에 고릅니다. 이미 열려 있는 Ollama 창이 있으면 그 창을 닫습니다.">Ollama</button>
-              </div>
+              <!-- [Assist] 는 결과 칸 왼쪽 가장자리의 A 탭(E 아래)으로 옮겼다(사용자 지정 2026-09-28). -->
               <!-- 태그 이름 **부분 매칭** 검색. 자동완성은 속도 때문에 접두사만 봐서
                    `utsusumi kio` 를 `kio` 로 못 찾는다 — 그 구멍을 메운다. -->
               <button type="button" class="ia-mode-toggle" id="tagSearchBtn" aria-pressed="false"
                       data-naia-guide="Tag Search. 태그 이름의 **일부**로 찾습니다 — 자동완성이 못 찾는 뒷부분(예: kio → utsusumi kio)도 나옵니다. ALL/Character/Artists/General 로 좁힐 수 있고, 고른 태그의 한글 설명을 옆에서 봅니다.">
-                <span>Tag Search</span>
+                <!-- 이름은 `Tag` 한 낱말(사용자 지정 2026-09-03) - 칩이 다섯이 되면서
+                     줄이 모자란다. 전체 이름은 위 안내 문구가 들고 있다. -->
+                <span>Tag</span>
               </button>
               <!-- 앱 안에서 쓰는 메모장. Tag Search 와 같은 옷·같은 자리를 쓴다(사용자 지정). -->
               <button type="button" class="ia-mode-toggle" id="memoBtn" aria-pressed="false"
                       data-naia-guide="Memo. 프롬프트를 만들다 떠오른 것을 적어 두는 메모장입니다. 첫 줄이 제목이 되고, 저장은 이 PC(서버)에 남아 폰으로 열어도 같은 메모가 보입니다.">
                 <span>Memo</span>
+              </button>
+              <!-- 와일드카드 청크(사용자 지정 2026-09-03). Memo·Tag Search 와 같은 자리·같은 옷.
+                   청크 관리는 전부 이 창이 맡는다 - 프롬프트 도구 드롭다운의 항목은 뺐고,
+                   우클릭 [Add to Chunk] 도 이 창으로 온다. -->
+              <button type="button" class="ia-mode-toggle" id="wcChunkBtn" aria-pressed="false"
+                      data-naia-guide="와일드카드 청크. 자주 쓰는 태그 묶음을 $그룹:키 로 저장해 두고 프롬프트 어디서나 불러 씁니다. 키를 만들고 고치고 지우는 것을 여기서 다 합니다.">
+                <span>Chunk</span>
               </button>
             </div>
           </div>
@@ -811,6 +899,10 @@
         <span class="opt-box" aria-hidden="true"></span>
         <span class="opt-label">WC Solo</span>
       </button>
+      <!-- 확장 기능(사용자 지시 2026-10-10). 누르면 Interactive 의 ALT 팝업과 같은 체크 목록이 위로 뜬다
+           (js/features/optionExtras.mjs). 팝업 안의 것이 하나라도 켜져 있으면 단추가 물든다. -->
+      <button type="button" class="opt-extras-btn" id="optExtrasBtn" aria-haspopup="true" aria-expanded="false"
+              aria-label="확장 기능" data-naia-guide="확장 기능 — 자주 쓰지 않는 생성 옵션을 모아 둔 목록입니다.">&#9881;</button>
     </div>
     <div class="quick-params">
       <select class="param-select quick-select" id="qResolution" onchange="setParam('resolution',this.value)"></select>
@@ -835,17 +927,25 @@
     <button class="right-tab-btn" data-right-tab="pngInfo" onclick="switchRightTab('pngInfo')" role="tab" aria-selected="false">
       <span class="right-tab-icon">📝</span><span>Metadata</span>
     </button>
-    <button class="right-tab-btn" data-right-tab="thumb" onclick="switchRightTab('thumb')" role="tab" aria-selected="false">
+    <button class="right-tab-btn" data-right-tab="thumb" onclick="requestThumbTab()" role="tab" aria-selected="false">
       <span class="right-tab-icon">🖼</span><span>Thumb</span>
     </button>
-    <button class="right-tab-btn" data-right-tab="artists" onclick="switchRightTab('artists')" role="tab" aria-selected="false">
+    <!-- ⚠️ 이 탭만 **자기 문**으로 간다(사용자 지정 2026-09-19). 리모컨이 없거나
+         접혀 있으면 첫 누름은 리모컨을 세우고 탭으로 가지 않는다 - 조각이 전부
+         리모컨으로 옮겨 간 뒤로 이 탭은 데이터 관리 화면이다. -->
+    <button class="right-tab-btn" data-right-tab="artists" onclick="requestArtistsTab()" role="tab" aria-selected="false">
       <span class="right-tab-icon">🎨</span><span>Artists</span>
     </button>
-    <button class="right-tab-btn" data-right-tab="characters" onclick="switchRightTab('characters')" role="tab" aria-selected="false">
+    <button class="right-tab-btn" data-right-tab="characters" onclick="requestCharactersTab()" role="tab" aria-selected="false">
       <span class="right-tab-icon">👤</span><span>Characters</span>
     </button>
     <button class="right-tab-btn" data-right-tab="charAssets" onclick="switchRightTab('charAssets')" role="tab" aria-selected="false">
       <span class="right-tab-icon">🧍</span><span>Assets</span>
+    </button>
+    <!-- Presets 벤치는 Fn 메뉴에서 연다(사용자 지시 2026-11-20) - 탭 단추는 숨기고 탭(자리)은 그대로 쓴다.
+         data-right-tab-hidden 을 쓰면 rightTabs 가 이 탭으로 못 넘어가므로 style 로만 감춘다. -->
+    <button class="right-tab-btn" data-right-tab="presets" onclick="switchRightTab('presets')" role="tab" aria-selected="false" style="display:none">
+      <span class="right-tab-icon">▤</span><span>Presets</span>
     </button>
     <button class="right-tab-btn" data-right-tab="danbooru" data-right-tab-hidden="true" onclick="switchRightTab('danbooru')" role="tab" aria-selected="false" aria-hidden="true" tabindex="-1" hidden>
       <span class="right-tab-icon">D</span><span>Danbooru</span>
@@ -861,7 +961,8 @@
       <span class="boot-indicator-text" id="bootIndicatorText">Connecting…</span>
       <div class="boot-indicator-bar"><div class="boot-indicator-bar-fill" id="bootIndicatorBarFill"></div></div>
     </div>
-    <button class="open-browser-btn" type="button" onclick="openInSystemBrowser()" title="기본 브라우저에서 열기">브라우저에서 열기...</button>
+    <a class="open-browser-btn guide-viewer-btn" href="/guides/" data-open-external="1" target="_blank" rel="noopener noreferrer" title="NAIA 가이드 열기">가이드</a>
+    <button class="open-browser-btn" type="button" onclick="openInSystemBrowser()" title="기본 브라우저에서 열기">브라우저</button>
   </div>
 
   <div class="right-tab-pane active" id="rightTabResult" data-right-pane="result" role="tabpanel">
@@ -869,7 +970,25 @@
       <div class="result-main">
         <div class="viewer" id="resultViewer" tabindex="0">
           <img id="preview" alt="">
-          <span class="viewer-empty" id="emptyMsg"></span>
+          <!-- 이미지가 없을 때 이 자리에 단축키를 미리 보여 준다(사용자 지정 2026-09-29). 보이고 숨기는 것은 예전
+               그대로 #emptyMsg 의 display 를 만지는 쪽(app.js · resultHistory)이 한다 - 이미지가 뜨면 함께 사라진다.
+               줄을 더하면 그 키가 실제로 잡히는지 tests/headless/test_module_shortcuts.py 가 대조한다. -->
+          <div class="viewer-empty" id="emptyMsg">
+            <div class="viewer-keys" aria-label="단축키">
+              <div class="viewer-keys-title">Shortcuts</div>
+              <div class="viewer-keys-list">
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>Enter</kbd></span><span class="viewer-keys-label">Generate</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Alt</kbd><kbd>Enter</kbd></span><span class="viewer-keys-label">Random</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>Q</kbd></span><span class="viewer-keys-label">Tag Filter</span></div>
+                <!-- 브라우저 탭의 Ctrl+W 는 탭 닫기(페이지가 못 막는다) - 앱 창(desktop-shell)에서만 보인다 -->
+                <div class="viewer-keys-row" data-shell-only><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>W</kbd></span><span class="viewer-keys-label">와일드카드 관리</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>P</kbd></span><span class="viewer-keys-label">캐릭터 프롬프트</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>E</kbd></span><span class="viewer-keys-label">이벤트 맵</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>O</kbd></span><span class="viewer-keys-label">Assist</span></div>
+                <div class="viewer-keys-row"><span class="viewer-keys-combo"><kbd>Ctrl</kbd><kbd>F</kbd></span><span class="viewer-keys-label">Fast Search</span></div>
+              </div>
+            </div>
+          </div>
           <!-- V5 인페인트 가상 캔버스의 **화면**. 결과 이미지와 같은 자리(plane)에 산다 -
                사용자가 만화를 고치듯 원본과 실물을 분리해 보는 곳이라, 아래에 작은
                복제본을 하나 더 띄우면 어느 쪽이 진짜인지 알 수 없다(사용자 지적).
@@ -879,6 +998,19 @@
                접힌다(사용자 지정 2026-08-26: "하단에 컨트롤 패널이 있는게 불편"). -->
           <div class="inpaint-canvas-panel" id="inpaintCanvasPanel" hidden></div>
           <div class="frozen-wc-bar" id="frozenWcBar" aria-label="고정된 와일드카드" hidden></div>
+          <!-- 이벤트 맵(Ctrl+E). 결과 이미지 plane 의 **왼쪽 가장자리**에 붙는 반구 단추
+               (사용자 지정 2026-09-12: 프롬프트 칸이 아니라 Result 쪽으로, 둥근 면이 안쪽).
+               눌린 상태(aria-pressed)는 js/features/eventMapPanel.mjs 가 관리한다. -->
+          <button type="button" class="em-tab" id="eventMapTab" aria-pressed="false" aria-label="이벤트 맵 (Ctrl+E)"
+                  data-naia-title="이벤트 맵 · Ctrl+E 로도 열립니다">E</button>
+          <!-- S · 조합(스테이징 · 저장된 조합) — E 바로 아래, A 위(사용자 지시 2026-10-14). 스테이징이나 저장된 조합이 있을 때만
+               보인다. 배지 = 스테이징된 조합 수. js/features/eventMapStaging.mjs 가 관리한다. -->
+          <button type="button" class="em-tab" id="stagingTab" aria-pressed="false" hidden aria-label="S · 스테이징 · 저장된 조합"
+                  data-naia-title="S · 스테이징 · 저장된 조합">S<span class="st-badge" hidden></span></button>
+          <!-- Assist(Ctrl+O) — E 바로 아래의 같은 반구(사용자 지정 2026-09-28: 도구 줄의 [Assist] 를 거두고 여기로).
+               눌린 상태(aria-pressed)는 js/features/assistPanel.mjs 가 관리한다. -->
+          <button type="button" class="em-tab" id="assistTab" aria-pressed="false" aria-label="Assist (Ctrl+O)"
+                  data-naia-title="Assist · 원하는 그림을 한국어로 적으면 프롬프트를 찾아 줍니다 · Ctrl+O 로도 열립니다">A</button>
           <!-- Img2Img/Inpaint 재개 dock (Grok I2V pill 방식) — 결과 뷰어 하단 중앙 플로팅. -->
           <div class="img2img-resume-dock" id="img2imgResumeDock" hidden>
             <button class="img2img-resume-btn" id="img2imgResumeBtn" type="button" onclick="resumeImg2ImgSession()">↺ Inpaint</button>
@@ -895,12 +1027,29 @@
             <span class="seedlock-pill-icon" aria-hidden="true">&#127793;</span>
             <span class="seedlock-pill-seed" id="seedLockPillSeed"></span>
           </button>
+          <!-- [아티스트 탭 연동됨](사용자 지시 2026-10-19) - [메인 랜덤 버튼 연결] 이 켜져 있는데 아티스트 리모컨 창이
+               닫혀 있으면 시드 고정 알약 옆에 뜬다. 누르면 리모컨을 다시 띄운다(접혀 있으면 편다). artistThumbTab 이 그린다. -->
+          <!-- 결과 화면 작가 패널(사용자 지정 2026-11-03) - [메인 랜덤 버튼 연결] 이 켜져 있으면 늘 시드 알약 오른쪽에.
+               보이는 그림에 붙은 작가를 [고정] [임시] [숨김] [그룹] 한다. artistLinkPanel.mjs 가 그린다.
+               [아티스트 탭 연동됨] 알약은 이 패널 오른쪽으로 비켜 선다. -->
+          <!-- 모바일 리모트(사용자 지정 2026-11-06) - 시드 고정 새싹의 반대편(오른쪽 아래). 휴대폰(767px 이하)에서만
+               보인다 - 그 폭에서는 오른쪽 탭 줄이 숨어 Characters · Artists 등으로 갈 길이 없다. 누르면 아래에서
+               메뉴가 올라온다(#mobileRemoteSheet). PC 화면을 줄이지 않고 간소판을 따로 만든다. -->
+          <button type="button" class="mobile-remote-btn" id="mobileRemoteBtn" aria-label="리모트"
+                  aria-haspopup="dialog" aria-expanded="false" onclick="toggleMobileRemote()">&#9638;</button>
+          <!-- 확대보기(사용자 지정 2026-11-06) - 리모트 단추 바로 위. 켜면 결과 아래 줄들을 걷고 Random · Generate 만 남긴다. -->
+          <button type="button" class="mobile-zoom-btn" id="mobileZoomBtn" aria-label="확대보기"
+                  title="확대보기 - 아래 줄을 숨기고 Random · Generate 만 남깁니다" aria-pressed="false"
+                  onclick="toggleMobileZoom()">&#x2922;</button>
+          <div class="artist-link-panel" id="artistLinkPanel" hidden aria-label="이 그림의 작가"></div>
+          <button type="button" class="artist-link-pill" id="artistLinkPill" hidden
+                  title="메인 Random 이 아티스트 창 목록에서 작가를 뽑아 붙이고 있습니다. 누르면 뽑는 곳을 고릅니다.">아티스트 탭 연동됨 ▴</button>
           <div class="stats-island" id="statsIsland">
             <button type="button" class="stats-pill stats-history-toggle" id="statsGenCount" title="Total generations this session" onclick="toggleMobileHistoryRail()" aria-label="Open result history"></button>
           </div>
           <!-- V5 Opus 사용량 한도. Anlas 와 다른 풀이라 pill 을 따로 둔다 —
                V5 를 고른 동안에만 뜬다(사용자 지정 2026-08-19). -->
-          <div class="nai-usage-pill hidden" id="naiUsagePill" title="NovelAI Diffusion V5 Opus usage limit"><span class="nai-usage-label">Usage</span><span class="nai-usage-value" id="naiUsageValue">--</span></div>
+          <div class="nai-usage-pill hidden" id="naiUsagePill" title="NovelAI Diffusion V5 Opus usage limit"><span class="nai-usage-label">Usage</span><span class="nai-usage-value" id="naiUsageValue">--</span><span class="nai-usage-extra hidden" id="naiUsageExtra"></span></div>
           <!-- 배지를 누르면 열리는 다중 계정(Multi Token) 팝오버. 내용은
                js/features/naiAccountPanel.mjs 가 그린다. 배지와 **같은 컨테이너**에
                둬야 앵커가 어긋나지 않는다. -->
@@ -912,10 +1061,13 @@
           <section class="queue-panel" id="queuePanel" aria-label="Generation queue" hidden>
             <div class="queue-panel-header">
               <div class="queue-panel-title">
+                <span class="queue-panel-caret" aria-hidden="true">▸</span>
                 <span data-queue-title>Queue</span>
+                <span class="queue-panel-count" data-queue-count></span>
                 <span class="queue-panel-meta" data-queue-meta></span>
               </div>
               <div class="queue-panel-actions">
+                <button type="button" class="queue-panel-stop mod-stop" data-queue-stop hidden title="지금 생성 중인 한 장을 멈춥니다">Stop</button>
                 <button type="button" class="queue-panel-btn" data-queue-action="pause">Pause</button>
                 <button type="button" class="queue-panel-btn danger" data-queue-action="clear">Clear</button>
                 <button type="button" class="queue-panel-collapse" data-queue-collapse aria-label="Collapse queue">▾</button>
@@ -923,6 +1075,9 @@
             </div>
             <div class="queue-panel-body" data-queue-body></div>
           </section>
+          <!-- 공용 다운로드 띠(사용자 지시 2026-10-22) - 오른쪽 아래 · Queue 옷 · 펼치기/취소 없음 · 실패면 [재시도].
+               내용은 js/features/downloadDock.mjs 가 그린다(install-manager 의 downloads). -->
+          <section class="download-dock" id="downloadDock" aria-label="Downloads" aria-live="polite" hidden></section>
           <section class="event-preset-overlay" id="eventPresetOverlay" aria-label="Event Preset context" aria-hidden="true" hidden></section>
           <!-- Interactive Assets: 조합 스냅샷 컨트롤. Interactive 모드일 때만 보인다. -->
           <section class="ia-assets" id="interactiveAssets" aria-label="Interactive Assets" hidden></section>
@@ -940,11 +1095,11 @@
                  쓰면 낮은 판에서 칩 자리를 그만큼 잡아먹는다(사용자 지적). -->
             <div class="ia-ge-groups" id="iaGlobalGroups" hidden></div>
             <div class="result-enhance-controls">
-              <button class="result-enhance-btn result-inpaint-btn" id="resultInpaintBtn" onclick="requestResultInpaint()" title="현재 결과를 인페인트로 엽니다 · 세션 중에 다시 누르면 닫습니다" disabled>Inpaint</button>
+              <button class="result-enhance-btn result-inpaint-btn" id="resultInpaintBtn" data-initial="I" onclick="requestResultInpaint()" title="현재 결과를 인페인트로 엽니다 · 세션 중에 다시 누르면 닫습니다" disabled>Inpaint</button>
               <button class="result-enhance-settings-btn result-inpaint-settings-btn" id="resultInpaintSettingsBtn" title="인페인트 설정" aria-label="인페인트 설정">⚙</button>
-              <button class="result-enhance-btn nai-director-btn" id="naiDirectorBtn" onclick="openNaiDirector()" title="NAI Director Tools (현재 결과 변형)" disabled>Director</button>
-              <button class="result-enhance-btn result-upscale-btn" id="resultUpscaleBtn" onclick="requestResultUpscale()" title="NAI 2x 업스케일 (현재 결과) — Anlas 를 씁니다" disabled>Upscale</button>
-              <button class="result-enhance-btn" id="resultEnhanceBtn" onclick="requestResultEnhance()" disabled>Enhance</button>
+              <button class="result-enhance-btn nai-director-btn" id="naiDirectorBtn" data-initial="D" onclick="openNaiDirector()" title="NAI Director Tools (현재 결과 변형)" disabled>Director</button>
+              <button class="result-enhance-btn result-upscale-btn" id="resultUpscaleBtn" data-initial="U" onclick="requestResultUpscale()" title="NAI 2x 업스케일 (현재 결과) — Anlas 를 씁니다" disabled>Upscale</button>
+              <button class="result-enhance-btn" id="resultEnhanceBtn" data-initial="E" onclick="requestResultEnhance()" disabled>Enhance</button>
               <button class="result-enhance-settings-btn" id="resultEnhanceSettingsBtn" title="Enhance settings" aria-label="Enhance settings">⚙</button>
             </div>
           </div>
@@ -964,7 +1119,9 @@
         <div class="viewer-panel-header">
           <button class="viewer-rail-toggle" id="viewerRailToggle" onclick="toggleHistoryRail()" title="Collapse history" aria-label="Collapse history" aria-expanded="true">›</button>
           <span class="viewer-panel-title">History <span class="viewer-panel-count" id="viewerCount"></span></span>
-          <button class="viewer-pop-btn" id="viewerPopBtn" onclick="openViewerPopup()" title="Open history browser">&#8599;</button>
+          <button class="viewer-pop-btn" id="viewerPopBtn" onclick="openViewerPopup()" title="History 창 - 이번 세션 · 전체 그림을 찾고 크게 보기" aria-label="History 창">&#8599;</button>
+          <!-- 모바일 전체화면(사용자 지시 2026-10-30) - 좁은 화면에서만 보인다. 동작은 js/features/mobileFullscreen.mjs -->
+          <button type="button" class="viewer-fs-btn" id="viewerFsBtn" title="전체화면" aria-label="전체화면으로 보기">&#x26F6;</button>
         </div>
         <button type="button" class="viewer-panel-collapsed-label" onclick="toggleHistoryRail()"
                 title="히스토리 펼치기" aria-label="히스토리 펼치기">History</button>
@@ -1069,7 +1226,7 @@
             <div class="artist-thumb-selected-name" id="artistThumbSelectedName">아티스트를 선택하세요</div>
             <div class="artist-thumb-selected-meta" id="artistThumbSelectedMeta"></div>
             <div class="artist-thumb-actions">
-              <button type="button" class="artist-thumb-btn" id="artistThumbFavoriteBtn" disabled>관심 작가 등록</button>
+              <button type="button" class="artist-thumb-btn" id="artistThumbFavoriteBtn" title="관심 작가는 프롬프트에서 __favorite_artist__ 로 부릅니다" disabled>관심 작가 등록</button>
               <button type="button" class="artist-thumb-btn danger" id="artistThumbBanBtn" disabled>제외</button>
             </div>
             <div class="artist-thumb-actions">
@@ -1121,8 +1278,11 @@
               <div class="artist-thumb-summary" id="artistThumbSummary">Artist dictionary</div>
             </div>
             <div class="artist-thumb-toolbar-controls">
+              <!-- ⚠️ 머리줄의 [Download] 는 뺐다(사용자 지정 2026-09-19). 이 줄은 탭에
+                   남고 격자는 리모컨으로 **옮겨 가서**, 리모컨을 쓰는 동안에는 단추가
+                   보이지도 않았다. 받는 길은 격자의 빈 자리와 갱신 줄 둘뿐이다 -
+                   둘 다 격자를 따라 움직인다. -->
               <select class="artist-thumb-select" id="artistThumbMode" aria-label="Thumbnail mode"></select>
-              <button type="button" class="artist-thumb-download-btn" id="artistThumbDownloadBtn" hidden>Download</button>
               <input class="artist-thumb-search" id="artistThumbSearch" type="search" placeholder="Search artist" autocomplete="off" spellcheck="false">
             </div>
           </header>
@@ -1137,11 +1297,34 @@
                   <button type="button" data-artist-batch-mode="random">랜덤 프롬프트 생성</button>
                 </div>
               </div>
-              <button type="button" class="artist-thumb-random-btn" id="artistThumbRandomBtn">Get Random Artist</button>
+              <button type="button" class="artist-thumb-random-btn" id="artistThumbRandomBtn">Get Random Artist Page</button>
+              <!-- 리모컨(사용자 지정 2026-09-14): 이 탭의 조각을 화면 위에 떠 있는 작은
+                   창으로 **옮긴다**(베끼는 것이 아니다). Result 를 보면서 다음 작가를
+                   뽑고 제외/관심을 매길 수 있다. -->
+              <!-- 임시 창(사용자 지정 2026-09-19): 작가를 모아 두는 떠 있는 작은 창.
+                   눌러서 열려 있는 것을 고르거나 새로 연다. 이름을 붙이면 그대로 그룹이 된다. -->
+              <button type="button" class="artist-thumb-bulk-btn artist-thumb-groups-btn"
+                      id="artistThumbGroupsBtn"
+                      data-naia-guide="임시 창·아티스트 그룹. 썸네일을 끌어다 모아 두는 떠 있는 작은 창입니다. 여러 개를 띄워 비교할 수 있고, 머리줄의 ✎ 로 이름을 붙이면 그대로 그룹으로 저장됩니다(다음에 켜도 남습니다). 카드를 끌어 다른 창이나 믹스 큐로 복사할 수 있습니다.">임시 창</button>
+              <button type="button" class="artist-thumb-bulk-btn artist-thumb-remote-btn"
+                      id="artistThumbRemoteBtn" aria-pressed="false"
+                      data-naia-guide="리모컨. 썸네일 격자·페이지·[Get Random Artist Page]·[관심 작가 등록]·[제외]·[Generate with Random Prompt] 를 화면 위에 떠 있는 작은 창으로 옮깁니다. Result 탭에서 그림을 보면서 그대로 돌릴 수 있습니다. 창은 머리줄을 잡아 원하는 자리에 놓으면 그 자리를 기억하고, 창을 닫거나 이 단추를 다시 누르면 조각이 제자리로 돌아옵니다.">리모컨</button>
             </div>
           </div>
           <div class="artist-thumb-grid" id="artistThumbGrid"></div>
+          <!-- 갱신 알림(사용자 지정 2026-09-19). **격자 바로 아래 · 페이저 바로 위**다 -
+               맨 아래는 눈이 안 가고 [Generate] 와 붙어 있어 불편했다.
+               막지 않는다 - 옛 팩으로 계속 보면서 받는다(2.5GB 를 다 받을
+               때까지 격자를 비워 두던 시절의 반성이 `loadPage` 주석에 있다). -->
+          <div class="artist-thumb-update-row" id="artistThumbUpdateRow" hidden>
+            <span class="artist-thumb-update-text">업데이트가 있습니다. <em>(업데이트 중 계속 이용가능)</em><em
+                  id="artistThumbUpdateNext" class="artist-thumb-update-next"></em></span>
+            <button type="button" class="artist-thumb-update-btn" id="artistThumbUpdateBtn">Update</button>
+          </div>
           <footer class="artist-thumb-pager">
+            <!-- ⚠️ [폴더 열기] 는 **모드 고르는 칸의 맨 아래**로 옮겼다(사용자 지정
+                 2026-09-19). 여기 있으면 리모컨에서는 영영 안 보인다 - 그 칸은
+                 리모컨으로 따라가므로 어느 쪽에서 쓰든 같은 자리에 있다. -->
             <button type="button" class="artist-thumb-page-btn" id="artistThumbPrevBtn">Prev</button>
             <span id="artistThumbPageLabel">0 / 0</span>
             <label class="artist-thumb-goto">
@@ -1188,6 +1371,8 @@
             <div class="character-viewer-tools">
               <input class="character-viewer-input character-viewer-character-search" id="characterViewerSearch" type="search" placeholder="Search characters or tags..." autocomplete="off" spellcheck="false">
               <label class="character-viewer-check"><input id="characterViewerThumbFirst" type="checkbox" checked> 썸네일 우선</label>
+            <!-- 도감 즐겨찾기(사용자 요청 2026-09-03). 캐릭터 모듈 검색 탭과 **같은 목록**을 본다. -->
+            <label class="character-viewer-check"><input id="characterViewerFavOnly" type="checkbox"> ★ 즐겨찾기</label>
               <span class="character-viewer-status" id="characterViewerStatus">Loading characters...</span>
             </div>
           </header>
@@ -1276,9 +1461,17 @@
     </div>
   </div>
   <div class="right-tab-pane" id="rightTabCharAssets" data-right-pane="charAssets" hidden role="tabpanel">
+    <div class="cb5-spec-tabs" id="charAssetSpecTabs" role="tablist" aria-label="Assets 사양">
+      <button type="button" class="cb5-spec-tab is-on" data-asset-spec="legacy" role="tab" aria-selected="true">구 사양 · V4.5</button>
+      <button type="button" class="cb5-spec-tab" data-asset-spec="v5" role="tab" aria-selected="false">신 사양 · V5</button>
+    </div>
     <div class="char-asset-root" id="charAssetRoot"></div>
+    <div class="cb5-root" id="charBuilderV5Root" hidden></div>
   </div>
 
+  <div class="right-tab-pane" id="rightTabPresets" data-right-pane="presets" hidden role="tabpanel">
+    <div id="presetBenchRoot"></div>
+  </div>
   <div class="right-tab-pane" id="rightTabDanbooru" data-right-pane="danbooru" hidden role="tabpanel">
     <div id="danbooruTabRoot" class="danbooru-tab-root"></div>
   </div>
@@ -1304,12 +1497,80 @@
               </button>
               <p class="settings-toggle-desc">NovelAI 생성 시 generate-image-stream(SSE)을 사용해 생성 중간 단계 이미지를 메인 뷰어에 실시간으로 표시합니다. NAI 모드 + 기본 생성(txt2img)에서만 동작하며 Anlas 소모량은 동일합니다. <span class="settings-toggle-note">※ 스트리밍 특성상 첫 프레임 표시까지 약간의 지연이 있을 수 있습니다.</span></p>
             </div>
+            <!-- 로컬 생성 시간 제한(사용자 지정 2026-11-24) - 값은 서버가 쥔다(core/local_generation_timeout.py · 0 = Off).
+                 그리기 · 보내기는 js/features/localTimeoutSetting.mjs. NAI 에는 걸지 않는다. -->
+            <div class="settings-toggle-row" id="localTimeoutSetting">
+              <div class="settings-seg-field">
+                <span class="settings-seg-label" id="localTimeoutLabel">로컬 생성 시간 제한</span>
+                <span class="settings-mode-pill">ComfyUI · WEBUI</span>
+              </div>
+              <div class="settings-seg-field">
+                <div class="settings-seg" data-local-timeout-seg role="group" aria-labelledby="localTimeoutLabel">
+                  <button type="button" aria-pressed="false" data-local-timeout="180">180초</button>
+                  <button type="button" aria-pressed="false" data-local-timeout="300">300초</button>
+                  <button type="button" aria-pressed="false" data-local-timeout="600">600초</button>
+                  <button type="button" aria-pressed="false" data-local-timeout="1200">1200초</button>
+                  <button type="button" aria-pressed="false" data-local-timeout="0">Off</button>
+                </div>
+                <label class="settings-local-timeout-custom">직접
+                  <input type="number" class="settings-num-input" data-local-timeout-input min="30" max="7200" step="10"
+                         inputmode="numeric" value="180" aria-label="로컬 생성 시간 제한(초) 직접 입력"> 초</label>
+              </div>
+              <p class="settings-toggle-desc">그림 한 장을 이 시간까지 기다리고, 넘기면 그 작업을 멈춥니다(Auto Gen 도 멈춤). 사양이 낮아 오래 걸리면 늘리거나 끄세요(Off = 제한 없음). <span class="settings-toggle-note">NAI 에는 적용되지 않습니다. WEBUI 는 멈출 방법이 없어, Off 에서 서버가 멈추면 NAIA 를 다시 켜야 합니다.</span></p>
+            </div>
+            <div class="settings-toggle-row settings-subrow">
+              <button type="button" class="opt-toggle settings-toggle" id="optLocalTimeoutRetry"
+                      data-option="local_timeout_retry_in_auto_gen" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('local_timeout_retry_in_auto_gen')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">Auto Gen 중 시간 초과면 재시도</span>
+              </button>
+              <p class="settings-toggle-desc">Auto Gen 이 도는 중에 시간 제한을 넘기면 같은 장을 다시 보냅니다(처음 포함 3회까지). 끄면 한 번 넘을 때 멈추고 알려 줍니다. <span class="settings-toggle-note">WEBUI 는 넘긴 작업을 멈추지 못해 다시 보낸 장이 그 뒤에 줄을 섭니다.</span></p>
+            </div>
+          </div>
+          <div class="settings-group">
+            <h3 class="settings-group-title">자동완성</h3>
+            <div class="settings-toggle-row">
+              <button type="button" class="opt-toggle settings-toggle" id="optDisableTagAutocomplete"
+                      data-option="disable_tag_autocomplete" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('disable_tag_autocomplete')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">태그 자동완성 끄기</span>
+              </button>
+              <p class="settings-toggle-desc">프롬프트 · 네거티브 · 캐릭터 · 모듈 칸처럼 프롬프트를 쓰는 모든 칸에서 태그 후보 목록과 태그 카드를 띄우지 않습니다. <b>NAIA 를 실행한 PC 화면</b>에만 적용됩니다. <span class="settings-toggle-note">검색창(태그 검색 · Tag Filter · E621)의 후보는 그대로입니다.</span></p>
+            </div>
+            <div class="settings-toggle-row settings-subrow">
+              <button type="button" class="opt-toggle settings-toggle" id="optDisableTagAutocompleteRemote"
+                      data-option="disable_tag_autocomplete_remote" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('disable_tag_autocomplete_remote')" disabled>
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">원격 접속에도 같이 적용 (비추천)</span>
+              </button>
+              <p class="settings-toggle-desc">휴대폰이나 다른 PC 에서 LAN · Tailscale · Cloudflared 로 접속한 화면에서도 자동완성을 끕니다. <span class="settings-toggle-note">원격 화면은 손가락 입력이 많아 자동완성이 특히 쓸모 있습니다.</span></p>
+            </div>
+            <div class="settings-toggle-row">
+              <div class="settings-seg-field">
+                <span class="settings-seg-label" id="acTouchPlacementLabel">터치 기기에서 후보 위치</span>
+                <div class="settings-seg" id="acTouchPlacement" role="group" aria-labelledby="acTouchPlacementLabel">
+                  <button type="button" aria-pressed="false" data-ac-placement="bottom">화면 아래</button>
+                  <button type="button" aria-pressed="false" data-ac-placement="caret">커서 옆</button>
+                </div>
+              </div>
+              <p class="settings-toggle-desc">손가락으로 쓰는 기기(휴대폰 · 태블릿)에서 후보를 어디에 띄울지 고릅니다. <b>화면 아래</b>는 화상 키보드 바로 위 한 줄, <b>커서 옆</b>은 PC 와 같습니다. 마우스를 쓰는 PC 는 늘 커서 옆입니다. <span class="settings-toggle-note">이 기기에만 저장됩니다 - 기본은 화면 아래, 윈도 기기는 커서 옆.</span></p>
+            </div>
           </div>
           <div class="settings-group">
             <h3 class="settings-group-title">폰트</h3>
             <div class="settings-toggle-row">
               <div class="font-settings" id="fontSettings"></div>
               <p class="settings-toggle-desc">프롬프트 · 네거티브를 비롯한 <b>텍스트 입력창</b>의 폰트를 바꿉니다. 시스템에 설치된 폰트를 고르거나, 폰트 파일(otf · ttf · woff · woff2)을 직접 추가할 수 있습니다. 추가한 폰트는 서버에 보관되어 다른 기기에서도 목록에 나타나지만, <span class="settings-toggle-note">어떤 폰트를 쓸지는 기기마다 따로 저장됩니다.</span> 숫자 · 파라미터 입력과 API 키 칸은 자릿수 정렬을 위해 고정폭 폰트를 유지합니다.</p>
+            </div>
+          </div>
+          <div class="settings-group">
+            <h3 class="settings-group-title">UI 확대 · 축소</h3>
+            <div class="settings-toggle-row">
+              <div class="font-settings ui-zoom-setting" id="uiZoomSetting"></div>
+              <p class="settings-toggle-desc">앱 화면 전체의 크기를 <b>다섯 단계</b>로 바꿉니다. <kbd>Ctrl</kbd> + <kbd>+</kbd> · <kbd>Ctrl</kbd> + <kbd>-</kbd> 또는 <kbd>Ctrl</kbd> + 마우스 휠로도 바꿀 수 있습니다. <kbd>Ctrl</kbd> + <kbd>0</kbd> 은 100% 로 되돌립니다. 고른 배율은 다음 실행에도 유지됩니다.</p>
             </div>
           </div>
           <div class="settings-group">
@@ -1320,6 +1581,45 @@
                 저장 경로 · 파일명 · 분류
               </button>
               <p class="settings-toggle-desc">생성 이미지를 저장할 폴더, 파일명 규칙, 하위 폴더 분류 방식을 설정합니다. (Auto Save 패널에서도 동일하게 열 수 있습니다.)</p>
+            </div>
+          </div>
+          <div class="settings-group">
+            <h3 class="settings-group-title">화면</h3>
+            <div class="settings-toggle-row">
+              <button type="button" class="opt-toggle settings-toggle" id="optHideEventMapTab"
+                      data-option="hide_event_map_button" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('hide_event_map_button')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">이벤트 맵 단추 숨기기</span>
+              </button>
+              <p class="settings-toggle-desc">결과 이미지 왼쪽 가장자리에 붙는 반구 단추(<b>E</b>)를 감춥니다. 숨겨도 <b>Ctrl+E</b> 로는 그대로 열립니다.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <button type="button" class="opt-toggle settings-toggle" id="optHideStagingTab"
+                      data-option="hide_staging_button" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('hide_staging_button')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">스테이징 단추 숨기기</span>
+              </button>
+              <p class="settings-toggle-desc">E 바로 아래에 붙는 반구 단추(<b>S</b>)를 감춥니다. 숨겨도 이벤트 맵의 <b>[스테이징]</b> 옆 숫자 단추로 스테이징 창을 열 수 있습니다.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <button type="button" class="opt-toggle settings-toggle" id="optHideAssistTab"
+                      data-option="hide_assist_button" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('hide_assist_button')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">Assist 단추 숨기기</span>
+              </button>
+              <p class="settings-toggle-desc">E 바로 아래에 붙는 반구 단추(<b>A</b>)를 감춥니다. 숨겨도 <b>Ctrl+O</b> 로는 그대로 열립니다.</p>
+            </div>
+            <div class="settings-toggle-row">
+              <button type="button" class="opt-toggle settings-toggle" id="optShowComfyServerConsole"
+                      data-option="show_comfyui_server_console" data-checked="false" aria-pressed="false"
+                      onclick="toggleOptionButton('show_comfyui_server_console')">
+                <span class="opt-box" aria-hidden="true"></span>
+                <span class="opt-label">ComfyUI 서버 출력 보기</span>
+              </button>
+              <p class="settings-toggle-desc">외부 ComfyUI(API 모드)로 생성하는 동안 결과 이미지 아래쪽에 ComfyUI 서버의 터미널 출력을 띄웁니다. 성공하면 잠시 뒤 닫히고, 실패하면 원인을 볼 수 있게 열어 둡니다. <span class="settings-toggle-note">결과 이미지 일부를 가리므로 기본은 꺼져 있습니다.</span></p>
             </div>
           </div>
           <div class="settings-empty">
@@ -1335,9 +1635,6 @@
 </div>
 
 </main>
-
-<!-- Viewer lightbox / popup overlay -->
-<div class="viewer-lightbox" id="viewerLightbox" onclick="onLightboxClick(event)"></div>
 
 <section class="translator-popup" id="translatorPopup" aria-label="Translate" hidden>
   <header class="translator-popup-head">
@@ -1378,6 +1675,16 @@ function openInSystemBrowser() {
   popup?.focus?.();
 }
 </script>
-<script src="app.js?v=20261120-mem"></script>
+<!-- 모바일 리모트 메뉴(사용자 지정 2026-11-06). 항목은 휴대폰용 화면을 연다 - Characters 는 기존 창 그대로,
+     나머지는 간소판을 새로 만든다(만들기 전까지는 알림만). -->
+<div class="mobile-remote-backdrop" id="mobileRemoteBackdrop" hidden onclick="closeMobileRemote()"></div>
+<div class="mobile-remote-sheet" id="mobileRemoteSheet" role="dialog" aria-label="리모트" hidden>
+  <div class="mobile-remote-head"><span>리모트</span>
+    <button type="button" class="mobile-remote-close" aria-label="닫기" onclick="closeMobileRemote()">&#10005;</button></div>
+  <button type="button" class="mobile-remote-item" data-mobile-remote="characters"><span class="mobile-remote-icon" aria-hidden="true">&#128100;</span>Characters</button>
+  <button type="button" class="mobile-remote-item" data-mobile-remote="artists" data-label="Artists"><span class="mobile-remote-icon" aria-hidden="true">&#127912;</span>Artists</button>
+  <button type="button" class="mobile-remote-item is-pending" hidden data-mobile-remote="metadata" data-label="Metadata"><span class="mobile-remote-icon" aria-hidden="true">&#128221;</span>Metadata<span class="mobile-remote-note">준비 중</span></button>
+</div>
+<script src="app.js?v=20261129-merge"></script>
 </body>
 </html>

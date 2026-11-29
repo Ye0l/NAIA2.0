@@ -14,6 +14,7 @@ export function createSetupController({
   const setupDialog = byId('setupDialog');
   const setupCloseBtn = byId('setupClose');
   const setupReprobeBtn = byId('setupReprobe');
+  const setupNoApiBtn = byId('setupNoApi');
   const setupSubTitle = document.querySelector('.setup-sub');
   const setupSubDefault = setupSubTitle ? setupSubTitle.textContent : '';
   const setupNavDots = { NAI: byId('setupDotNai'), WEBUI: byId('setupDotWebui'), COMFYUI: byId('setupDotComfyui') };
@@ -34,6 +35,10 @@ export function createSetupController({
   let runtimeSetupForced = false;
   let runtimeSetupReason = '';
   let apiStatusLast = null;
+  let noApiPending = false;
+  const isNoApiMode = () => !!apiStatusLast?.no_api_mode;
+  const isApiSetupPending = () => !!apiStatusLast?.api_setup_pending;
+  const accessRevision = () => Number(apiStatusLast?.api_access_revision || 0);
   let initialProbeDone = false;
   let probeCompleted = false;
   let pendingForcedClose = false;
@@ -56,14 +61,31 @@ export function createSetupController({
 
   function resetInitialProbe() {
     initialProbeDone = false;
+    noApiPending = false;
+    // Revisions are process-local, and a reconnect can target a restarted backend.
+    apiStatusLast = null;
   }
 
   function isModeConnected(mode) {
+    // 원격 기기(setup_gate 밖 - LAN · 터널)는 연결 확인(probe)을 보낼 수 없다. 그 기기에서는 서버의 모드 전환 검사
+    // (`_handle_set_mode`: 저장된 연결 정보 · 관리형 ANIMA 준비)와 같은 기준으로 본다 - 안 그러면 원격에서는
+    // 모드 셀렉트가 통째로 잠긴다(09-27 실측, 사용자 지정: 원격 전환 허용).
+    if (!canProbe()) return isRemoteSwitchable(mode);
     return probeState && probeState[mode] === 'ok';
   }
 
+  function canProbe() {
+    return setupAllowed && !isNoApiMode();
+  }
+
+  function isRemoteSwitchable(mode) {
+    if (isNoApiMode()) return false;
+    if (mode === 'COMFYUI' && isComfyManaged()) return (apiStatusLast || {}).anima_ready === true;
+    return isModeConfigured(mode);
+  }
+
   function hasConnectedMode() {
-    return Object.values(probeState).some(state => state === 'ok');
+    return ['NAI', 'WEBUI', 'COMFYUI'].some(isModeConnected);
   }
 
   function isProbePending() {
@@ -75,7 +97,7 @@ export function createSetupController({
   }
 
   function setRuntimeSetupForced(forced, reason = '') {
-    runtimeSetupForced = !!forced;
+    runtimeSetupForced = !isNoApiMode() && !!forced;
     runtimeSetupReason = reason || '';
     refreshSetupGateDisplay();
   }
@@ -85,7 +107,7 @@ export function createSetupController({
   }
 
   function hasConfiguredMode() {
-    return ['NAI', 'WEBUI', 'COMFYUI'].some(isModeConfigured);
+    return ['NAI', 'WEBUI', 'COMFYUI'].some(isProbeTarget);
   }
 
   function scheduleForcedReprobe() {
@@ -124,7 +146,38 @@ export function createSetupController({
     return false;
   }
 
+  // 관리형 ANIMA 엔진을 고르면 COMFYUI 자리는 외부 URL 없이도 잴 대상이다 - 백엔드 probe 가 URL 대신
+  // 설치 준비를 본다(계약 §9.5). URL 만 보면 ANIMA 만 설치한 PC 에서 COMFYUI 연결이 매번 지워진다.
+  // 지우기 단추(isModeConfigured)는 그대로 저장된 URL 기준이다.
+  function isComfyManaged() {
+    return (apiStatusLast || {}).comfyui_engine === 'managed';
+  }
+
+  function isProbeTarget(mode) {
+    return (mode === 'COMFYUI' && isComfyManaged()) || isModeConfigured(mode);
+  }
+
+  // 엔진을 바꾼 직후(관리형 ANIMA <-> 외부 ComfyUI) - 서버의 api_status 는 다음 메시지에야 온다.
+  // 이 탭이 아는 엔진을 바로 고치고 COMFYUI 자리의 연결을 새 엔진 기준으로 둔다: 관리형은 서버가 준비를
+  // 확인하고 받아 줬으니(/select 가 409 가 아니면) 연결됨, 외부는 부르는 쪽이 다시 잰다(probe).
+  function noteComfyEngine(engine, { animaReady } = {}) {
+    if (!apiStatusLast) return;
+    apiStatusLast = { ...apiStatusLast, comfyui_engine: engine === 'managed' ? 'managed' : 'external' };
+    if (animaReady !== undefined) apiStatusLast.anima_ready = !!animaReady;
+    if (engine === 'managed') probeState.COMFYUI = apiStatusLast.anima_ready ? 'ok' : 'err';
+    refreshDotsFromProbe();
+  }
+
+  // 연결된 백엔드가 있으면 NO API 모드를 고를 까닭이 없다 - 단추를 숨긴다. 확인(probe) 중에도 숨겨
+  // 켜자마자 잠깐 보였다 사라지지 않게 한다. 연결이 하나도 없다고 나오면 다시 보인다.
+  function refreshNoApiButton() {
+    if (!setupNoApiBtn) return;
+    setupNoApiBtn.disabled = !setupAllowed || noApiPending;
+    setupNoApiBtn.classList.toggle('hidden', !isNoApiMode() && (hasConnectedMode() || isProbePending()));
+  }
+
   function refreshClearButtons() {
+    refreshNoApiButton();
     Object.keys(setupClearBtns).forEach(mode => {
       const button = setupClearBtns[mode];
       if (!button) return;
@@ -136,7 +189,7 @@ export function createSetupController({
   }
 
   function refreshSetupGateDisplay() {
-    setupForced = serverSetupForced || runtimeSetupForced;
+    setupForced = !isNoApiMode() && (serverSetupForced || runtimeSetupForced);
     setupDialog.classList.toggle('blocked', !setupAllowed);
     if (setupForced) {
       setupCloseBtn.classList.add('hidden');
@@ -172,6 +225,10 @@ export function createSetupController({
   }
 
   function openApiPopup() {
+    if (isNoApiMode()) {
+      if (!setupGateCheck()) return;
+      getWs().send(JSON.stringify({ type: 'open_api_setup' }));
+    }
     setupOverlay.classList.add('open');
     if (apiStatusLast) applySetupGate(apiStatusLast);
     const ws = getWs();
@@ -180,11 +237,11 @@ export function createSetupController({
     }
   }
 
-  function probeApi() {
+  function probeApi(explicit = false) {
     // setup_gate 차단 클라이언트(비로컬/Cloudflared 활성)는 probe_api 가 setup_blocked 로
     // 거절된다. 모든 호출 경로(재연결 초기 프로브·자동 재시도·수동 버튼)를 여기서 일괄 차단해
     // 마지막으로 알려진 연결 상태(probeState)를 파괴하지 않는다.
-    if (!setupAllowed) return;
+    if (!setupAllowed || isNoApiMode()) return;
     const ws = getWs();
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     // 게이트가 전송 후 서버측에서 뒤집히는 레이스(예: 프로브 비행 중 Cloudflared 활성화) 대비:
@@ -194,12 +251,13 @@ export function createSetupController({
     const last = apiStatusLast || {};
     probeState.NAI = last.nai_configured ? 'probing' : null;
     probeState.WEBUI = (last.webui_url && last.webui_url.length) ? 'probing' : null;
-    probeState.COMFYUI = (last.comfyui_url && last.comfyui_url.length) ? 'probing' : null;
+    probeState.COMFYUI = isProbeTarget('COMFYUI') ? 'probing' : null;
     refreshDotsFromProbe();
-    ws.send(JSON.stringify({ type: 'probe_api' }));
+    ws.send(JSON.stringify({ type: 'probe_api', explicit }));
   }
 
   function onProbeResult(message) {
+    if (isNoApiMode() || Number(message.api_access_revision || 0) < accessRevision()) return;
     probeSnapshot = null;
     probeCompleted = true;
     const results = message.results || {};
@@ -221,7 +279,9 @@ export function createSetupController({
     Object.keys(setupNavDots).forEach(mode => {
       const element = setupNavDots[mode];
       if (!element) return;
-      const state = probeState[mode];
+      // 03 COMFYUI 점은 외부 서버의 것이다 - 관리형을 쓰는 동안 COMFYUI 결과는 관리형 엔진을 잰 것이라
+      // 여기 칠하지 않는다(04 ANIMA 의 점은 animaSetupPanel 이 칠한다).
+      const state = mode === 'COMFYUI' && isComfyManaged() ? null : probeState[mode];
       let className = 'setup-nav-dot';
       if (state === 'ok') className += ' ok';
       else if (state === 'err') className += ' err';
@@ -229,6 +289,7 @@ export function createSetupController({
       element.className = className;
     });
     if (setupReprobeBtn) setupReprobeBtn.disabled = isProbePending();
+    refreshNoApiButton();
     updateModeSelectAvailability();
   }
 
@@ -244,8 +305,23 @@ export function createSetupController({
       return;
     }
     if (isProbePending()) return;
-    probeApi();
+    probeApi(true);
   }
+
+  function enterNoApiMode() {
+    if (noApiPending || !setupGateCheck()) return;
+    noApiPending = true;
+    refreshClearButtons();
+    getWs().send(JSON.stringify({ type: 'enter_no_api' }));
+  }
+
+  function onNoApiResult(message) {
+    noApiPending = false;
+    refreshClearButtons();
+    if (!message.success) showToast(message.message || 'NO API 모드를 시작하지 못했습니다.', 'error');
+    else if (message.no_api_mode) showToast('NO API 모드 — NAI 참조 도구를 사용할 수 있습니다.', 'success');
+  }
+  if (setupNoApiBtn) setupNoApiBtn.addEventListener('click', enterNoApiMode);
 
   function closeApiPopup() {
     if (setupForced) {
@@ -401,6 +477,7 @@ export function createSetupController({
   function onVerifyResult(message) {
     const mode = message.mode;
     setSetupLoading(mode, false);
+    if (Number(message.api_access_revision || 0) < accessRevision()) return;
     setSetupResult(mode, message.message, message.message_type);
     if (message.success && setupForced) {
       // 강제 설정 모달에서 인증 성공 → 게이트가 풀리는 순간 자동 닫기
@@ -414,6 +491,8 @@ export function createSetupController({
   }
 
   function onSetupBlocked(message) {
+    noApiPending = false;
+    refreshClearButtons();
     if (message.command === 'probe_api') {
       // 프로브가 게이트에 거절됨(probe_result 없음): 'probing' 을 방치하면 isProbePending 이
       // 영구 true 가 되어 재확인 버튼/모드 셀렉터가 잠긴다. 프로브 직전 스냅샷으로 복원해
@@ -454,7 +533,30 @@ export function createSetupController({
   }
 
   function updateApiStatus(message) {
+    if (Number(message.api_access_revision || 0) < accessRevision()) return;
+    const wasBlocked = isNoApiMode() || isApiSetupPending();
     apiStatusLast = message;
+    if (wasBlocked && !message.no_api_mode && !message.api_setup_pending && message.active_mode in probeState) {
+      // This transition is emitted only after explicit server-side verification.
+      // Other tabs did not receive the initiating tab's verify_result.
+      probeState[message.active_mode] = 'ok';
+      probeCompleted = true;
+    }
+    if (message.no_api_mode || (wasBlocked && !message.api_setup_pending)) {
+      runtimeSetupForced = false;
+      pendingForcedClose = true;
+      if (message.no_api_mode) {
+        probeSnapshot = null;
+        Object.keys(probeState).forEach(mode => { probeState[mode] = null; });
+        probeCompleted = false;
+        setupOverlay.classList.remove('open');
+      }
+    }
+    if (setupLauncherBtn) {
+      setupLauncherBtn.textContent = message.no_api_mode ? 'NO API' : 'API';
+      setupLauncherBtn.title = message.no_api_mode ? 'NO API 참조 모드 — API 설정을 열면 해제됩니다' : 'API 설정';
+    }
+    if (modeApiCombo) modeApiCombo.classList.toggle('reference-only', !!message.no_api_mode);
     const lastVerified = message.last_verified || {};
     const maxSub = 18;
     const trunc = value => (value && value.length > maxSub) ? (value.slice(0, maxSub) + '\u2026') : value;
@@ -480,7 +582,7 @@ export function createSetupController({
       probeState.WEBUI = null;
       refreshDotsFromProbe();
     }
-    if (!hasComfy && probeState.COMFYUI !== null) {
+    if (!isProbeTarget('COMFYUI') && probeState.COMFYUI !== null) {
       probeState.COMFYUI = null;
       refreshDotsFromProbe();
     }
@@ -517,6 +619,7 @@ export function createSetupController({
     }
 
     applySetupGate(message);
+    updateModeSelectAvailability();
     renderCloudflaredControls(message);
 
     const ws = getWs();
@@ -529,9 +632,14 @@ export function createSetupController({
   updateModeSelectAvailability();
 
   return {
+    isNoApiMode,
+    isApiSetupPending,
+    onNoApiResult,
     getApiStatus,
+    noteComfyEngine,
     resetInitialProbe,
     isModeConnected,
+    canProbe,
     hasConnectedMode,
     isProbePending,
     hasProbeCompleted,

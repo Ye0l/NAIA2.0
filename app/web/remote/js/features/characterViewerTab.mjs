@@ -5,6 +5,7 @@ export function createCharacterViewerController({
   showToast,
   negEdit,
   getGenerationMode = () => 'NAI',
+  onOptionsSaved = () => {},       // (options) => void   Character 생성 설정 창을 맞춘다(app.js)
 }) {
   const groupSearchEl = document.getElementById('characterViewerGroupSearch');
   const groupListEl = document.getElementById('characterViewerGroupList');
@@ -16,6 +17,9 @@ export function createCharacterViewerController({
   const statusEl = document.getElementById('characterViewerStatus');
   const gridEl = document.getElementById('characterViewerGrid');
   const thumbFirstEl = document.getElementById('characterViewerThumbFirst');
+  // 도감 즐겨찾기(사용자 요청 2026-09-03). ⚠️ 저장소는 백엔드 한 곳이라 캐릭터 모듈의
+  // 검색 탭과 **같은 목록**이다 - 여기서 켠 별이 저쪽에도 그대로 보인다.
+  const favOnlyEl = document.getElementById('characterViewerFavOnly');
   const prevBtn = document.getElementById('characterViewerPrevBtn');
   const nextBtn = document.getElementById('characterViewerNextBtn');
   const pageLabel = document.getElementById('characterViewerPageLabel');
@@ -142,11 +146,13 @@ export function createCharacterViewerController({
     const raw = String(value || '').trim();
     if (!raw) return '';
     const parts = raw.split(',').map(part => part.trim()).filter(Boolean);
+    // 머리말은 서버가 사전 성별로 고른다(girl / boy / other - 2026-10-21). 이미 있으면 그대로 둔다.
+    const HEADS = ['girl', '1girl', 'boy', '1boy', 'other', '1other'];
     if (currentGenerationMode() === 'NAI') {
       const head = String(parts[0] || '').toLowerCase();
-      return (head === 'girl' || head === '1girl') ? parts.join(', ') : `girl, ${parts.join(', ')}`;
+      return HEADS.includes(head) ? parts.join(', ') : `girl, ${parts.join(', ')}`;
     }
-    while (parts.length && ['girl', '1girl'].includes(String(parts[0]).toLowerCase())) {
+    while (parts.length && HEADS.includes(String(parts[0]).toLowerCase())) {
       parts.shift();
     }
     return parts.join(', ');
@@ -326,11 +332,19 @@ export function createCharacterViewerController({
       const activeClass = selected && selected.group === item.group && selected.character === item.character ? ' active' : '';
       const thumbClass = item.has_thumbnail ? ' has-thumb' : ' no-thumb';
       const index = Number(item.index || 0);
+      // 별은 카드 안에 있지만 **카드와 다른 일**을 한다. 카드가 이미 button 이라
+      // button 을 겹쳐 넣을 수 없어 span 으로 두고, 클릭에서 카드보다 먼저 잡는다.
+      const star = `<span class="character-viewer-card-star${item.favorite ? ' is-on' : ''}"
+        role="button" tabindex="-1" data-favorite-toggle="1"
+        data-fav-group="${html(item.group)}" data-fav-character="${html(item.character)}"
+        title="${item.favorite ? '즐겨찾기에서 뺍니다' : '즐겨찾기에 넣습니다'}"
+        >${item.favorite ? '★' : '☆'}</span>`;
       return `
         <button type="button" class="character-viewer-card${activeClass}${thumbClass}" data-group="${html(item.group)}" data-character="${html(item.character)}" data-index="${index}" title="${html(item.character)} · ${html(item.group)} · ${formatCount(item.count)}">
           <div class="character-viewer-card-image">
             ${thumbnailMarkup(item)}
             <span class="character-viewer-card-group">[${html(item.group)}]</span>
+            ${star}
           </div>
           <div class="character-viewer-card-name">${html(item.character)}</div>
         </button>
@@ -344,6 +358,45 @@ export function createCharacterViewerController({
     else gridEl.scrollTop = 0;
   }
 
+  /**
+   * 도감 즐겨찾기를 켜고 끈다. 저장소는 백엔드 한 곳이라 캐릭터 모듈 검색 탭과 같다.
+   *
+   * ⚠️ 응답으로 화면을 고친다 - 먼저 뒤집어 두면 거절당했을 때 별만 켜진 채 남는다.
+   * ⚠️ [★ 즐겨찾기] 로 걸러 보는 중에 별을 끄면 그 카드는 빠져야 하므로 다시 부른다.
+   *    아니면 손에 든 두 목록(`allItems` · 지금 페이지)만 고쳐 스크롤을 지킨다.
+   */
+  async function toggleFavorite(group, character) {
+    if (!group || !character) return;
+    const findIn = list => (Array.isArray(list) ? list : []).find(
+      row => row.group === group && row.character === character);
+    const known = findIn(allItems);
+    const next = !(known ? known.favorite : false);
+    try {
+      const res = await fetch('/api/character-viewer/favorite', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({group, character, favorite: next}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Favorite failed');
+      if (favOnlyEl?.checked && !data.favorite) {
+        await loadPage(currentPage, {includeAll: true, skipAutoSelect: true});
+        return;
+      }
+      if (known) known.favorite = !!data.favorite;
+      const cards = gridEl ? gridEl.querySelectorAll('[data-favorite-toggle]') : [];
+      cards.forEach(node => {
+        if (node.dataset.favGroup !== group || node.dataset.favCharacter !== character) return;
+        node.classList.toggle('is-on', !!data.favorite);
+        node.textContent = data.favorite ? '★' : '☆';
+        node.title = data.favorite ? '즐겨찾기에서 뺍니다' : '즐겨찾기에 넣습니다';
+      });
+      setStatus(`${formatCount(currentTotal)} characters · ★ ${formatCount(data.favorite_count || 0)}`, 'ok');
+    } catch (error) {
+      setStatus(String(error.message || error), 'error');
+    }
+  }
+
   async function loadPage(page = 0, options = {}) {
     const requestId = ++listRequestId;
     const query = String(searchEl?.value || '').trim();
@@ -355,6 +408,7 @@ export function createCharacterViewerController({
       per_page: String(PAGE_SIZE),
       thumb_first: String(Boolean(thumbFirstEl?.checked)),
       include_all: String(includeAll),
+      favorites_only: String(Boolean(favOnlyEl?.checked)),
     });
     setStatus('Loading characters...', 'busy');
     try {
@@ -612,6 +666,7 @@ export function createCharacterViewerController({
     try {
       const saved = await postJson('/api/character-viewer/options', currentOptions());
       state = {...(state || {}), options: saved};
+      try { onOptionsSaved(saved); } catch (_) {}
       return saved;
     } catch (error) {
       console.error('Character options save failed', error);
@@ -1040,6 +1095,8 @@ export function createCharacterViewerController({
   function handleResultMeta(meta) {
     if (!meta || !meta.character_viewer_request) return false;
     const requestId = String(meta.character_viewer_request_id || '');
+    // 캐릭터 퀵 패널 Find [생성] 의 결과는 이 탭 것이 아니다 - 미리보기 · 연속 생성 예약을 가로채지 않는다(Codex 리뷰).
+    if (requestId.startsWith('character-quick-') && requestId !== pendingResultRequestId) return false;
     if (pendingResultRequestId && requestId && requestId !== pendingResultRequestId) return false;
     if (!pendingResultRequestId && requestId) pendingResultRequestId = requestId;
     pendingResultMeta = meta;
@@ -1202,6 +1259,11 @@ export function createCharacterViewerController({
       scheduleSaveOptions();
       loadPage(0, {anchor: 'top', includeAll: true, resetList: true});
     });
+    // ⚠️ 이 체크는 **옵션으로 저장하지 않는다.** 즐겨찾기만 보는 것은 지금의 시선이지
+    //    설정이 아니다 - 저장하면 다음에 탭을 열었을 때 도감이 텅 빈 것처럼 보인다.
+    favOnlyEl?.addEventListener('change', () => {
+      loadPage(0, {anchor: 'top', includeAll: true, resetList: true});
+    });
     gridEl?.addEventListener('wheel', onGridWheel, {passive: false});
     listEl?.addEventListener('scroll', scheduleListRender, {passive: true});
     listEl?.addEventListener('click', event => {
@@ -1214,6 +1276,14 @@ export function createCharacterViewerController({
       );
     });
     gridEl?.addEventListener('click', event => {
+      // ⚠️ 별을 **카드보다 먼저** 본다. 별이 카드 안에 있어서 순서를 뒤집으면 별을
+      //    눌러도 카드가 먼저 걸려 상세만 열린다.
+      const star = event.target.closest('[data-favorite-toggle]');
+      if (star && gridEl.contains(star)) {
+        event.preventDefault();
+        void toggleFavorite(star.dataset.favGroup || '', star.dataset.favCharacter || '');
+        return;
+      }
       const item = event.target.closest('[data-group][data-character]');
       if (!item || !gridEl.contains(item)) return;
       selectCharacter(item.dataset.group || '', item.dataset.character || '', '', {openDetail: true});
@@ -1268,11 +1338,17 @@ export function createCharacterViewerController({
     resultCloseBtn?.addEventListener('click', closeResultPreview);
   }
 
+  // 캐릭터 퀵 패널에서 숨김을 바꿨다 - 들고 있는 목록은 낡았다. 다음에 열 때 다시 읽는다.
+  // ⚠️ 읽는 중에 바뀌었으면 그 읽기가 끝나도 '읽음' 으로 치지 않는다 - 숨기기 전의 줄을 들고 있다(Codex 리뷰).
+  let hiddenEpoch = 0;
+  window.addEventListener('naia:character-hidden-changed', () => { hiddenEpoch += 1; loaded = false; });
+
   async function load(options = {}) {
     if (loaded && !options.force) {
       applyResultPreviewVisibility();
       return;
     }
+    const epoch = hiddenEpoch;
     try {
       state = await getJson('/api/character-viewer/state');
       applyOptions(state.options || {});
@@ -1283,7 +1359,7 @@ export function createCharacterViewerController({
       }
       await loadGroups();
       await loadPage(currentPage, {anchor: 'top', includeAll: true, resetList: true});
-      loaded = true;
+      loaded = epoch === hiddenEpoch;
     } catch (error) {
       console.error('Character Viewer load failed', error);
       setStatus(error.message || 'Character Viewer load failed', 'error');
@@ -1304,6 +1380,23 @@ export function createCharacterViewerController({
     load,
     reload: () => load({force: true}),
     setActive,
+    /** 밖(캐릭터 퀵 패널 Find 의 생성 설정)에서 그 캐릭터의 상세(Prefix · Postfix 편집)를 연다. */
+    openCharacter: (group, character) => selectCharacter(group, character, '', {openDetail: true}),
+    /** Character 생성 설정 창에서 저장됐다 - 이 탭의 Prefix · Postfix 칸을 맞춘다(치는 중인 칸은 그대로).
+     *  안 맞추면 이 칸에 남은 옛 글이 다음 옵션 저장(체크 하나만 바꿔도 칸 전체를 보낸다) 때 새 글을 덮는다. */
+    syncOptions(options = {}) {
+      if (!options || typeof options !== 'object') return;
+      state = {...(state || {}), options: {...((state && state.options) || {}), ...options}};
+      if (prefixEl && 'prefix' in options && document.activeElement !== prefixEl) prefixEl.value = String(options.prefix || '');
+      if (postfixEl && 'postfix' in options && document.activeElement !== postfixEl) postfixEl.value = String(options.postfix || '');
+      // 옵션 체크도(생성 설정 창으로 옮긴 것 - 2026-10-22). 안 맞추면 이 탭의 옛 체크가 다음 저장 때 창의 새 값을 덮는다.
+      if (autoCopyrightEl && 'auto_copyright' in options) autoCopyrightEl.checked = !!options.auto_copyright;
+      if (autoCharacteristicsEl && 'auto_characteristics' in options) autoCharacteristicsEl.checked = !!options.auto_characteristics;
+      if (hideNameEl && 'hide_charname' in options) hideNameEl.checked = !!options.hide_charname;
+      if (noSaveEl && 'no_save' in options) noSaveEl.checked = !!options.no_save;
+      if (cosplayEl && 'cosplay_enabled' in options) cosplayEl.checked = !!options.cosplay_enabled;
+      if (cosplayNameEl && 'cosplay_name' in options && document.activeElement !== cosplayNameEl) cosplayNameEl.value = String(options.cosplay_name || '');
+    },
     handleResultMeta,
     handleResultBlob,
     handleGenerationError,

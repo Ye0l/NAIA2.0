@@ -1,12 +1,16 @@
 const ACTION_METADATA = 'show_metadata';
 const ACTION_SHOW_PAYLOAD = 'show_payload';     // 우측 팝업: 풀 페이로드를 읽기좋은 HTML로
 const ACTION_SHOW_WILDCARDS = 'show_wildcards';  // 우측 팝업: 블록별 적용 와일드카드(없으면 숨김)
+// 이 그림에 실은 레퍼런스(CR 모듈 칸 · ref: 호출) - 기록이 없는 그림(바깥 · 디스크 전용)은 숨긴다(사용자 2026-11-25)
+const ACTION_SHOW_REFERENCES = 'show_references';
 const ACTION_PASTE_IMAGE = 'paste_image';
 const ACTION_IMAGE_ACTION = 'image_action';
 const ACTION_LOAD_PROMPT = 'load_prompt';
 const ACTION_REROLL_PROMPT = 'reroll_prompt';
 const ACTION_QUEUE_RESULT = 'queue_result';
 const ACTION_RESTORE_PARAMS = 'restore_params';
+// '불러오기' 묶음(11-23) - 그림의 모드가 지금 모드와 같을 때만. app.js 의 `onLoadFromImage(context, kind)`.
+const ACTION_LOAD_FROM = 'load_from_image';
 const ACTION_OPEN_LOCATION = 'open_location';
 const ACTION_SAVE_IMAGE = 'save_image';
 const ACTION_COPY_IMAGE = 'copy_image';
@@ -22,6 +26,11 @@ const ACTION_DIRECTOR = 'nai_director_tool'; // NAI Director Tools (제거 가�
 const ACTION_SET_CHAR_REF = 'set_character_reference'; // 결과 이미지를 Character Reference 창에 할당
 const ACTION_SET_VIBE = 'set_vibe_transfer';           // 결과 이미지를 Vibe Transfer 창에 할당
 const ACTION_SAVE_CHAR_ASSET = 'save_character_asset'; // 결과 이미지를 캐릭터 에셋 라이브러리에 저장
+// 이 그림으로 스냅샷을 담는다. 바로 담지 않고 **저장 창**(snapshotSaveWindow)을 거친다 - 카테고리와 담을
+// 항목을 거기서 정한다(사용자 지정 2026-10-04). app.js 가 `onSaveSnapshot` 으로 그 창을 연다.
+const ACTION_SAVE_SNAPSHOT = 'save_snapshot';
+// 이 그림을 지금 PE 프리셋의 썸네일로 올린다(사용자 지시 2026-10-23 - [NAI] 스냅샷 저장 바로 위). app.js 의 `onSetPresetThumbnail`.
+const ACTION_SET_PRESET_THUMB = 'set_preset_thumbnail';
 
 const DEFAULT_CAPABILITIES = {
   load_prompt: false,
@@ -30,6 +39,7 @@ const DEFAULT_CAPABILITIES = {
   restore_params: false,
   metadata: false,
   has_wildcards: false,
+  has_references: false,
   paste_image: true,
   image_action: false,
   open_file: false,
@@ -72,9 +82,24 @@ const DELETE_SETTINGS_MENU_ITEM = {
   ],
 };
 
+// 그림에서 불러오기 - 옛 '프롬프트 불러오기' · '생성 설정 복원' 을 한 묶음으로(사용자 지정 11-23).
+// 프롬프트는 네거티브와 함께 들어간다(메타데이터 뷰어 단추와 같은 길). 다른 모드 · 모드 불명 그림은 막는다 -
+// 메뉴를 열 때 `getLoadState` 로 미리 보고, 막혔으면 묶음 안 첫 줄에 까닭을 적는다.
+const LOAD_FROM_IMAGE_MENU_ITEM = {
+  label: '불러오기',
+  loadGroup: true,
+  children: [
+    {label: '프롬프트 · 네거티브', action: ACTION_LOAD_FROM, loadKind: 'prompt', capability: 'load_prompt'},
+    {label: '생성 설정', action: ACTION_LOAD_FROM, loadKind: 'settings', capability: 'restore_params'},
+    {label: '캐릭터', action: ACTION_LOAD_FROM, loadKind: 'characters', capability: 'metadata', modes: ['NAI']},
+    {label: '캐릭터 + 설정', action: ACTION_LOAD_FROM, loadKind: 'char_settings', capability: 'metadata', modes: ['NAI']},
+    {label: 'Vibe 복원', action: ACTION_LOAD_FROM, loadKind: 'vibe', capability: 'metadata', modes: ['NAI']},
+  ],
+};
+
 const MAIN_IMAGE_MENU = [
   ...MAIN_IMAGE_ACTIONS,
-  {label: '프롬프트 불러오기', action: ACTION_LOAD_PROMPT, capability: 'load_prompt'},
+  LOAD_FROM_IMAGE_MENU_ITEM,
   {label: '프롬프트 다시개봉', action: ACTION_REROLL_PROMPT, capability: 'reroll'},
   {label: 'WEBUI Enhance', action: ACTION_WEBUI_ENHANCE, capability: 'enhance', modes: ['WEBUI']},
   {type: 'separator'},
@@ -97,7 +122,6 @@ const MAIN_IMAGE_MENU = [
     ],
   },
   {type: 'separator'},
-  {label: '생성 설정 복원', action: ACTION_RESTORE_PARAMS, capability: 'restore_params'},
   {
     label: '메타데이터',
     capability: 'metadata',
@@ -108,6 +132,7 @@ const MAIN_IMAGE_MENU = [
   },
   {label: 'Payload 확인', action: ACTION_SHOW_PAYLOAD, capability: 'metadata'},
   {label: '와일드카드', action: ACTION_SHOW_WILDCARDS, capability: 'has_wildcards', hideWhenDisabled: true},
+  {label: '레퍼런스 정보', action: ACTION_SHOW_REFERENCES, capability: 'has_references', hideWhenDisabled: true},
   {type: 'separator'},
   {
     label: 'NAI 도구',
@@ -126,6 +151,8 @@ const MAIN_IMAGE_MENU = [
     ],
   },
   {type: 'separator'},
+  {label: '프리셋 썸네일로 등록', action: ACTION_SET_PRESET_THUMB},
+  {label: '[NAI] 스냅샷 저장', action: ACTION_SAVE_SNAPSHOT},
   {label: '리모트에 이벤트 저장'},
   {type: 'separator'},
   {label: 'Grok 변형 (I2I)', action: ACTION_GROK_I2I, grokGated: true},
@@ -137,7 +164,7 @@ const MAIN_IMAGE_MENU = [
 
 const THUMBNAIL_MENU = [
   ...THUMBNAIL_IMAGE_ACTIONS,
-  {label: '프롬프트 불러오기', action: ACTION_LOAD_PROMPT, capability: 'load_prompt'},
+  LOAD_FROM_IMAGE_MENU_ITEM,
   {label: '프롬프트 다시개봉', action: ACTION_REROLL_PROMPT, capability: 'reroll'},
   {label: 'WEBUI Enhance', action: ACTION_WEBUI_ENHANCE, capability: 'enhance', modes: ['WEBUI']},
   {type: 'separator'},
@@ -160,7 +187,6 @@ const THUMBNAIL_MENU = [
     ],
   },
   {type: 'separator'},
-  {label: '생성 설정 복원', action: ACTION_RESTORE_PARAMS, capability: 'restore_params'},
   {
     label: '메타데이터',
     capability: 'metadata',
@@ -171,6 +197,7 @@ const THUMBNAIL_MENU = [
   },
   {label: 'Payload 확인', action: ACTION_SHOW_PAYLOAD, capability: 'metadata'},
   {label: '와일드카드', action: ACTION_SHOW_WILDCARDS, capability: 'has_wildcards', hideWhenDisabled: true},
+  {label: '레퍼런스 정보', action: ACTION_SHOW_REFERENCES, capability: 'has_references', hideWhenDisabled: true},
   {
     label: 'NAI 도구',
     modes: ['NAI'],
@@ -184,6 +211,8 @@ const THUMBNAIL_MENU = [
     ],
   },
   {type: 'separator'},
+  {label: '프리셋 썸네일로 등록', action: ACTION_SET_PRESET_THUMB},
+  {label: '[NAI] 스냅샷 저장', action: ACTION_SAVE_SNAPSHOT},
   {label: '리모트에 이벤트 저장'},
   {type: 'separator'},
   {label: 'Grok 변형 (I2I)', action: ACTION_GROK_I2I, grokGated: true},
@@ -248,6 +277,9 @@ export function createResultContextMenu({
   onRerollPrompt = null,
   onQueueResult = null,
   onRestoreSettings = null,
+  onLoadFromImage = null,
+  // (context) => Promise<{block, has}> - 메뉴를 열 때 그림의 모드 문을 미리 본다. 없으면 누를 때만 본다.
+  getLoadState = null,
   onOpenLocation = null,
   onSaveImage = null,
   onCopyImage = null,
@@ -260,7 +292,11 @@ export function createResultContextMenu({
   onSetCharacterReference = null,
   onSetVibeTransfer = null,
   onSaveCharacterAsset = null,
+  onSaveSnapshot = null,
+  onSetPresetThumbnail = null,
   onDelete = null,
+  // (generationParams, context) => void - 히스토리 '레퍼런스 정보' 창(refHistoryWindow)
+  onShowReferences = null,
   getWildcardFreezeState = () => ({}),
   setWildcardFreezeState = null,
   onToggleWildcardFreeze = null,
@@ -276,6 +312,8 @@ export function createResultContextMenu({
   let sidePopup = null;
   let popupWildcardFreezeState = null;
   let menuVersion = 0;
+  // 지금 열린 메뉴의 맥락 - 자산 정보와 불러오기 상태가 따로 늦게 와도 서로를 지우지 않게 한곳에 모은다.
+  let menuContext = null;
   const submenuCloseTimers = new WeakMap();
   const DELETE_MODE_KEY = 'naia_result_delete_mode';
   let deleteMode = readDeleteMode();
@@ -365,15 +403,19 @@ export function createResultContextMenu({
     return !item.modes || item.modes.includes(currentMode());
   }
 
-  function isItemEnabled(item, context) {
+  function isItemEnabled(item, context, opts = {}) {
     if (!itemModeAllowed(item)) return false;
     if (item.desktopImg2Img && !(typeof canUseDesktopImg2Img === 'function' && canUseDesktopImg2Img())) return false;
     // 모바일은 우측 탭 스트립이 없어 '탭에서 보기'가 무의미 — 항목 자체를 숨긴다.
     if (item.desktopTabOnly && !(typeof canUseTabView === 'function' && canUseTabView())) return false;
     if (item.alwaysEnabled) return true;
     if (item.requiresPath && !context?.path) return false;
+    // 막힌 '불러오기' 묶음도 열린다 - 그 안 첫 줄에 막힌 까닭을 보여야 한다.
+    if (item.loadGroup) {
+      return item.children.some(child => isItemEnabled(child, context, {ignoreBlock: true}));
+    }
     if (item.children) {
-      return item.children.some(child => isItemEnabled(child, context));
+      return item.children.some(child => isItemEnabled(child, context, opts));
     }
     if (item.capability && !hasCapability(context, item.capability)) return false;
     if (item.action === ACTION_LOAD_PROMPT) {
@@ -388,6 +430,13 @@ export function createResultContextMenu({
     if (item.action === ACTION_RESTORE_PARAMS) {
       return typeof onRestoreSettings === 'function';
     }
+    if (item.action === ACTION_LOAD_FROM) {
+      if (typeof onLoadFromImage !== 'function') return false;
+      const state = context?.loadState;
+      if (state?.block && !opts.ignoreBlock) return false;
+      if (state?.has && state.has[item.loadKind] === false) return false;
+      return true;
+    }
     if (item.action === ACTION_METADATA) {
       return hasCapability(context, 'metadata');
     }
@@ -399,6 +448,9 @@ export function createResultContextMenu({
     }
     if (item.action === ACTION_SHOW_WILDCARDS) {
       return hasCapability(context, 'has_wildcards');
+    }
+    if (item.action === ACTION_SHOW_REFERENCES) {
+      return typeof onShowReferences === 'function' && hasCapability(context, 'has_references');
     }
     if (item.action === ACTION_PASTE_IMAGE) {
       return hasCapability(context, 'paste_image');
@@ -445,6 +497,15 @@ export function createResultContextMenu({
     if (item.action === ACTION_SAVE_CHAR_ASSET) {
       return typeof onSaveCharacterAsset === 'function' && Boolean(context?.hasImage);
     }
+    if (item.action === ACTION_SET_PRESET_THUMB) {
+      // 랜덤 칸 · 스냅샷처럼 파일 프리셋이 아니면 app.js 가 알리고 거절한다 - 여기서는 그림만 본다.
+      return typeof onSetPresetThumbnail === 'function' && Boolean(context?.hasImage) && Boolean(context?.imageSrc || context?.path);
+    }
+    if (item.action === ACTION_SAVE_SNAPSHOT) {
+      // 다른 모드에서도 보이되 켜지는 것은 NAI 에서만이다(이름의 [NAI]). 붙여 넣은 입력 그림은 결과가 아니라 뺀다.
+      return typeof onSaveSnapshot === 'function' && currentMode() === 'NAI' && Boolean(context?.hasImage)
+        && (context.source === 'saved' || context.source === 'current');
+    }
     if (item.action === ACTION_DELETE_RESULT) {
       // capability 'delete'는 위에서 이미 검증됨 (백엔드 asset이 history item 존재 시 true).
       return typeof onDelete === 'function';
@@ -480,6 +541,8 @@ export function createResultContextMenu({
     const copyFormatAttr = item.copyFormat ? ` data-copy-format="${item.copyFormat}"` : '';
     const queuePositionAttr = item.queuePosition ? ` data-queue-position="${item.queuePosition}"` : '';
     const queueModeAttr = item.queueMode ? ` data-queue-mode="${item.queueMode}"` : '';
+    const loadKindAttr = item.loadKind ? ` data-load-kind="${item.loadKind}"` : '';
+    const loadBlock = item.loadGroup ? String(context?.loadState?.block || '') : '';
     const isDeleteModeItem = item.action === ACTION_SET_DELETE_MODE;
     const deleteModeAttr = isDeleteModeItem && item.deleteMode ? ` data-delete-mode="${item.deleteMode}"` : '';
     const deleteModeActive = isDeleteModeItem && item.deleteMode === deleteMode;
@@ -492,13 +555,18 @@ export function createResultContextMenu({
       ? `<span class="result-context-badge${badgeClass}">${escapeText(item.badge)}</span>`
       : '';
     const diskBadgeHtml = (item.action === ACTION_DELETE_RESULT && deleteMode === 'disk') ? DISK_BADGE_HTML : '';
+    // 막힌 '불러오기' = 묶음 첫 줄에 까닭(누를 수 없는 글) + 머리에 '막힘' 표.
+    const blockNoteHtml = loadBlock
+      ? `<div class="result-context-note" role="note" style="box-sizing:border-box;width:0;min-width:100%;padding:5px 10px;white-space:normal;overflow-wrap:anywhere;font-size:11px;line-height:1.4;color:#ff8a94">${escapeText(loadBlock)}</div>`
+      : '';
+    const blockBadgeHtml = loadBlock ? '<span class="result-context-badge danger">막힘</span>' : '';
     const childHtml = hasChildren
-      ? `<div class="result-context-children" role="menu">${item.children.map(child => renderItem(child, context)).join('')}</div>`
+      ? `<div class="result-context-children" role="menu">${blockNoteHtml}${item.children.map(child => renderItem(child, context)).join('')}</div>`
       : '';
     return `
       <div class="result-context-group${hasChildren ? ' has-children' : ''}">
-        <button type="button" class="result-context-item${danger}${deleteModeActiveCls}${hasChildren ? ' has-children' : ''}"${actionAttr}${imageActionAttr}${copyFormatAttr}${queuePositionAttr}${queueModeAttr}${deleteModeAttr}${deleteLabelAttr}${submenuAttr}${disabledAttr}>
-          <span>${escapeText(labelText)}</span><span class="result-context-item-tail">${diskBadgeHtml}${badgeHtml}${hasChildren ? '<span class="result-context-arrow" aria-hidden="true">›</span>' : ''}</span>
+        <button type="button" class="result-context-item${danger}${deleteModeActiveCls}${hasChildren ? ' has-children' : ''}"${actionAttr}${imageActionAttr}${copyFormatAttr}${queuePositionAttr}${queueModeAttr}${loadKindAttr}${deleteModeAttr}${deleteLabelAttr}${submenuAttr}${disabledAttr}>
+          <span>${escapeText(labelText)}</span><span class="result-context-item-tail">${diskBadgeHtml}${badgeHtml}${blockBadgeHtml}${hasChildren ? '<span class="result-context-arrow" aria-hidden="true">›</span>' : ''}</span>
         </button>
         ${childHtml}
       </div>`;
@@ -677,6 +745,8 @@ export function createResultContextMenu({
           });
         } else if (action === ACTION_RESTORE_PARAMS) {
           onRestoreSettings(context);
+        } else if (action === ACTION_LOAD_FROM) {
+          onLoadFromImage(context, button.dataset.loadKind || 'prompt');
         } else if (action === ACTION_METADATA) {
           if (typeof onShowMetadata === 'function' && onShowMetadata(context) !== false) return;
           showMetadata(context);
@@ -686,6 +756,8 @@ export function createResultContextMenu({
           showPayload(context);
         } else if (action === ACTION_SHOW_WILDCARDS) {
           showWildcards(context);
+        } else if (action === ACTION_SHOW_REFERENCES) {
+          showReferences(context);
         } else if (action === ACTION_PASTE_IMAGE) {
           onPasteImage();
         } else if (action === ACTION_OPEN_LOCATION) {
@@ -714,6 +786,10 @@ export function createResultContextMenu({
           if (typeof onSetVibeTransfer === 'function') onSetVibeTransfer(context);
         } else if (action === ACTION_SAVE_CHAR_ASSET) {
           if (typeof onSaveCharacterAsset === 'function') onSaveCharacterAsset(context);
+        } else if (action === ACTION_SET_PRESET_THUMB) {
+          if (typeof onSetPresetThumbnail === 'function') onSetPresetThumbnail(context);
+        } else if (action === ACTION_SAVE_SNAPSHOT) {
+          if (typeof onSaveSnapshot === 'function') onSaveSnapshot(context);
         } else if (action === ACTION_DELETE_RESULT) {
           if (typeof onDelete === 'function') onDelete(context, deleteMode);
         }
@@ -729,11 +805,29 @@ export function createResultContextMenu({
     const version = ++menuVersion;
     menu = document.createElement('div');
     menu.className = `result-context-menu ${kind === 'thumbnail' ? 'thumbnail' : 'image-plane'}`;
+    menuContext = context;
     renderMenu(kind, context);
     document.body.appendChild(menu);
     menu.classList.add('open');
     positionMenu(x, y);
     refreshAssetContext(kind, context, version, x, y);
+    // 지금 결과는 경로가 없다 - 자산 정보가 히스토리 주소를 준 뒤에 본다(그래야 미리 본 그림 = 누를 그림).
+    if (context.path || context.metadataUrl) refreshLoadState(kind, context, version, x, y);
+  }
+
+  // 그림의 모드 문을 미리 본다 - 막혔으면 '불러오기' 묶음이 까닭을 적고 항목을 끈다. 실패하면 그대로 둔다
+  // (누를 때 app.js 가 다시 보고 막는다).
+  async function refreshLoadState(kind, context, version, x, y) {
+    if (typeof getLoadState !== 'function' || !context?.hasImage) return;
+    try {
+      const state = await getLoadState(context);
+      if (!state || !menu || version !== menuVersion) return;
+      menuContext = {...(menuContext || context), loadState: state};
+      renderMenu(kind, menuContext);
+      positionMenu(x, y);
+    } catch (error) {
+      console.warn('Failed to read image load state', error);
+    }
   }
 
   function isPreviewVisible(preview) {
@@ -759,7 +853,7 @@ export function createResultContextMenu({
   }
 
   function getSourceImageFromTarget(target) {
-    const sourceImage = target.closest('#preview, #viewerLightboxImg, #vpPreview, .vp-preview');
+    const sourceImage = target.closest('#preview');
     if (sourceImage && sourceImage.getAttribute('src')) return sourceImage;
     return null;
   }
@@ -872,9 +966,11 @@ export function createResultContextMenu({
       if (!response.ok) return;
       const asset = await response.json();
       if (!menu || version !== menuVersion) return;
-      const mergedContext = mergeAssetContext(context, asset);
+      const mergedContext = mergeAssetContext(menuContext || context, asset);
+      menuContext = mergedContext;
       renderMenu(kind, mergedContext);
       positionMenu(x, y);
+      if (!mergedContext.loadState && !context.path) refreshLoadState(kind, mergedContext, version, x, y);
     } catch (error) {
       console.warn('Failed to resolve result asset context', error);
     }
@@ -1153,6 +1249,17 @@ export function createResultContextMenu({
     }
   }
 
+  async function showReferences(context) {
+    try {
+      const data = await fetchFullMeta(context);
+      if (!data) { showToast('No image is selected', 'error'); return; }
+      onShowReferences(rawFromMeta(data).generation_params || {}, context);
+    } catch (error) {
+      console.error('Failed to load references', error);
+      showToast('레퍼런스 정보를 읽지 못했습니다', 'error');
+    }
+  }
+
   function plSection(title, html, open) {
     return `<details class="pl-section"${open ? ' open' : ''}><summary>${escapeText(title)}</summary>`
       + `<div class="pl-section-body">${html}</div></details>`;
@@ -1326,6 +1433,9 @@ export function createResultContextMenu({
     return sections.join('');
   }
 
+  // 떠 있는 창(10150) · 큰 보기(10500) 위, 확인 창(11000) 아래.
+  const FLOATING_MENU_Z = '10600';
+
   function onContextMenu(event) {
     const target = event.target;
     if (!target || !(target instanceof window.Element)) return;
@@ -1336,12 +1446,20 @@ export function createResultContextMenu({
       open('thumbnail', event.clientX, event.clientY, buildThumbnailContext(thumb));
       return;
     }
+    // History 창(이번 세션)의 타일 · 큰 보기 그림 - 레일 썸네일과 같은 메뉴. 떠 있는 창 위에 그린다.
+    const floating = target.closest('.osr-th[data-path], [data-ilb-img][data-path]');
+    if (floating && floating.dataset.path) {
+      event.preventDefault();
+      open('thumbnail', event.clientX, event.clientY, buildThumbnailContext(floating));
+      if (menu) menu.style.zIndex = FLOATING_MENU_Z;
+      return;
+    }
 
     if (target.closest('.stats-island, .viewer-panel, .right-tab-bar, .frozen-wc-bar')) {
       return;
     }
 
-    const imagePlaneTarget = target.closest('#preview, #viewerLightboxImg, .vp-preview, .viewer');
+    const imagePlaneTarget = target.closest('#preview, .viewer');
     if (imagePlaneTarget) {
       event.preventDefault();
       open('image-plane', event.clientX, event.clientY, buildImagePlaneContext(target));

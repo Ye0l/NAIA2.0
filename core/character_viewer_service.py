@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
+import threading
+from contextlib import contextmanager
+
+from core.character_preview_index import PreviewKeyIndex, character_pack_fingerprint
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +17,12 @@ from urllib.parse import quote
 
 class CharacterViewerService:
     GROUP_ALL = "__ALL__"
+    # 캐릭터가 1명뿐인 작품들을 한 묶음으로(Characters 창 그룹 목록 'etc' · 사용자 지시 2026-10-22).
+    GROUP_ETC = "__ETC__"
+    # [최신] 토글이 남기는 데뷔 하한의 기본값. 산출물에 적힌 값이 우선한다.
+    RECENT_SINCE = "2025-01"
+    # 작품 칩은 이만큼만 낸다 - 줄 하나에 들어가는 수다.
+    SCOPE_CHIP_LIMIT = 12
     DEFAULT_PREFIX = "1girl, artist:rento (rukeai), solo, cowboy shot, standing"
     DEFAULT_POSTFIX = (
         "simple background, white background, very aesthetic, extremely absurdres, "
@@ -19,6 +30,24 @@ class CharacterViewerService:
     )
     TAG_REPLACE = {"loli": "young female"}
     TAG_EXCLUDE = {"mature female"}
+    # 여성 기준 태그 - 머리말이 girl 이 아니면(boy · other) 싣지 않는다. 명시 집합이다: `chest` 로 끝나는 것을 다
+    # 지우면 `scar on chest` 같은 특징까지 사라진다(Codex 리뷰 2026-10-21).
+    FEMALE_ONLY_TAGS = frozenset({"flat chest", "small breasts", "medium breasts", "large breasts", "huge breasts",
+                                  "gigantic breasts", "young female"})
+    # 메인 프롬프트(Prefix)의 인원 태그 - 캐릭터 머리말과 맞춘다(girl -> 1girl · boy -> 1boy · other -> 1other).
+    HEAD_COUNT_TAGS = {"girl": "1girl", "boy": "1boy", "other": "1other"}
+    # Danbooru 인원 태그 전부(1girl · 2boys · 6+others · multiple girls ...) - Prefix 의 구성을 셀 때 쓴다.
+    _PERSON_COUNT = re.compile(r"^(?:\d\+?(?:girls?|boys?|others?)|multiple (?:girls|boys|others))$")
+    # 작품명 규칙(사용자 NAI 재현 실험 2026-10-19 · docs/character_pool_survey_2026_10_19/COPYRIGHT_WEIGHT_RULE.md).
+    # 게시물 수 = 엔트리의 `danbooru_posts`(tools/annotate_character_posts.py 가 적는다).
+    ORIGINAL_GROUP = "original"
+    # 이름의 `(blue archive)` 가 BA 특유 화풍을 끌어온다(팬들이 그 작화로 그린다) - 음수로 상쇄한다. BA 만.
+    NEGATIVE_COPYRIGHT = {"blue archive": -1.0}
+    # 붙이는 작품명 = 엔트리 `copyright`(그 캐릭터의 작품 - 그룹이 아니다 · tools/annotate_character_posts.py). 이름 끝 괄호가
+    # 그 작품이면(`work_in_name`) 음수로 - `roll (mega man), -0.7::mega man (series) ::`(사용자 결정 2026-10-19). BA 만 -1(위).
+    # 랜덤 슬롯에서 괄호를 걷으면 +0.5 로 바뀐다.
+    SERIES_TAIL_WEIGHT = -0.7
+    SERIES_BARE_WEIGHT = 0.5
     THUMB_MAX_SIZE = (896, 1152)
 
     def __init__(
@@ -28,6 +57,7 @@ class CharacterViewerService:
         data_root: Path | str | None = None,
         save_root: Path | str | None = None,
         thumbnail_root: Path | str | None = None,
+        extension_lock=None,
     ):
         self.root = Path(root)
         self.data_dir = Path(data_root) if data_root is not None else self.root / "data"
@@ -38,6 +68,14 @@ class CharacterViewerService:
         # 캐릭터마다 대표 태그를 Interactive 슬롯으로 미리 갈라 둔 것이라
         # `character_analysis.json` 과 같은 번들 데이터 루트에 있다.
         self.presets_path = self.data_dir / "character_presets.json"
+        # 캐릭터가 코퍼스에 **처음 나타난 달**(tools/build_character_debut.py 산출물).
+        # 코퍼스 자체(`data/tags/*.parquet` 1.4GB)는 배포본에 없고 사용자가 따로
+        # 내려받는 것이라, 요약해 둔 이 파일만 번들 데이터 루트에 둔다.
+        self.debut_path = self.data_dir / "character_debut.json"
+        self.group_ko_path = self.data_dir / "character_group_ko.json"
+        # 추가 그룹 소속(tools/build_character_group_membership.py 산출물 · 사용자 결정 2026-10-22: 한 캐릭터가 여러 그룹).
+        # 키 = `주그룹::이름`(정체성 그대로) · 값 = 그 캐릭터가 **더** 나오는 그룹들. 없으면 추가 소속 없음(옛 동작).
+        self.membership_path = self.data_dir / "character_group_membership.json"
         # 번들 미리보기 팩(폴백). 사용자 썸네일과 같은 성격이 아니라 **배포에 딸려오는**
         # 것이라 번들 데이터 루트에 둔다 — 업데이트 때 갱신되는 것이 맞다.
         self.preview_path = self.data_dir / "character_preview_thumbs.json"
@@ -60,8 +98,24 @@ class CharacterViewerService:
                           else self.data_dir / "character_thumbnails")
         # 예전에 앱 트리로 써 둔 것. 최초 1회만 흡수한다(아래 `_adopt_legacy_thumbs`).
         self.legacy_thumb_dir = self.root / "data" / "character_thumbnails"
+        self.extension_pack_path = self.thumb_dir.parent / "character_preview" / "character_pack.json"
+        self.extension_index_cache_path = self.extension_pack_path.parent / "ext-key-index.json"
+        self._extension_lock = extension_lock if extension_lock is not None else threading.RLock()
+        # 옵션 저장 = 읽기 -> 고치기 -> 쓰기. 창 둘(생성 설정 창 · Characters 탭)이 동시에 보내면 앞선 쓰기가 뒤 값을 덮는다(Codex 리뷰).
+        self._options_lock = threading.Lock()
+        self._extension_keys: PreviewKeyIndex | dict[str, str] | None = None
+        self._extension_rev = "0"
         self.thumb_index_path = self.thumb_dir / "index.json"
         self.tags_path = self.save_dir / "character_viewer_tags.json"
+        # 도감 즐겨찾기. **사용자가 고른 것**이라 썸네일과 같은 이유로 save_dir(사용자
+        # 데이터)에 둔다 - 번들 data_dir 에 쓰면 업데이트 한 번에 사라진다.
+        # ⚠️ 슬롯 즐겨찾기(`character_settings.py` 의 프레임 `favorite` 플래그)와 **다른
+        #    것**이다. 저건 지금 쓰는 슬롯의 별표고, 이건 도감 13,497명 중 고른 것이다.
+        #    같은 낱말이라 헷갈리기 쉬우니 저장소도 이름도 갈라 둔다.
+        self.favorites_path = self.save_dir / "character_viewer_favorites.json"
+        # 숨김(사용자 지시 2026-10-19 - 랜덤 캐릭터 디버그 줄의 [숨김]) - 앞으로 검색(Find · 랜덤 와일드카드 · 캐릭터 탭)에
+        # 나오지 않는다. Find 의 [제외] 목록에서 되돌린다. 즐겨찾기와 같은 꼴 · 같은 자리(사용자 데이터).
+        self.hidden_path = self.save_dir / "character_viewer_hidden.json"
         self._groups: dict[str, Any] | None = None
         self._analysis: dict[str, Any] | None = None
         self._tag_index: dict[str, tuple[str, dict[str, Any]]] | None = None
@@ -69,6 +123,32 @@ class CharacterViewerService:
         self._preview_rev: str | None = None
         self._presets: dict[str, Any] | None = None
         self._preview_pack: dict[str, str] | None = None
+        self._debut: dict[str, str] | None = None
+        self._group_ko: dict[str, str] | None = None
+        self._membership: dict[str, Any] | None = None
+        self._recent_since: str = ""
+        self._favorites: set[str] | None = None
+        self._hidden: set[str] | None = None
+        self._hidden_lock = threading.Lock()     # 겹친 저장이 같은 .tmp 를 두고 다투지 않게(Codex 리뷰)
+        # 특징 검색 색인(`feature_index`) - 낱말 -> {종류, 캐릭터 수} · 캐릭터 -> 그 캐릭터의 낱말 묶음.
+        self._feature_vocab: dict[str, dict[str, Any]] | None = None
+        self._feature_sets: dict[tuple[str, str], frozenset[str]] | None = None
+        # 작품 색인 - 캐릭터마다 든 작품(그룹 · 그 캐릭터의 `copyright` · 웃 갈래 `parent_works`)과 작품별 캐릭터 수.
+        self._work_sets: dict[tuple[str, str], frozenset[str]] | None = None
+        self._work_totals: dict[str, int] | None = None
+        self.aliases_path = self.data_dir / "tag_index" / "named_entity_aliases.json"
+        self.preview_index_cache_path = (self.thumb_dir.parent / "character_preview" / "bundle-key-index.json"
+                                         if thumbnail_root is not None else None)
+        self._search_index = None
+        self._search_build_lock = threading.Lock()
+        self._source_lock = threading.RLock()
+        self._source_generation = 0
+        self._search_source_files = None
+        self._search_user_files = {}
+        self._search_preview_file = None
+        self._search_versions = dict(favorites=0, hidden=0, thumbs=0, pack=0)
+        self._group_count_cache = None
+        self._group_primary_total = 0
 
     def data_available(self) -> bool:
         return self.groups_path.exists() and self.analysis_path.exists()
@@ -79,15 +159,107 @@ class CharacterViewerService:
         with open(path, "r", encoding="utf-8") as handle:
             return json.load(handle)
 
+    def _load_user_json(self, path: Path, fallback: dict) -> dict:
+        """사용자 파일(옵션 · 썸네일 색인) - 잘렸거나 루트가 객체가 아니면 기본값으로 계속 간다(업데이트 호환 리뷰 P2).
+        원본은 `.broken` 사본으로 한 번 남긴다 - 다음 저장이 깨진 원본을 덮어 버리기 전에."""
+        try:
+            data = self._load_json(path, fallback)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        try:
+            broken = path.with_name(path.name + ".broken")
+            if path.exists() and not broken.exists():
+                shutil.copy2(path, broken)
+        except OSError:
+            pass
+        return dict(fallback)
+
+    def _load_source_cache(self, attribute, path, prepare=None):
+        # Loading is deliberately outside the lock: requests must not wait for warmup.
+        while True:
+            with self._source_lock:
+                cached = getattr(self, attribute)
+                if cached is not None:
+                    return cached
+                self._refresh_search_sources()
+                generation = self._source_generation
+            loaded = self._load_json(path, {})
+            with self._source_lock:
+                self._refresh_search_sources()
+                if generation != self._source_generation:
+                    continue  # A late loader must never resurrect an invalidated source.
+                if getattr(self, attribute) is None:
+                    setattr(self, attribute, prepare(loaded) if prepare else loaded)
+                return getattr(self, attribute)
+
     def groups(self) -> dict[str, Any]:
-        if self._groups is None:
-            self._groups = self._load_json(self.groups_path, {})
-        return self._groups
+        return self._load_source_cache('_groups', self.groups_path)
 
     def analysis(self) -> dict[str, Any]:
-        if self._analysis is None:
-            self._analysis = self._load_json(self.analysis_path, {})
-        return self._analysis
+        return self._load_source_cache('_analysis', self.analysis_path)
+
+    def group_ko(self) -> dict[str, str]:
+        """미리 검수한 그룹 한글명. 번들 파일이 없으면 빈 사전을 캐시한다."""
+        def prepare(raw):
+            names = raw.get("names") if isinstance(raw, dict) else None
+            if not isinstance(names, dict):
+                return {}
+            return {group: name for group, name in names.items()
+                    if isinstance(group, str) and isinstance(name, str) and name.strip()}
+        return self._load_source_cache("_group_ko", self.group_ko_path, prepare)
+
+    def _membership_table(self) -> dict[str, Any]:
+        def prepare(raw):
+            table = raw.get("extra") if isinstance(raw, dict) else None
+            extra: dict[str, tuple[str, ...]] = {}
+            members: dict[str, list[tuple[str, str]]] = {}
+            for key, groups in (table.items() if isinstance(table, dict) else ()):
+                if not isinstance(key, str) or "::" not in key or not isinstance(groups, list):
+                    continue
+                primary, _, name = key.partition("::")
+                # 주 그룹 자신 · original 은 덧붙이지 않는다(original 은 고정 그룹 - 오리지널 캐릭터만).
+                wanted = tuple(dict.fromkeys(g for g in groups if isinstance(g, str) and g.strip()
+                                             and g != primary and g != self.ORIGINAL_GROUP))
+                if wanted:
+                    extra[key] = wanted
+                    for group in wanted:
+                        members.setdefault(group, []).append((primary, name))
+            return {"extra": extra, "members": members}
+        return self._load_source_cache("_membership", self.membership_path, prepare)
+
+    def group_membership(self) -> dict[str, tuple[str, ...]]:
+        """`주그룹::이름` -> 그 캐릭터가 더 나오는 그룹들. 파일이 없으면 빈 사전(추가 소속 없음)."""
+        return self._membership_table()["extra"]
+
+    def extra_members(self) -> dict[str, list[tuple[str, str]]]:
+        """그룹 -> 추가 소속으로 그 그룹에 나오는 (주그룹, 이름) 들."""
+        return self._membership_table()["members"]
+
+    def debut_index(self) -> dict[str, str]:
+        """캐릭터 이름 -> 처음 나타난 달("YYYY-MM"). 파일이 없으면 빈 사전이다.
+
+        ⚠️ 왼쪽 끝은 잘려 있다 - 코퍼스가 2015-12 에서 시작하므로 그 이전에 데뷔한
+           캐릭터는 전부 그 달로 뭉친다. [최신] 은 **반대쪽 끝**만 보므로 무관하다.
+        """
+        def prepare(raw):
+            table = raw.get("debut") if isinstance(raw, dict) else None
+            since = raw.get("recent_since") if isinstance(raw, dict) else ""
+            self._recent_since = str(since or self.RECENT_SINCE)
+            return table if isinstance(table, dict) else {}
+        return self._load_source_cache('_debut', self.debut_path, prepare)
+
+    def recent_since(self) -> str:
+        """[최신] 이 남기는 데뷔 하한. 산출물에 적힌 값을 따른다(없으면 기본값)."""
+        self.debut_index()
+        return self._recent_since or self.RECENT_SINCE
+
+    def is_recent(self, name: str) -> bool:
+        debut = self.debut_index().get(str(name or ""))
+        # ⚠️ 모르는 캐릭터는 **최신이 아니다.** '모름' 과 '최근' 을 뭉개면 토글이
+        #    코퍼스에 없는 336명을 함께 끌고 온다(실측).
+        return bool(debut) and debut >= self.recent_since()
 
     def character_presets(self) -> dict[str, Any]:
         """캐릭터 프리셋 사전을 **한 번만** 읽어 캐시한다.
@@ -222,28 +394,35 @@ class CharacterViewerService:
     def thumb_index(self) -> dict[str, str]:
         if self._thumb_index is None:
             self._adopt_legacy_thumbs()
-            self._thumb_index = self._load_json(self.thumb_index_path, {})
+            self._thumb_index = self._load_user_json(self.thumb_index_path, {})
         return self._thumb_index
 
     def reload_thumbnails(self) -> None:
         self._thumb_index = None
+        self._invalidate_search("thumbs")
 
     def load_options(self) -> dict[str, Any]:
-        data = self._load_json(self.tags_path, {})
+        data = self._load_user_json(self.tags_path, {})
         return {
             "prefix": data.get("prefix", self.DEFAULT_PREFIX),
             "postfix": data.get("postfix", self.DEFAULT_POSTFIX),
             "cosplay_enabled": bool(data.get("cosplay_enabled", False)),
             "cosplay_name": str(data.get("cosplay_name", "")),
-            "auto_copyright": bool(data.get("auto_copyright", False)),
+            "auto_copyright": bool(data.get("auto_copyright", True)),
             "auto_characteristics": bool(data.get("auto_characteristics", True)),
             "hide_charname": bool(data.get("hide_charname", False)),
             "no_save": bool(data.get("no_save", False)),
             "thumb_first": bool(data.get("thumb_first", data.get("empty_thumb_only", True))),
             "empty_thumb_only": bool(data.get("empty_thumb_only", True)),
+            # 가상 캐릭터 슬롯의 **추가 프롬프트**(사용자 결정 2026-10-22) - 캐릭터를 바꿔도 남는다 · 캐릭터 줄 뒤에 붙는다.
+            "character_extra": str(data.get("character_extra", "")),
         }
 
     def save_options(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._options_lock:
+            return self._save_options_locked(payload)
+
+    def _save_options_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
         current = self.load_options()
         for key in (
             "prefix",
@@ -256,6 +435,7 @@ class CharacterViewerService:
             "no_save",
             "thumb_first",
             "empty_thumb_only",
+            "character_extra",
         ):
             if key in payload:
                 current[key] = payload[key]
@@ -265,14 +445,31 @@ class CharacterViewerService:
         return current
 
     def _group_counts(self) -> list[tuple[str, int]]:
-        out: list[tuple[str, int]] = []
-        for group_key, data in self.groups().items():
-            if str(group_key).startswith("_") or not isinstance(data, dict):
-                continue
-            total = len(data.get("girl", []) or []) + len(data.get("boy", []) or [])
-            out.append((group_key, total))
-        out.sort(key=lambda item: (-item[1], item[0].lower()))
-        return out
+        while True:
+            with self._source_lock:
+                self._refresh_search_sources()
+                if self._group_count_cache is not None:
+                    return self._group_count_cache
+                generation = self._source_generation
+            totals: dict[str, int] = {}
+            for group_key, data in self.groups().items():
+                if str(group_key).startswith("_") or not isinstance(data, dict):
+                    continue
+                totals[group_key] = len(data.get("girl", []) or []) + len(data.get("boy", []) or [])
+            # All = 캐릭터 수(주 그룹으로만 센다) - 추가 소속까지 더하면 한 캐릭터를 두 번 센다.
+            primary_total = sum(totals.values())
+            # 추가 소속(한 캐릭터가 여러 그룹 · 2026-10-22)도 그 그룹 인원이다. 추가 소속만 있는 새 그룹도 생긴다.
+            for group_key, members in self._listed_extra_members().items():
+                totals[group_key] = totals.get(group_key, 0) + len(members)
+            out: list[tuple[str, int]] = sorted(totals.items(), key=lambda item: (-item[1], item[0].lower()))
+            with self._source_lock:
+                self._refresh_search_sources()
+                if generation != self._source_generation:
+                    continue  # Never publish counts from an invalidated dictionary.
+                if self._group_count_cache is None:
+                    self._group_count_cache = out
+                    self._group_primary_total = primary_total
+                return self._group_count_cache
 
     def state(self) -> dict[str, Any]:
         group_counts = self._group_counts()
@@ -283,19 +480,59 @@ class CharacterViewerService:
             "group_count": len(group_counts),
             "character_count": character_count,
             "thumbnail_count": len(thumbs),
+            "favorite_count": len(self.favorites()),
             "options": self.load_options(),
         }
 
-    def build_groups(self, query: str = "", limit: int = 2000) -> dict[str, Any]:
-        query_text = str(query or "").strip().lower()
-        groups = [{"key": self.GROUP_ALL, "name": "All", "count": sum(c for _, c in self._group_counts())}]
-        for key, count in self._group_counts():
-            if query_text and query_text not in key.lower():
-                continue
-            groups.append({"key": key, "name": key, "count": count})
-            if len(groups) >= limit:
-                break
-        return {"items": groups, "total": len(groups)}
+    def build_groups(self, query: str = "", limit: int | None = None, offset: int = 0,
+                     genders: list[str] | None = None) -> dict[str, Any]:
+        from collections import Counter
+        from core.character_search_index import normalize
+        self._refresh_search_sources()
+        query_text = normalize(query).lstrip("*").strip()
+        terms = [t.strip().removeprefix("work:").strip() for t in query_text.split(",") if t.strip()]
+        counts = self._group_counts()
+        character_total = self._group_primary_total if counts else 0
+        # 성별을 고르면 그룹 인원도 그 성별로 센다(사용자 지시 2026-10-22) - 목록과 같은 잣대(색인 레코드의 gender).
+        # `total` = 성별과 무관한 그룹 크기(창이 1명짜리 작품을 etc 로 묶는 기준 · 그대로 둔다).
+        wanted = {str(g or "").strip().lower() for g in (genders or [])} & {"girl", "boy", "other"}
+        per_gender: Counter | None = None
+        gender_total = 0
+        if wanted:
+            index = self._search_index or self.warm_search_index()
+            if index is not None:
+                # 그룹 명단(추가 소속 포함)으로 센다 - 레코드의 주 그룹으로 세면 추가 소속이 빠진다.
+                records = index.records
+                per_gender = Counter({group: sum(1 for rid in ids if records[rid].gender in wanted)
+                                      for group, ids in index.groups.items()})
+                gender_total = sum(1 for r in records if r.gender in wanted)
+            else:
+                # 색인을 다른 스레드가 만드는 중이다 - 전체 수로 대신하면 '여' 에서도 남자만 있는 작품이 뜬다(3차 리뷰 P2).
+                # 그룹 사전의 여/남 명단으로 센다(비인간 `other` 는 색인에만 있다 - 그동안 0).
+                per_gender = Counter()
+                for group_key, data in self.groups().items():
+                    if str(group_key).startswith("_") or not isinstance(data, dict):
+                        continue
+                    per_gender[group_key] = sum(len(data.get(g, []) or []) for g in ("girl", "boy") if g in wanted)
+                    gender_total += per_gender[group_key]
+                # 추가 소속도 그 캐릭터의 주 그룹 명단에 적힌 성별로 센다.
+                for group_key, members in self._listed_extra_members().items():
+                    added = sum(1 for _member, gender in members if gender in wanted)
+                    if added:
+                        per_gender[group_key] += added
+        count_of = (lambda key, total: per_gender.get(key, 0)) if per_gender is not None else (lambda key, total: total)
+        groups = [{"key": self.GROUP_ALL, "name": "All",
+                   "count": gender_total if per_gender is not None else character_total,
+                   "total": character_total}]
+        # 한글 작품명(있으면 · `data/character_group_ko.json` - 3명 이상 작품만)을 같이 싣는다 - 창의 [한글] 표시.
+        ko = self.group_ko()
+        groups.extend({"key": key, "name": key, "count": count_of(key, count), "total": count,
+                       **({"ko": ko[key]} if ko.get(key) else {})}
+                      for key, count in counts if all(term in normalize(key) for term in terms))
+        total = len(groups)
+        offset = max(0, int(offset))
+        end = None if limit is None else offset + max(0, int(limit))
+        return {"items": groups[offset:end], "total": total, "offset": offset, "limit": limit}
 
     def _iter_all_chars(self):
         for group_key, chars in self.analysis().items():
@@ -350,6 +587,275 @@ class CharacterViewerService:
             )
         return all(term in display or term in tag_str for term in terms)
 
+    # ── 특징 검색 · 제외(사용자 지시 2026-10-19) ─────────────────────────
+    #
+    # Find 의 [특징 검색] 은 **이 데이터에 있는 낱말만** 고른다(Artist Thumbnail 검색칸과 같은 규칙 - 시스템이
+    # 아는 태그가 아주 제한적이라 먼저 그 안에서 찾게 한다). 낱말 = 캐릭터마다
+    #   · 머리 · 눈 색(`personal_color`)          -> 종류 'color'
+    #   · 특징(`characteristics` - 그 캐릭터 그림의 20% 이상)  -> 'feature'
+    #   · 가장 많은 가슴 크기 하나(`_tag_search_str` 와 같은 잣대) -> 'breast'
+    #   · 작품(그룹 키)                            -> 'work'
+    # 고른 낱말은 **정확히 같을 때만** 맞는다(부분 글자로 맞추면 '-red' 가 red eyes 까지 뺀다).
+
+    FEATURE_KIND_LABELS = {"color": "색", "feature": "특징", "breast": "가슴", "work": "작품"}
+
+    @staticmethod
+    def _norm_feature(value: Any) -> str:
+        return " ".join(str(value or "").replace("_", " ").lower().split())
+
+    def _top_breast(self, data: dict[str, Any]) -> str:
+        dist = (data.get("breast_size", {}) or {}).get("distribution", []) or []
+        if not dist:
+            return ""
+        return self._norm_feature(max(dist, key=lambda entry: entry.get("count", 0)).get("tag"))
+
+    def feature_index(self) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, str], frozenset[str]]]:
+        """(낱말 -> {kind, count}, (작품, 이름) -> 낱말 묶음). 한 번 만들어 쥔다(13,497명 · 수십 ms)."""
+        if self._feature_vocab is None or self._feature_sets is None:
+            vocab: dict[str, dict[str, Any]] = {}
+            sets: dict[tuple[str, str], frozenset[str]] = {}
+            for group_key, name, data in self._iter_all_chars():
+                own: set[str] = set()
+                for kind, entries in (("color", data.get("personal_color")), ("feature", data.get("characteristics"))):
+                    for entry in entries or []:
+                        tag = self._norm_feature(entry.get("tag") if isinstance(entry, dict) else "")
+                        if tag:
+                            own.add(tag)
+                            vocab.setdefault(tag, {"kind": kind, "count": 0})
+                breast = self._top_breast(data)
+                if breast:
+                    own.add(breast)
+                    vocab.setdefault(breast, {"kind": "breast", "count": 0})
+                for tag in own:
+                    vocab[tag]["count"] += 1
+                sets[(group_key, name)] = frozenset(own)
+            self._feature_vocab, self._feature_sets = vocab, sets
+        return self._feature_vocab, self._feature_sets
+
+    def _work_index(self) -> tuple[dict[tuple[str, str], frozenset[str]], dict[str, int]]:
+        """(캐릭터 -> 든 작품들, 작품 -> 캐릭터 수). 작품 = 그룹 + 그 캐릭터의 작품(`copyright`) + 웃 갈래(`parent_works` -
+        `virtual youtuber` 처럼 하위 작품들을 묶는 것 · 사용자 지시 2026-10-19). original 은 그룹일 때만."""
+        if self._work_sets is None or self._work_totals is None:
+            sets: dict[tuple[str, str], frozenset[str]] = {}
+            totals: dict[str, int] = {}
+            membership = self.group_membership()
+            for group_key, name, data in self._iter_all_chars():
+                works = {self._norm_feature(group_key)}
+                copyright_tag = str(data.get("copyright") or "").strip()
+                if copyright_tag and copyright_tag != self.ORIGINAL_GROUP:
+                    works.add(self._norm_feature(copyright_tag))
+                for parent in data.get("parent_works") or []:
+                    works.add(self._norm_feature(parent))
+                for extra in membership.get(f"{group_key}::{name}", ()):
+                    works.add(self._norm_feature(extra))
+                works.discard("")
+                sets[(group_key, name)] = frozenset(works)
+                for work in works:
+                    totals[work] = totals.get(work, 0) + 1
+            self._work_sets, self._work_totals = sets, totals
+        return self._work_sets, self._work_totals
+
+    def _work_counts(self) -> dict[str, int]:
+        return self._work_index()[1]
+
+    def feature_suggest(self, query: str, ordered_tags: list[str] | None = None, limit: int = 20) -> dict[str, Any]:
+        """검색칸 자동완성 - 이 데이터에 있는 낱말(색 · 특징 · 가슴 · 작품)만 낸다.
+
+        ``ordered_tags`` 가 있으면(한글로 친 것을 태그 사전이 바꿔 준 차례) 그 차례대로 이 데이터에 있는 것만 고른다.
+        없으면 친 글자로 찾는다 - 앞이 맞는 것 먼저, 그다음 중간이 맞는 것, 각각 캐릭터 수 많은 순.
+        """
+        self._refresh_search_sources()
+        index = self._search_index or self.warm_search_index()
+        if index is not None:
+            vocab = index.feature_vocab
+            works = {key: len(ids) for key, ids in index.works.items()}
+        else:
+            vocab, _sets = self.feature_index()
+            works = self._work_counts()
+
+        def row(tag: str) -> dict[str, Any] | None:
+            if tag in vocab:
+                kind, count = vocab[tag]["kind"], vocab[tag]["count"]
+            elif tag in works:
+                kind, count = "work", works[tag]
+            else:
+                return None
+            return {"tag": tag, "kind": kind, "label": self.FEATURE_KIND_LABELS[kind], "count": count}
+
+        limit = max(1, min(50, int(limit or 20)))
+        rows: list[dict[str, Any]] = []
+        if ordered_tags is not None:
+            seen: set[str] = set()
+            for raw in ordered_tags:
+                tag = self._norm_feature(raw)
+                if tag in seen:
+                    continue
+                seen.add(tag)
+                item = row(tag)
+                if item:
+                    rows.append(item)
+                if len(rows) >= limit:
+                    break
+            return {"rows": rows}
+        q = self._norm_feature(query)
+        if not q:
+            return {"rows": []}
+        names = list(vocab) + [key for key in works if key not in vocab]
+        # 낱말 하나가 친 글자로 시작하면 앞줄(`ear` -> animal ears 1,689 가 ear piercing 28 보다 위), 중간이 맞으면 뒷줄.
+        head = [tag for tag in names if any(word.startswith(q) for word in tag.split()) or tag.startswith(q)]
+        head_set = set(head)
+        middle = [tag for tag in names if q in tag and tag not in head_set]
+        for bucket in (head, middle):
+            items = [item for item in (row(tag) for tag in bucket) if item]
+            items.sort(key=lambda item: (-item["count"], item["tag"]))
+            rows.extend(items)
+        return {"rows": rows[:limit]}
+
+    def _feature_filter(self, include: list[str] | None, exclude: list[str] | None):
+        """고른 낱말로 거르는 함수. 낱말이 없으면 None. ``work:`` 로 시작하면 작품이다.
+
+        검색 줄: 특징은 **전부** 가져야 하고(AND), 작품은 그중 **하나**에 속하면 된다(한 캐릭터는 작품 하나).
+        제외 줄: 특징 하나라도 가지면 빼고, 그 작품이면 뺀다.
+        """
+        def split(values: list[str] | None) -> tuple[set[str], set[str]]:
+            tags, works = set(), set()
+            for raw in values or []:
+                text = str(raw or "").strip()
+                if text.lower().startswith("work:"):
+                    work = self._norm_feature(text[5:])
+                    if work:
+                        works.add(work)
+                else:
+                    tag = self._norm_feature(text)
+                    if tag:
+                        tags.add(tag)
+            return tags, works
+
+        inc_tags, inc_works = split(include)
+        exc_tags, exc_works = split(exclude)
+        if not (inc_tags or inc_works or exc_tags or exc_works):
+            return None
+        _vocab, sets = self.feature_index()
+
+        work_sets, _totals = self._work_index()
+
+        def keep(group_key: str, name: str) -> bool:
+            own = sets.get((group_key, name), frozenset())
+            # 한 캐릭터가 여러 작품에 든다(그룹 · 그 캐릭터의 작품 · 웃 갈래) - 그중 하나라도 맞으면 그 작품이다.
+            works = work_sets.get((group_key, name)) or frozenset({self._norm_feature(group_key)})
+            if inc_works and not (works & inc_works):
+                return False
+            if works & exc_works:
+                return False
+            return inc_tags <= own and not (exc_tags & own)
+
+        return keep
+
+    # ── 도감 즐겨찾기 ────────────────────────────────────────────────────
+    #
+    # 키는 썸네일·번들 폴백과 **같은 모양**(`group::name`)이다 - 한 캐릭터를 가리키는
+    # 이름이 세 가지가 되면 어느 하나만 고치게 된다.
+
+    def favorites(self) -> set[str]:
+        if self._favorites is None:
+            # ⚠️ **깨진 파일에 죽지 않는다.** 이건 사용자 데이터 루트의 파일이라
+            #    중간에 전원이 나가거나 손으로 고치다 깨질 수 있는데, 그때 예외가
+            #    올라가면 `build_list` 와 `state` 가 함께 죽어 **도감 탭이 통째로**
+            #    안 뜬다. 별 몇 개를 잃는 것이 탭을 잃는 것보다 낫다.
+            #    (번들 데이터를 읽는 `_load_json` 은 그대로 둔다 - 거기서 깨지는 것은
+            #     배포가 잘못된 것이라 조용히 넘기면 안 된다.)
+            try:
+                raw = self._load_json(self.favorites_path, {})
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                print(f"[warn] character favorites unreadable, starting empty: {exc}",
+                      flush=True)
+                raw = {}
+            items = raw.get("favorites") if isinstance(raw, dict) else raw
+            self._favorites = ({str(x) for x in items if isinstance(x, str) and x}
+                               if isinstance(items, list) else set())
+        return self._favorites
+
+    def is_favorite(self, group_key: str, name: str) -> bool:
+        return f"{group_key}::{name}" in self.favorites()
+
+    def set_favorite(self, group_key: str, name: str, on: bool) -> dict[str, Any]:
+        """별을 켜고 끈다. **없는 캐릭터는 거절한다** - 조용히 받아 두면 목록에 영영
+        안 뜨는 유령이 쌓이고, 사용자는 즐겨찾기 수만 늘어난 것을 보게 된다."""
+        self._get_character(group_key, name)          # 없으면 KeyError
+        key = f"{group_key}::{name}"
+        favorites = self.favorites()
+        if on:
+            favorites.add(key)
+        else:
+            favorites.discard(key)
+        # ⚠️ **원자적으로 쓴다.** 곧바로 `"w"` 로 열면 쓰다 만 파일이 남을 수 있고,
+        #    그 파일은 아래 `favorites()` 가 **빈 목록**으로 읽는다 - 그 뒤 별을 하나만
+        #    눌러도 옛 별 전부가 그 한 개로 덮여 **영영 사라진다**(Fable 리뷰 2026-09-03).
+        #    같은 파일의 `_write_thumb_index` 가 이미 tmp+replace 를 쓴다 - 그것을 따른다.
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.favorites_path.with_name(self.favorites_path.name + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump({"favorites": sorted(favorites)}, handle, ensure_ascii=False, indent=1)
+        tmp_path.replace(self.favorites_path)
+        self._invalidate_search("favorites")
+        return {
+            "group": group_key,
+            "character": name,
+            "favorite": bool(on),
+            "favorite_count": len(favorites),
+        }
+
+    # ── 숨김 ─────────────────────────────────────────────────────────────
+    # 키 = 즐겨찾기와 같은 `group::name`. 깨진 파일에 죽지 않고 원자적으로 쓰는 것도 즐겨찾기와 같다.
+
+    def hidden(self) -> set[str]:
+        if self._hidden is None:
+            try:
+                raw = self._load_json(self.hidden_path, {})
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+                print(f"[warn] character hidden list unreadable, starting empty: {exc}", flush=True)
+                raw = {}
+            items = raw.get("hidden") if isinstance(raw, dict) else raw
+            self._hidden = ({str(x) for x in items if isinstance(x, str) and x}
+                            if isinstance(items, list) else set())
+        return self._hidden
+
+    def is_hidden(self, group_key: str, name: str) -> bool:
+        return f"{group_key}::{name}" in self.hidden()
+
+    def set_hidden(self, group_key: str, name: str, on: bool) -> dict[str, Any]:
+        """숨김을 켜고 끈다. 없는 캐릭터는 거절한다(즐겨찾기와 같은 까닭)."""
+        self._get_character(group_key, name)          # 없으면 KeyError
+        key = f"{group_key}::{name}"
+        with self._hidden_lock:
+            hidden = set(self.hidden())
+            if on:
+                hidden.add(key)
+            else:
+                hidden.discard(key)
+            self.save_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.hidden_path.with_name(self.hidden_path.name + ".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump({"hidden": sorted(hidden)}, handle, ensure_ascii=False, indent=1)
+            tmp_path.replace(self.hidden_path)
+            # 파일이 써진 뒤에야 메모리를 바꾼다 - 쓰다 실패하면 숨김도 없던 일이다.
+            self._hidden = hidden
+            self._invalidate_search("hidden")
+        return {"group": group_key, "character": name, "hidden": bool(on), "hidden_count": len(hidden)}
+
+    def hidden_items(self) -> list[dict[str, Any]]:
+        """[제외] 목록 - 사전에서 사라진 키는 건너뛴다(파일에는 남긴다 - 사전이 돌아오면 다시 숨는다)."""
+        items: list[dict[str, Any]] = []
+        for key in sorted(self.hidden()):
+            group_key, _, name = key.partition("::")
+            data = (self.analysis().get(group_key) or {}).get(name)
+            if not isinstance(data, dict):
+                continue
+            items.append({"group": group_key, "character": name,
+                          "danbooru_posts": data.get("danbooru_posts"),
+                          "thumbnail_url": self._thumb_url(group_key, name, size="grid")})
+        return items
+
     def _thumb_key(self, group_key: str, name: str, variant_label: str = "") -> str:
         key = f"{group_key}::{name}"
         if variant_label:
@@ -393,6 +899,9 @@ class CharacterViewerService:
             except (OSError, ValueError):
                 return "user", None, "u0"
             return "user", path, f"u{stat.st_mtime_ns}-{stat.st_size}"
+        # 확장 팩이 번들보다 먼저(사용자 결정 2026-10-22: 4.5 로 그린 번들 3,000 도 V5 로 통일 - 받은 사람은 V5 를 본다).
+        if not variant_label and f"{group_key}::{name}" in self.extension_pack():
+            return "fallback", None, f"e{self._extension_rev}"
         if not variant_label and f"{group_key}::{name}" in self.preview_pack():
             return "fallback", None, f"p{self._preview_revision()}"
         return "", None, ""
@@ -434,15 +943,140 @@ class CharacterViewerService:
             # 사용자 썸네일이 없어도 번들 폴백이 있으면 True — 그리드가 이니셜 대신
             # 그림을 청한다. 라우트가 같은 우선순위(사용자 -> 폴백)로 응답한다.
             "has_thumbnail": (self._thumb_key(group_key, name) in thumbs
-                              or f"{group_key}::{name}" in self.preview_pack()),
+                              or f"{group_key}::{name}" in self.preview_pack()
+                              or f"{group_key}::{name}" in self.extension_pack()),
         }
+        # 화면이 '요즘 캐릭터' 를 가릴 수 있게 함께 보낸다(모르면 빈 문자열).
+        item["debut"] = self.debut_index().get(name, "")
+        # 별 상태. 카드마다 따로 물으면 13,497번을 묻게 된다 - 목록에 실어 보낸다.
+        item["favorite"] = f"{group_key}::{name}" in self.favorites()
+        # 성별 girl / boy / other(머리말과 같은 잣대 - 화면이 줄마다 표시할 수 있게 · 2026-10-21).
+        item["gender"] = self.prompt_head(data)
         if include_tags:
             item["tags"] = self._tag_search_str(data)
         if include_thumbnail_url:
             item["thumbnail_url"] = self._thumb_url(group_key, name, size=thumbnail_size)
         return item
 
-    def build_list(
+    @staticmethod
+    def _file_version(path):
+        try:
+            stat = path.stat()
+            return (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            return (0, 0)
+
+    def _invalidate_search(self, kind):
+        self._search_versions[kind] += 1
+        index = self._search_index
+        if index is not None:
+            index.invalidate(kind)
+
+    def _refresh_search_sources(self):
+        with self._source_lock:
+            return self._refresh_search_sources_locked()
+
+    def _refresh_search_sources_locked(self):
+        paths = (self.analysis_path, self.groups_path, self.aliases_path, self.debut_path,
+                 self.group_ko_path, self.membership_path)
+        versions = tuple(self._file_version(p) for p in paths)
+        previous = self._search_source_files
+        if previous is not None and previous != versions:
+            self._source_generation += 1
+            if previous[0] != versions[0]:
+                self._analysis = None
+                self._tag_index = None
+                self._feature_vocab = self._feature_sets = None
+                self._work_sets = self._work_totals = None
+            if previous[1] != versions[1]:
+                self._groups = None
+            if previous[3] != versions[3]:
+                self._debut = None
+            if previous[4] != versions[4]:
+                self._group_ko = None
+            if previous[5] != versions[5]:
+                self._membership = None
+                self._work_sets = self._work_totals = None
+            self._search_index = None
+            self._group_count_cache = None
+        self._search_source_files = versions
+        # Detect out-of-process edits as well as mutations through this service.
+        for kind, path, attr in (('favorites', self.favorites_path, '_favorites'),
+                                 ('hidden', self.hidden_path, '_hidden'),
+                                 ('thumbs', self.thumb_index_path, '_thumb_index')):
+            signature = self._file_version(path)
+            old = self._search_user_files.get(kind)
+            if old is not None and old != signature:
+                setattr(self, attr, None)
+                self._invalidate_search(kind)
+            self._search_user_files[kind] = signature
+        preview = self._file_version(self.preview_path)
+        if self._search_preview_file is not None and preview != self._search_preview_file:
+            self._preview_pack = None
+            self._preview_rev = None
+            self._invalidate_search('pack')
+        self._search_preview_file = preview
+        return versions
+
+    def warm_search_index(self):
+        from core.character_search_index import CharacterSearchIndex
+        if not self._search_build_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._source_lock:
+                versions = self._refresh_search_sources()
+                generation = self._source_generation
+            if self._search_index is None:
+                built = CharacterSearchIndex(self, versions)
+                # Invalidation and publication share the same generation and lock.
+                with self._source_lock:
+                    self._refresh_search_sources()
+                    if generation == self._source_generation:
+                        self._search_index = built
+                        # Drop temporary legacy postings built during warmup.
+                        self._feature_vocab = self._feature_sets = None
+                        self._work_sets = self._work_totals = None
+            return self._search_index
+        finally:
+            self._search_build_lock.release()
+
+    def build_catalog(self):
+        self._refresh_search_sources()
+        index = self._search_index or self.warm_search_index()
+        if index is None:
+            return {'pending': True, 'version': None, 'groups': [], 'table': [],
+                    'group_ko': self.group_ko()}
+        return {**index.catalog, 'group_ko': self.group_ko()}
+
+    def build_list(self, group_key=GROUP_ALL, query='', page=0, per_page=48,
+                   thumb_first=True, include_all=False, recent_only=False,
+                   favorites_only=False, include=None, exclude=None, include_hidden=False,
+                   genders=None, compact=False, offset=None, limit=None):
+        self._refresh_search_sources()
+        index = self._search_index or self.warm_search_index()
+        args = (group_key, query, page, per_page, thumb_first, include_all and not compact, recent_only,
+                favorites_only, include, exclude, include_hidden, genders)
+        if index is not None:
+            return index.build_list(self, *args, compact=compact, offset=offset, limit=limit)
+        result = self._legacy_build_list(*args)
+        if offset is not None or limit is not None:
+            # The old path still serves requests while startup warmup is building.
+            full = self._legacy_build_list(group_key, query, page, per_page, thumb_first,
+                True, recent_only, favorites_only, include, exclude, include_hidden, genders)
+            start = max(0, int(offset)) if offset is not None else result['page'] * result['per_page']
+            size = result['per_page'] if limit is None else max(0, min(1000, int(limit)))
+            result['items'] = [self._serialize_list_item(i, row['group'], row['character'],
+                self._get_character(row['group'], row['character']), self.thumb_index(),
+                include_thumbnail_url=True, thumbnail_size='grid')
+                for i, row in enumerate(full['all_items'][start:start+size], start)]
+            result.update(offset=start, limit=size)
+        if compact:
+            result.pop('all_items', None)
+            result.update(pending=True, ids=None, catalog_version=None,
+                          catalog_url='/api/character-viewer/catalog')
+        return result
+
+    def _legacy_build_list(
         self,
         group_key: str = GROUP_ALL,
         query: str = "",
@@ -450,16 +1084,66 @@ class CharacterViewerService:
         per_page: int = 48,
         thumb_first: bool = True,
         include_all: bool = False,
+        recent_only: bool = False,
+        favorites_only: bool = False,
+        include: list[str] | None = None,
+        exclude: list[str] | None = None,
+        include_hidden: bool = False,
+        genders: list[str] | None = None,
     ) -> dict[str, Any]:
         if group_key == self.GROUP_ALL:
             chars = list(self._iter_all_chars())
+        elif group_key == self.GROUP_ETC:
+            # 1명짜리 그룹 = 추가 소속까지 센 인원으로(`_group_counts`).
+            singles = {key for key, count in self._group_counts() if count == 1}
+            chars = [item for item in self._iter_all_chars() if item[0] in singles]
+            seen = {(gk, name) for gk, name, _ in chars}
+            for single in singles:
+                chars.extend(self._extra_chars(single, seen))
         else:
             chars = [
                 (group_key, name, data)
                 for name, data in (self.analysis().get(group_key, {}) or {}).items()
                 if isinstance(data, dict)
             ]
+            # 추가 소속(한 캐릭터가 여러 그룹) - 항목의 `group` 은 주 그룹 그대로(정체성).
+            chars.extend(self._extra_chars(group_key, {(gk, name) for gk, name, _ in chars}))
         chars = [item for item in chars if self._matches_query(item[1], item[2], query)]
+        # 숨긴 캐릭터는 검색에 나오지 않는다(사용자 지시 2026-10-19) - 되돌리는 곳은 Find 의 [제외] 목록이다.
+        hidden = set() if include_hidden else self.hidden()
+        if hidden:
+            chars = [item for item in chars if f"{item[0]}::{item[1]}" not in hidden]
+        feature_keep = self._feature_filter(include, exclude)
+        if feature_keep is not None:
+            chars = [item for item in chars if feature_keep(item[0], item[1])]
+        if recent_only:
+            chars = [item for item in chars if self.is_recent(item[1])]
+        if favorites_only:
+            # ⚠️ 걸러 낸 뒤에도 **작품 칩은 아래에서 이 목록으로 다시 센다** - 즐겨찾기만
+            #    보는 중에는 즐겨찾기 안의 작품만 칩으로 떠야 한다.
+            favorites = self.favorites()
+            chars = [item for item in chars if f"{item[0]}::{item[1]}" in favorites]
+        # 성별(사용자 지시 2026-10-21 · 화면은 나중 - 지금은 백엔드만). 값 = girl / boy / other(머리말과 같은 잣대
+        # `prompt_head`). 수는 **성별로 거르기 전**에 센다 - 화면이 토글마다 '그걸 켜면 몇 명' 을 보여 줄 수 있게.
+        gender_counts = {"girl": 0, "boy": 0, "other": 0}
+        for _gk, _name, data in chars:
+            gender_counts[self.prompt_head(data)] += 1
+        wanted = {str(g or "").strip().lower() for g in (genders or [])} & set(gender_counts)
+        if wanted:
+            chars = [item for item in chars if self.prompt_head(item[2]) in wanted]
+        # 작품 칩은 **지금 걸린 것들**에서 뽑는다. 예전에는 검색어를 작품 **이름**에
+        # 맞춰 보는 딴 길(`build_groups`)로 뽑아서, 캐릭터 이름을 치면 칩이 거의
+        # 안 떴다(실측: `elysia` -> 0개). 작품을 이미 골랐으면 셀 것이 하나뿐이라
+        # 세지 않는다 - 그 때 화면은 **푸는 칩** 하나만 보여 준다.
+        scope: list[dict[str, Any]] = []
+        if group_key == self.GROUP_ALL:
+            counts: dict[str, int] = {}
+            for gk, _name, _data in chars:
+                counts[gk] = counts.get(gk, 0) + 1
+            scope = [
+                {"key": key, "count": count}
+                for key, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            ][:self.SCOPE_CHIP_LIMIT]
         thumbs = self.thumb_index()
         if thumb_first:
             chars.sort(
@@ -495,6 +1179,13 @@ class CharacterViewerService:
             "total": total,
             "total_pages": total_pages,
             "thumb_first": bool(thumb_first),
+            "recent_only": bool(recent_only),
+            "recent_since": self.recent_since(),
+            "favorites_only": bool(favorites_only),
+            "favorite_count": len(self.favorites()),
+            "genders": sorted(wanted),
+            "gender_counts": gender_counts,
+            "scope": scope,
             "items": [
                 self._serialize_list_item(
                     index,
@@ -510,6 +1201,43 @@ class CharacterViewerService:
             "all_items": all_items,
         }
 
+    def _listed_extra_members(self) -> dict[str, list[tuple[tuple[str, str], str]]]:
+        """그룹 -> [((주그룹, 이름), 성별)] - 그룹 사전(`copyright_groups.json`) 명단에 있는 추가 소속만.
+
+        인원을 세는 길(`_group_counts` · 색인 없는 성별 인원)은 도감(28MB)을 읽지 않는다 - 대신 그룹 사전 명단으로
+        목록 길(색인 · `_extra_chars`)과 같은 규칙을 맞춘다: 낡은 키는 빼고, 그 그룹에 같은 이름이 주 소속이면 뺀다."""
+        listed: dict[str, dict[str, str]] = {}
+        for group_key, data in self.groups().items():
+            if str(group_key).startswith("_") or not isinstance(data, dict):
+                continue
+            names = listed.setdefault(group_key, {})
+            for gender in ("girl", "boy"):
+                for entry in data.get(gender, []) or []:
+                    name = entry.get("name") if isinstance(entry, dict) else entry
+                    if isinstance(name, str):
+                        names.setdefault(name, gender)
+        out: dict[str, list[tuple[tuple[str, str], str]]] = {}
+        for group_key, members in self.extra_members().items():
+            own = listed.get(group_key, {})
+            kept = [((primary, name), listed[primary][name]) for primary, name in members
+                    if name in listed.get(primary, {}) and name not in own]
+            if kept:
+                out[group_key] = kept
+        return out
+
+    def _extra_chars(self, group_key: str, seen: set[tuple[str, str]]):
+        """추가 소속으로 그 그룹에 나오는 (주그룹, 이름, 데이터) - 도감에 없는 것 · 이미 있는 것 · 같은 이름이 그 그룹에
+        주 소속으로 있는 것은 뺀다(색인 길과 같은 규칙)."""
+        analysis = self.analysis()
+        own = analysis.get(group_key) or {}
+        out = []
+        for primary, name in self.extra_members().get(group_key, ()):
+            data = (analysis.get(primary) or {}).get(name)
+            if isinstance(data, dict) and (primary, name) not in seen and name not in own:
+                seen.add((primary, name))
+                out.append((primary, name, data))
+        return out
+
     def _get_character(self, group_key: str, name: str) -> dict[str, Any]:
         data = (self.analysis().get(group_key, {}) or {}).get(name)
         if not isinstance(data, dict):
@@ -524,11 +1252,21 @@ class CharacterViewerService:
                 return variant
         raise KeyError(f"Variant not found: {variant_label}")
 
-    def _variant_items(self, data: dict[str, Any], variant: dict[str, Any] | None):
+    # 기본(Default) 보기의 의상 문턱. 기본 보기는 여러 옷이 섞인 분포라 변형(60%)보다 낮게 - 40% 면 평균 5.5개로
+    # 대표 의상만 남는다(miku = shirt · necktie · detached sleeves · skirt · sleeveless / 여러 옷의 artoria = 0개).
+    # 데이터는 `tools/add_default_attire.py` 가 30% 이상만 저장한다.
+    DEFAULT_ATTIRE_MIN_PCT = 40.0
+
+    def _variant_items(self, data: dict[str, Any], variant: dict[str, Any] | None, default_attire: bool = False):
+        """(색, 특징, 의상). 기본 보기의 의상은 `default_attire=True`(상세보기 표시)일 때만 준다 - 프롬프트
+        (`build_prompt`)는 예전대로 기본 보기에 의상을 싣지 않는다(생성 결과가 바뀐다 - 사용자 결정 전)."""
         if variant is None:
             pc_items = list(data.get("personal_color", []) or [])
             ch_items = list(data.get("characteristics", []) or [])
-            attire_items: list[dict[str, Any]] = []
+            attire_items: list[dict[str, Any]] = (
+                [entry for entry in (data.get("attire", []) or [])
+                 if isinstance(entry, dict) and entry.get("pct", 0) >= self.DEFAULT_ATTIRE_MIN_PCT]
+                if default_attire else [])
             dist = (data.get("breast_size", {}) or {}).get("distribution", []) or []
             if dist:
                 ch_items.insert(0, max(dist, key=lambda entry: entry.get("pct", 0)))
@@ -556,7 +1294,7 @@ class CharacterViewerService:
     ) -> dict[str, Any]:
         data = self._get_character(group_key, name)
         variant = self._resolve_variant(data, variant_label)
-        pc_items, ch_items, attire_items = self._variant_items(data, variant)
+        pc_items, ch_items, attire_items = self._variant_items(data, variant, default_attire=True)
         prompt_payload = self.build_prompt(group_key, name, variant_label, options or {}, api_mode)
         variants = [
             {"label": "", "name": "Default", "rows": int(data.get("total_rows", 0) or 0)}
@@ -573,10 +1311,12 @@ class CharacterViewerService:
             "group": group_key,
             "character": name,
             "count": int(data.get("total_rows", 0) or 0),
+            "danbooru_posts": data.get("danbooru_posts"),
             "gender": data.get("gender", ""),
             "aliases": data.get("aliases", []) or [],
             "variant": variant_label,
             "variants": variants,
+            "favorite": self.is_favorite(group_key, name),
             "thumbnail_url": self._thumb_url(group_key, name, variant_label),
             "default_thumbnail_url": self._thumb_url(group_key, name),
             "sections": {
@@ -595,6 +1335,50 @@ class CharacterViewerService:
     @staticmethod
     def _escape_sd_tag(tag: str) -> str:
         return str(tag or "").replace("(", r"\(").replace(")", r"\)")
+
+    @classmethod
+    def copyright_weight(cls, posts: int | None) -> float:
+        """게시물 수 -> 작품명 가중치. 1.0 = 그대로. 스냅숏에 없으면(개명 · 4월 이후) 0.5."""
+        if posts is None:
+            return 0.5
+        if posts < 80:          # 40 미만도 그대로(사전에서 빼지는 않는다)
+            return 1.0
+        if posts < 100:
+            return 0.7
+        if posts < 150:
+            return 0.6
+        return 0.5
+
+    def copyright_part(self, group_key: str, name: str, data: dict[str, Any], is_nai: bool = True) -> str:
+        """이름 뒤에 붙일 작품명 조각. 빈 문자열 = 붙이지 않는다.
+
+        · 붙이는 작품명 = 엔트리 `copyright`(없으면 그룹). `original` 은 작품명이 아니다 - 붙이지 않는다(작가는
+          `display_name` 이 이름에 붙인다).
+        · 이름 끝 괄호가 그 작품(`work_in_name`)이면 음수로 - `-0.7::mega man (series) ::` · BA 는 `-1::blue archive ::`.
+        · 그 밖에는(의상 · 작가 괄호만 있는 이름 포함 - `gawr gura (2nd costume)`) 게시물 수 구간의 가중치(`copyright_weight`).
+        """
+        group = str(group_key or "").strip()
+        work = str(data.get("copyright") or group).strip()
+        if not group or group == self.ORIGINAL_GROUP or not work or work == self.ORIGINAL_GROUP:
+            return ""
+        if data.get("work_in_name"):
+            weight = self.NEGATIVE_COPYRIGHT.get(work.lower(), self.SERIES_TAIL_WEIGHT)
+            # 음수 가중치는 NAI 구문에서만 뜻이 있다.
+            return f"{weight:g}::{work} ::" if is_nai else ""
+        posts = data.get("danbooru_posts")
+        weight = self.copyright_weight(int(posts) if isinstance(posts, (int, float)) else None)
+        if weight == 1.0:
+            return work if is_nai else self._escape_sd_tag(work)
+        if is_nai:
+            return f"{weight:g}::{work} ::"
+        return f"({self._escape_sd_tag(work)}:{weight:g})"
+
+    def display_name(self, group_key: str, name: str, data: dict[str, Any]) -> str:
+        """original 캐릭터는 `이름 (작가)` 로 불러야 나온다(usami taiga -> usami taiga (fu-ta))."""
+        artist = str(data.get("artist") or "").strip()
+        if group_key == self.ORIGINAL_GROUP and artist and "(" not in name:
+            return f"{name} ({artist})"
+        return name
 
     def build_prompt(
         self,
@@ -621,7 +1405,7 @@ class CharacterViewerService:
         elif cosplay_mode and cosplay_char:
             char_name = cosplay_char if is_nai else self._escape_sd_tag(cosplay_char)
         else:
-            char_name = name
+            char_name = self.display_name(group_key, name, data) if current.get("auto_copyright") else name
             if variant_label:
                 char_name = f"{char_name} ({variant_label.replace('_', ' ')})"
             if not is_nai:
@@ -669,13 +1453,25 @@ class CharacterViewerService:
                 if tag not in self.TAG_EXCLUDE:
                     tags.append(self.TAG_REPLACE.get(tag, tag))
 
+        # 머리말 = 사전의 성별(사용자 지시 2026-10-21 - 남성에게도 girl 이 붙었다). 비인간은 other
+        # (`tools/mark_nonhuman_characters.py` · 코퍼스 no humans 비율 >= 0.3). 가슴 크기 · loli 치환은 여성 기준이라
+        # 남성 · 비인간에는 싣지 않는다(pikachu -> large breasts).
+        # 코스프레는 예전대로(girl · 태그 그대로) - 착용자 · 의상 캐릭터가 갈리고 사용자가 적은 태그가 섞인다(Codex 3차).
+        head = "girl" if cosplay_mode else self.prompt_head(data)
+        if head != "girl":
+            tags = [tag for tag in tags if tag not in self.FEMALE_ONLY_TAGS]
+
         prefix_parts: list[str] = []
         if char_name:
             if is_nai:
-                prefix_parts.append("girl")
+                prefix_parts.append(head)
             prefix_parts.append(char_name)
-            if current.get("auto_copyright") and group_key:
-                prefix_parts.append(group_key if is_nai else self._escape_sd_tag(group_key))
+            # 이름 숨김 · 코스프레에는 붙이지 않는다(이름 자리가 그 캐릭터가 아니다).
+            if (current.get("auto_copyright") and group_key and not current.get("hide_charname")
+                    and not (cosplay_mode and cosplay_char)):
+                part = self.copyright_part(group_key, name, data, is_nai)
+                if part:
+                    prefix_parts.append(part)
         character_prompt = (", ".join(prefix_parts) + ", " if prefix_parts else "") + ", ".join(tags)
         return {
             "character_prompt": character_prompt.strip().strip(","),
@@ -684,6 +1480,12 @@ class CharacterViewerService:
             "cosplay_excluded_pc": cosplay_excluded_pc,
             "options": current,
         }
+
+    @staticmethod
+    def prompt_head(data: dict[str, Any] | None) -> str:
+        """캐릭터 프롬프트 머리말 - girl / boy / other(사전 `gender`). 모르면 girl(옛 동작)."""
+        gender = str((data or {}).get("gender") or "").strip().lower()
+        return gender if gender in ("boy", "other") else "girl"
 
     def build_generation_overrides(self, payload: dict[str, Any], api_mode: str = "NAI") -> dict[str, Any]:
         group_key = str(payload.get("group") or "")
@@ -703,6 +1505,18 @@ class CharacterViewerService:
         if not request_id:
             raise ValueError("request_id is required")
         is_nai = str(api_mode or "NAI").upper() == "NAI"
+        # Prefix 의 인원 태그를 캐릭터 머리말에 맞춘다 - 기본 Prefix 가 `1girl, ...` 라 남성 · 비인간이
+        # 메인 `1girl` + 캐릭터 `boy, link` 로 부딪쳤다(Codex 리뷰 2026-10-21). 다른 인원 태그는 그대로 둔다.
+        # 인원 태그가 **하나**일 때만 바꾼다 - 사용자가 `1girl, 1boy` 처럼 여럿을 적었으면 그 구성을 지킨다(Codex 재리뷰).
+        # `2boys` · `multiple girls` 같은 인원 태그가 하나라도 더 있으면 여럿 구성이다 - 그대로 둔다(Codex 3차).
+        # 코스프레도 그대로(머리말이 예전대로 girl 이다).
+        count_tag = self.HEAD_COUNT_TAGS[self.prompt_head(data)]
+        prefix_parts = self._split_tags(prefix_text)
+        count_slots = [i for i, tag in enumerate(prefix_parts) if self._PERSON_COUNT.match(tag.strip().lower())]
+        if (len(count_slots) == 1 and prefix_parts[count_slots[0]].lower() in self.HEAD_COUNT_TAGS.values()
+                and not payload.get("cosplay_enabled")):
+            prefix_parts[count_slots[0]] = count_tag
+            prefix_text = ", ".join(prefix_parts)
         width, height = 896, 1152
         snapshot = {
             "group_key": group_key,
@@ -735,14 +1549,14 @@ class CharacterViewerService:
                 overrides["uc"] = [str(payload.get("character_uc") or "")]
             return overrides
 
-        char_tags = [tag for tag in self._split_tags(char_prompt) if tag.lower() != "girl"]
+        char_tags = [tag for tag in self._split_tags(char_prompt) if tag.lower() not in ("girl", "boy", "other")]
         char_name_tags = char_tags[:1]
         char_trait_tags = char_tags[1:]
         prefix_tags = self._split_tags(prefix_text)
         postfix_tags = self._split_tags(postfix_text)
         insert_idx = 0
         for index, tag in enumerate(prefix_tags):
-            if "girl" in tag.lower():
+            if tag.lower() in self.HEAD_COUNT_TAGS.values() or "girl" in tag.lower():
                 insert_idx = index + 1
                 break
         merged = prefix_tags[:insert_idx] + char_name_tags + prefix_tags[insert_idx:] + char_trait_tags + postfix_tags
@@ -765,6 +1579,7 @@ class CharacterViewerService:
             json.dump(index, handle, ensure_ascii=False, indent=2)
         tmp_path.replace(self.thumb_index_path)
         self._thumb_index = index
+        self._invalidate_search("thumbs")
 
     def thumbnail_path(self, group_key: str, name: str, variant_label: str = "") -> Path:
         filename = self.thumb_index().get(self._thumb_key(group_key, name, variant_label))
@@ -775,22 +1590,74 @@ class CharacterViewerService:
             raise FileNotFoundError("thumbnail not found")
         return path
 
-    def preview_pack(self) -> dict[str, str]:
-        """번들 미리보기 팩(`data/character_preview_thumbs.json`). 처음 쓸 때만 읽는다.
-
-        **사용자 썸네일의 폴백이다 — 덮지 않는다.** 우선순위는 사용자 지정이다:
-
-            1순위  user-data/data/character_thumbnails/  (사용자가 만든 것)
-            2순위  이 팩                                  (번들, 256px webp q72)
-
-        9,738명 전부를 넣으면 92MB 라 릴리즈에 다 담지 않는다. 빈도 상위 N명만 담고
-        (`tools/build_character_preview_pack.py --limit`), 나머지는 지금처럼 이니셜 타일이다.
-        """
+    def preview_pack(self):
+        """Key-only membership; a value is read only by preview_thumb."""
         if self._preview_pack is None:
-            data = self._load_json(self.preview_path, {})
-            thumbs = data.get("thumbs") if isinstance(data, dict) else None
-            self._preview_pack = thumbs if isinstance(thumbs, dict) else {}
+            from core.character_preview_index import PreviewKeyIndex
+            self._preview_pack = PreviewKeyIndex(self.preview_path, self.preview_index_cache_path)
         return self._preview_pack
+
+    def extension_pack(self):
+        """최초 색인 뒤에는 키만 조회한다. 그림 본문은 요청한 오프셋만 읽는다."""
+        if self._extension_keys is not None:
+            return self._extension_keys
+        with self._extension_lock:
+            if self._extension_keys is None:
+                try:
+                    if self.extension_pack_path.with_suffix(".corrupt").exists():
+                        self._extension_keys = {}
+                        return self._extension_keys
+                    index = PreviewKeyIndex(
+                        self.extension_pack_path, self.extension_index_cache_path,
+                        extension=True, source_fingerprint=character_pack_fingerprint(self.extension_pack_path))
+                    if index.signature is not None:
+                        self._extension_rev = f"{index.signature[2]}-{index.signature[1]}"
+                    self._extension_keys = index
+                except (OSError, ValueError, KeyError, TypeError):
+                    self._extension_keys = {}
+                    if character_pack_fingerprint(self.extension_pack_path) is not None:
+                        self._mark_extension_pack_corrupt()
+            return self._extension_keys
+
+    def extension_pack_lock(self):
+        """Pure shared lock for readiness/index writes, reads, and replacement."""
+        return self._extension_lock
+
+    def _mark_extension_pack_corrupt(self):
+        # Persist the failure for readiness/retry, including across a restart.
+        # Only a successfully validated installation clears this marker.
+        self._extension_keys = {}
+        self._invalidate_search("pack")
+        self.extension_pack_path.with_suffix(".corrupt").write_text("corrupt\n", encoding="ascii")
+
+    def invalidate_extension_pack(self) -> None:
+        with self._extension_lock:
+            self._extension_keys = None
+            self._extension_rev = "0"
+            self._invalidate_search("pack")
+
+    @contextmanager
+    def replacing_extension_pack(self):
+        # ⚠️ 오프셋 읽기는 잠금 안에서 핸들을 닫는다. 교체가 끝날 때까지 다시 열지 못하게 한다.
+        with self._extension_lock:
+            self.invalidate_extension_pack()
+            self.extension_index_cache_path.unlink(missing_ok=True)
+            try:
+                yield
+            finally:
+                self.invalidate_extension_pack()
+
+    def _extension_thumb(self, key: str) -> bytes | None:
+        with self._extension_lock:
+            pack = self.extension_pack()
+            if key not in pack:
+                return None
+            try:
+                import base64
+                return base64.b64decode(pack[key], validate=True)
+            except (OSError, ValueError, KeyError, TypeError):
+                self._mark_extension_pack_corrupt()
+                return None
 
     def preview_thumb(self, group_key: str, name: str, variant_label: str = "") -> bytes | None:
         """폴백 미리보기 이미지 바이트. 없으면 None.
@@ -800,6 +1667,10 @@ class CharacterViewerService:
         """
         if str(variant_label or ""):
             return None
+        # 확장 팩 먼저 - thumbnail_source 와 같은 순서(사용자 > 확장 > 번들).
+        ext = self._extension_thumb(f"{group_key}::{name}")
+        if ext:
+            return ext
         enc = self.preview_pack().get(f"{group_key}::{name}")
         if not enc:
             return None
@@ -813,12 +1684,14 @@ class CharacterViewerService:
         """사용자 썸네일이 없어도 폴백이 있으면 True — 그리드가 이니셜 대신 그림을 청한다.
 
         ⚠️ `thumbnail_source()` 의 kind 와 **정의상 같은 판정**이다(인덱스 항목 또는 팩).
-        여기는 stat 을 하지 않는다 — `include_all=True` 목록이 전 캐릭터(11,890명)를
+        팩의 최초 색인 로딩 뒤에는 키 집합만 조회한다 — `include_all=True` 목록이 전 캐릭터를
         직렬화하면서 이 판정을 쓰기 때문에 syscall 을 붙이면 통째로 느려진다.
         """
         if self.thumb_index().get(self._thumb_key(group_key, name, variant_label)):
             return True
-        return not str(variant_label or "") and f"{group_key}::{name}" in self.preview_pack()
+        return not str(variant_label or "") and (
+            f"{group_key}::{name}" in self.preview_pack()
+            or f"{group_key}::{name}" in self.extension_pack())
 
     def delete_thumbnail(self, group_key: str, name: str, variant_label: str = "") -> dict[str, Any]:
         """Delete ONE image's thumbnail: the .webp file AND its index entry.

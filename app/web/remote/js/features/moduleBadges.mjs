@@ -1,3 +1,6 @@
+// 캐릭터 글의 `#주석` 은 나가지 않는다 - 토큰을 어림할 때도 걷는다(캐릭터 패널들과 한 벌을 나눠 쓴다).
+import {stripCommentText} from './promptCommentLayer.mjs?v=20261011-cmt5';
+
 export function createModuleBadges({
   document,
   getMode,
@@ -9,6 +12,7 @@ export function createModuleBadges({
   openParamsTab,
   setAnimaWeight,
   openComfyUiTools,
+  getComfyEngine = () => 'external',
 }) {
   const activatedSummary = document.getElementById('activatedSummary');
   const activatedFooter = document.getElementById('promptTokenFooter');
@@ -192,14 +196,16 @@ export function createModuleBadges({
     return part;
   }
 
-  function createWorkflowPart() {
+  function createWorkflowPart(managed = false) {
     const hasCustom = comfyUiStatus.workflowHasCustom;
     const isFree = ['bypass', 'free'].includes(String(comfyUiStatus.workflowType || '').trim().toLowerCase());
     const part = document.createElement('button');
     part.type = 'button';
-    part.className = `activated-summary-part ${hasCustom ? 'comfyui-workflow-custom' : 'comfyui-workflow-basic'}`;
-    part.textContent = isFree ? 'Bypass Workflow' : (comfyUiStatus.workflowLabel || (hasCustom ? 'Custom Workflow' : 'Basic Workflow'));
-    part.title = 'COMFYUI 전용 도구';
+    part.className = `activated-summary-part ${hasCustom && !managed ? 'comfyui-workflow-custom' : 'comfyui-workflow-basic'}`;
+    // 관리형 ANIMA 엔진은 NAIA 가 고정 그래프를 쓴다 - 외부 ComfyUI 의 워크플로(기본 · 커스텀 · 바이패스)는 쓰지 않는다
+    part.textContent = managed ? 'ANIMA 엔진'
+      : (isFree ? 'Bypass Workflow' : (comfyUiStatus.workflowLabel || (hasCustom ? 'Custom Workflow' : 'Basic Workflow')));
+    part.title = managed ? 'ANIMA 전용 도구' : 'COMFYUI 전용 도구';
     part.addEventListener('click', event => {
       event.stopPropagation();
       if (typeof openComfyUiTools === 'function') openComfyUiTools();
@@ -222,13 +228,15 @@ export function createModuleBadges({
     if (activatedFooter) activatedFooter.classList.add('has-activated');
     if (activatedWrap) activatedWrap.classList.add('has-activated-summary');
 
-    const isFreeWorkflow = ['bypass', 'free'].includes(String(comfyUiStatus.workflowType || '').trim().toLowerCase());
-    const mode = normalizeSamplingMode(comfyUiStatus.samplingMode);
+    // 관리형 ANIMA 엔진 = ANIMA 고정(사용자 지정 09-27: EPS · V-Pred 미지원) - 서버에 남은 플래그 값과 무관하다
+    const managed = getComfyEngine() === 'managed';
+    const isFreeWorkflow = !managed && ['bypass', 'free'].includes(String(comfyUiStatus.workflowType || '').trim().toLowerCase());
+    const mode = managed ? 'anima' : normalizeSamplingMode(comfyUiStatus.samplingMode);
     activatedSummary.append(createParamsPart('comfyui-mode', `Mode : ${isFreeWorkflow ? 'Bypass' : displaySamplingMode(mode)}`));
     appendBullet();
     activatedSummary.append(createWeightPart(`가중치 : ${formatAnimaWeight(comfyUiStatus.animaWeight)}`));
     appendBullet();
-    activatedSummary.append(createWorkflowPart());
+    activatedSummary.append(createWorkflowPart(managed));
   }
 
   function renderWebUiSummary() {
@@ -372,12 +380,48 @@ export function createModuleBadges({
     }
   }
 
+  /** 켜진 슬롯의 글 - Connect 자식은 제 글이 비어도 앞 슬롯의 글을 물려받아 나간다(Codex 09-30).
+   *  📌 고정 슬롯(pinned: uuid -> {prompt, uc})은 그 값이 나가고, 자식도 그 값을 물려받는다. */
+  function enabledSlotTexts(characters, pinned = null) {
+    const slots = (characters || []).filter(item => item && item.enabled);
+    const pinOf = item => {
+      const pin = pinned && pinned[String(item.slot_uuid || '')];
+      return pin ? String(typeof pin === 'object' ? pin.prompt || '' : pin).trim() : '';
+    };
+    const own = new Map(slots.map(item => [String(item.slot_uuid || ''),
+      pinOf(item) || String(item.prompt || '').trim()]));
+    return slots.map(item => {
+      if (pinOf(item)) return pinOf(item);
+      const link = String(item.connect_to || '').trim();
+      return [link ? own.get(link) || '' : '', String(item.prompt || '').trim()].filter(Boolean).join(', ');
+    }).filter(Boolean);
+  }
+
   function updateCharacter(m) {
     const btn = document.querySelector('.module-btn[data-module="character"]');
     const badge = document.getElementById('badgeChar');
     if (!badge || !btn) return;
 
-    const promptText = (m.processed_characters || []).filter(Boolean).join(' ');
+    // 다음 Generate 에 나가는 글로 어림한다 - 백엔드가 계산한 출처(applied.source)대로 가른다(Codex 09-30 2차: 길이로
+    // 가르면 조건부 규칙이 캐릭터를 모두 뺀 빈 목록이 슬롯 글로 되살아났다):
+    //   override · rolled -> 그 목록(비었으면 0) · none -> 0 · fresh -> 켜진 슬롯의 글(📌 고정은 그 값).
+    // 굴려 둔 값이 없을 때 0 을 내걸면 "캐릭터가 안 들어간다" 로 읽힌다(사용자 제보 2026-09-30: Activated 2 Characters
+    // 인데 Character 0). 옛 서버(applied 없음)는 굴려 둔 값 -> 없으면 슬롯 글.
+    // ⚠️ 모듈이 꺼졌으면 비운다(조건부 override 는 꺼져도 나간다 - 백엔드의 첫 순위) - 토큰 칸은 개수가 0 이어도
+    //    글로 다시 어림한다(Codex 09-30: 꺼졌는데 Character 5).
+    const view = m.applied && typeof m.applied === 'object' ? m.applied : null;
+    const source = view ? String(view.source || '') : '';
+    let texts;
+    if (source === 'override' || source === 'rolled') texts = view.characters || [];
+    else if (source === 'none' || !m.activated) texts = [];
+    else if (source === 'fresh') texts = enabledSlotTexts(m.characters, view.pinned);
+    else {
+      const rolled = (m.processed_characters || []).filter(Boolean);
+      texts = rolled.length ? rolled : enabledSlotTexts(m.characters);
+    }
+    // ⚠️ 슬롯마다 주석을 **걷은 뒤에** 잇는다. 그대로 이으면 앞 슬롯의 `#memo` 가 뒤 슬롯의 글까지 한 토막으로 삼켜
+    //    어림이 0 이 된다(실제로는 뒤 슬롯이 나간다 - Codex 리뷰 2026-10-11).
+    const promptText = texts.map(value => stripCommentText(String(value || '')).trim()).filter(Boolean).join(' ');
     const tokenCount = Number.isFinite(Number(m.character_token_count))
       ? Number(m.character_token_count)
       : estimateTokenCount(promptText, getMode());
@@ -422,7 +466,8 @@ export function createModuleBadges({
     const badge = document.getElementById('badgeCharRef');
     if (!badge || !btn) return;
 
-    const enabledCount = (m.frames || []).filter(frame => frame.is_enabled).length;
+    // is_blocked = 켜 두었어도 이 모델이 못 받는 칸(V4.5 의 Outfit · 2026-11-25) - 나가지 않으니 세지 않는다
+    const enabledCount = (m.frames || []).filter(frame => frame.is_enabled && !frame.is_blocked).length;
     activatedCounts.reference = enabledCount;
     if (!enabledCount) {
       badge.classList.add('hidden');

@@ -4,8 +4,24 @@ export function createConditionalPromptPanel({
   onModTextEdit,
   setModuleParam,
   bindTagAssist = () => {},
+  // ⚠️ `window.confirm` 을 쓰면 안 된다 - Electron 에서 네이티브 모달이 뜨거나
+  //    아예 안 뜬다(v5ScenePanel 주석과 같은 함정). 앱 대화상자를 받아 쓰고,
+  //    없으면 그때만 네이티브로 내려간다.
+  confirmDialog = null,
+  // 떠 있는 창(conditionalPromptWindow.mjs, 사용자 지정 2026-09-26)이 넘기는 전용 요소.
+  // 예전엔 모든 좌측 모듈이 함께 쓰는 #modulePopupBody 에 그렸다 - 안 넘기면 그대로 그리로 간다.
+  moduleBody: hostElement = null,
+  // 프리셋 동반 창의 본문. 있으면 프리셋 판을 **거기에** 그린다(창 안 팝오버 대신).
+  presetHost = null,
+  togglePresets = null,
+  isPresetsOpen = () => false,
+  // 'Test Rules / Simulation' 동반 창의 본문과 여는 함수(사용자 지정 2026-09-26: 본 창엔 공간이 모자라다).
+  simHost = null,
+  showSimulation = null,
 }) {
-  const moduleBody = document.getElementById('modulePopupBody');
+  const moduleBody = hostElement || document.getElementById('modulePopupBody');
+  // 떠 있는 창 안이면 컴팩트 배치로 그린다(칸 이름표를 줄이고 한 줄로 모은다).
+  const windowed = Boolean(hostElement);
   const sendModuleParam = setModuleParam || ((moduleId, key, value) => {
     if (typeof globalThis.setModuleParam === 'function') {
       globalThis.setModuleParam(moduleId, key, value);
@@ -26,11 +42,28 @@ export function createConditionalPromptPanel({
   let presetDialogName = '';
   let presetDialogMode = 'empty';
   let presetDialogSource = '';
+  // 서버가 "이 이름은 이미 있다" 고 되돌려 보낸 내용. 여기에 옮겨 두고 상자를 그린다.
+  let overwritePrompt = null;
+  // 그 상자에서 [덮어쓰기] 를 누르면 **그대로 다시 보낼** 요청. 책을 통째로 다시
+  // 만들면 그 사이 편집이 섞이므로 보낸 것을 그대로 쥐고 있는다.
+  let pendingSavePayload = null;
   let dirty = false;
   let bound = false;
   let lastRenderedStructureSignature = '';
   let deferredFocusedRenderState = null;
   let deferredFocusTarget = null;
+  // 실행 기록은 접어 둔다(컴팩트 창) - 펼침은 다시 그려도 유지되게 여기 쥔다.
+  let logOpen = false;
+  let lastPresetHostSignature = '';
+  let lastRenderedRuleId = null;
+  let lastSelectedIndex = -1;
+  // 서버가 마지막으로 보낸 v2 규칙 글 - 에코가 '규칙은 그대로' 인지 가르는 기준(편집 보존).
+  let lastServerRulesV2 = null;
+  // Test Rules / Simulation 창의 상태. 결과는 서버가 **그 응답에만** 싣는다 - 여기 옮겨 쥔다.
+  let lastSimulation = null;
+  let simRunning = false;
+  let simStale = false;
+  let simShowFull = false;
 
   function safeText(value) {
     return value == null ? '' : String(value);
@@ -130,6 +163,7 @@ export function createConditionalPromptPanel({
       condition: emptyCondition('tag'),
       action: emptyAction('append_list'),
       raw_dsl: null,
+      source_text: null,   // 새로 만든 규칙은 출처가 없다 — 늘 재생성한다
     };
   }
 
@@ -183,7 +217,7 @@ export function createConditionalPromptPanel({
   function normalizeRule(rule, index) {
     const raw = rule && typeof rule === 'object' ? rule : emptyRule(index);
     const kind = raw.kind === 'raw' ? 'raw' : 'block';
-    return {
+    const normalized = {
       id: safeText(raw.id) || newId(),
       name: safeText(raw.name),
       enabled: raw.enabled !== false,
@@ -192,7 +226,22 @@ export function createConditionalPromptPanel({
       condition: normalizeCondition(raw.condition),
       action: normalizeAction(raw.action),
       raw_dsl: raw.raw_dsl == null ? null : safeText(raw.raw_dsl),
+      // 이 규칙이 만들어진 원문 한 줄(서버가 실어 보낸다).
+      source_text: raw.source_text == null ? null : safeText(raw.source_text),
     };
+    // ⚠️ "아직 안 고쳤나" 의 기준점. **서버에서 갓 온 규칙에만 찍는다.**
+    //    서버는 이 규칙을 `source_text` 를 파싱해 만들었으므로, 그 순간의 "블록에서
+    //    다시 만든 줄" 은 원문과 같은 뜻이다. 나중에 그 값이 달라져 있으면 사용자가
+    //    고쳤다는 뜻이다.
+    //
+    //    ⚠️ 이미 찍혀 있으면 **다시 찍지 않는다.** 블록을 고칠 때마다
+    //    `render(currentState)` 가 돌고 그 안에서 이 함수가 다시 불리는데, 그때 새로
+    //    찍으면 기준점이 편집을 따라가 영영 "안 고침" 으로 남는다 - 실제로 태그를
+    //    더했는데 미리보기가 원문 그대로였다(라이브에서 잡음).
+    normalized._source_generated = raw._source_generated !== undefined
+      ? raw._source_generated
+      : generatedRuleLine(normalized);
+    return normalized;
   }
 
   function fallbackBookFromDsl(text, engineOptions = {}) {
@@ -358,6 +407,10 @@ export function createConditionalPromptPanel({
     syncScroll(element);
     const key = element.dataset.condRuleKey || 'rules';
     onModTextEdit('conditional_prompt', key, element.value);
+    if (lastSimulation && !simStale) {
+      simStale = true;
+      renderSimHost();
+    }
   }
 
   function syncScroll(element) {
@@ -419,7 +472,8 @@ export function createConditionalPromptPanel({
     return 'main+=';
   }
 
-  function serializeRule(rule) {
+  /** 원문을 보지 않고 **블록에서 다시 만든** DSL 라인 (백엔드 `_serialize_generated`). */
+  function generatedRuleLine(rule) {
     if (!rule) return '';
     if (rule.kind === 'raw') {
       const line = safeText(rule.raw_dsl).trim();
@@ -429,6 +483,20 @@ export function createConditionalPromptPanel({
     }
     const line = `(${serializeCondition(rule.condition, true)}):${serializeAction(rule.action)}`;
     return rule.enabled ? line : `#${line}`;
+  }
+
+  /** 원문이 지금 규칙과 같은 뜻이면 **원문 그대로**, 아니면 재생성.
+   *
+   *  백엔드(`dsl_serializer.serialize_rule`)와 같은 규칙이다. 여기엔 DSL 파서가
+   *  없으므로 원문을 다시 파싱하는 대신, 규칙이 도착한 순간 찍어 둔 생성본
+   *  (`_source_generated`)과 지금 생성본을 견준다 — 같으면 안 고친 것이다.
+   */
+  function serializeRule(rule) {
+    if (!rule) return '';
+    const generated = generatedRuleLine(rule);
+    const source = safeText(rule.source_text);
+    if (source.trim() && rule._source_generated === generated) return source;
+    return generated;
   }
 
   function serializeRulebook(book) {
@@ -513,6 +581,11 @@ export function createConditionalPromptPanel({
   function markDirty() {
     dirty = true;
     if (currentState) currentState.simulation = null;
+    // 옆 창의 결과는 지우지 않고 '규칙이 바뀌었다' 고만 알린다(다시 실행은 사용자가).
+    if (lastSimulation && !simStale) {
+      simStale = true;
+      renderSimHost();
+    }
     updateDynamicText();
   }
 
@@ -524,11 +597,16 @@ export function createConditionalPromptPanel({
       name: book.name || '',
       description: book.description || '',
       engine_options: book.engine_options,
-      rules: book.rules.map(rule => ({
-        ...rule,
-        condition: normalizeCondition(rule.condition),
-        action: normalizeAction(rule.action),
-      })),
+      rules: book.rules.map(rule => {
+        // `_source_generated` 는 **이 화면에서만** 쓰는 표식이다(위 `normalizeRule`).
+        // 서버는 원문을 스스로 다시 파싱해 검산하므로 보낼 필요가 없다.
+        const {_source_generated: _drop, ...rest} = rule;
+        return {
+          ...rest,
+          condition: normalizeCondition(rule.condition),
+          action: normalizeAction(rule.action),
+        };
+      }),
     };
   }
 
@@ -585,6 +663,9 @@ export function createConditionalPromptPanel({
     if (sourcePreset) payload.source_preset = sourcePreset;
     else if (book) payload.book = book;
     if (options.activate) payload.activate = true;
+    if (options.overwrite) payload.overwrite = true;
+    // 서버가 덮어쓰기 확인을 요구하면 이걸 그대로 다시 보낸다.
+    pendingSavePayload = payload;
     sendModuleParam('conditional_prompt', 'preset_save', JSON.stringify(payload));
     if (options.activate && currentState && !sourcePreset) {
       currentState.active_preset = name;
@@ -619,6 +700,16 @@ export function createConditionalPromptPanel({
     updateDynamicText();
   }
 
+  /** 프리셋 삭제 - 한 번 묻고 지운다. 프리셋 파일에는 백업이 없다. */
+  async function askDeletePreset(name) {
+    const message = `프리셋 "${name}" 을(를) 지웁니다. 되돌릴 수 없습니다.`;
+    const ok = (typeof confirmDialog === 'function')
+      ? await confirmDialog(message, {title: '프리셋 삭제', okText: '지우기', cancelText: '취소'})
+      : (typeof globalThis.confirm === 'function' ? globalThis.confirm(message) : true);
+    if (!ok) return;
+    sendModuleParam('conditional_prompt', 'preset_delete', name);
+  }
+
   function focusPresetDialogInput() {
     const input = document.getElementById('condPresetDialogName');
     if (input) {
@@ -631,7 +722,7 @@ export function createConditionalPromptPanel({
     if (currentState?.can_manage_presets === false) return;
     presetDialogName = '';
     presetDialogMode = 'empty';
-    presetDialogSource = safeText(currentState?.active_preset).trim()
+    presetDialogSource = savablePresetName(currentState?.active_preset)
       || safeText(document.getElementById('condPresetSelect')?.value).trim()
       || safeText(currentState?.presets?.[0]?.name).trim();
     presetDialogOpen = true;
@@ -664,10 +755,16 @@ export function createConditionalPromptPanel({
     }
     presetDialogOpen = false;
     presetDialogName = '';
+    // ⚠️ **activate 를 붙이지 않는다.** 예전에는 둘 다 `activate: true` 였고,
+    //    백엔드의 activate 는 **지금 모드의 규칙 칸을 통째로 갈아 끼운다**. 그래서
+    //    Legacy DSL 을 쓰던 사용자가 프리셋을 하나 복제하면 손으로 쓴 규칙이 그
+    //    자리에서 사라졌고(빈 프리셋이면 아예 빈 칸이 됐다), 되돌릴 길이 없었다
+    //    (사용자 제보 2026-09-19, 실측 재현). 만들기는 만들기만 한다 - 쓰려면
+    //    [불러오기] 를 누르면 되고, 그 경로에는 되돌리기가 걸려 있다.
     if (mode === 'clone') {
-      savePreset(name, {sourcePreset: source, activate: true});
+      savePreset(name, {sourcePreset: source});
     } else {
-      savePreset(name, {book: emptyPresetBook(name), activate: true});
+      savePreset(name, {book: emptyPresetBook(name)});
     }
     render(currentState);
   }
@@ -682,10 +779,15 @@ export function createConditionalPromptPanel({
 
     const selected = selectedRule();
     const selectedDsl = document.getElementById('condSelectedDsl');
+    const inlineSimulation = simHost ? null : currentState.simulation;
     if (selectedDsl) {
-      selectedDsl.value = currentState.simulation
-        ? formatSimulationText(currentState.simulation)
+      selectedDsl.value = inlineSimulation
+        ? formatSimulationText(inlineSimulation)
         : (selected ? serializeRule(selected) : '');
+      // 편집하면 시뮬레이션 결과가 지워진다 - 제목·높이도 미리보기로 되돌린다.
+      selectedDsl.closest('.cond-dsl-viewer')?.classList.toggle('has-sim', Boolean(inlineSimulation));
+      const dslTitle = document.getElementById('condSelectedDslTitle');
+      if (dslTitle) dslTitle.textContent = inlineSimulation ? '시뮬레이션 결과' : 'DSL 미리보기 (선택한 규칙)';
     }
     const summary = document.getElementById('condSelectedSummary');
     if (summary) summary.textContent = selected ? `${describeCondition(selected.condition)} → ${describeAction(selected.action)}` : '선택한 규칙 요약이 여기에 표시됩니다.';
@@ -707,15 +809,25 @@ export function createConditionalPromptPanel({
     //    시절의 이야기다. 지금은 **저장·로드가 화면에 보이는 칸을 쓰고 모드를 안
     //    바꾼다** — Legacy 사용자에게도 프리셋이 정상 동작하므로 감출 이유가 없다
     //    (사용자 제보: "Legacy DSL 모드에 여전히 프리셋 없음").
-    const presetControl = m.can_manage_presets
-      ? `<button type="button" class="cond-preset-toggle" data-cond-action="toggle-preset-popover">${escHtml(presetButtonLabel)}</button>
-          ${presetLabel}`
+    // 동반 창이 있으면 단추 하나가 이름까지 보여 준다(따로 띄우던 이름 칩은 뺀다 - 컴팩트).
+    const presetControl = !m.can_manage_presets ? '' : (presetHost
+      ? `<button type="button" class="cond-preset-toggle${isPresetsOpen() ? ' is-open' : ''}" data-cond-action="toggle-preset-popover" title="프리셋 창을 열고 닫습니다">${escHtml(presetButtonLabel)}</button>`
+      : `<button type="button" class="cond-preset-toggle" data-cond-action="toggle-preset-popover">${escHtml(presetButtonLabel)}</button>
+          ${presetLabel}`);
+    // 프리셋을 부르면 이 편집기의 규칙이 통째로 갈린다. 갈리기 전 값을 서버가 한
+    // 세대 쥐고 있으므로, 있을 때만 되돌릴 자리를 내어 준다(본문은 서버에 있다).
+    const undo = m.rules_undo && m.rules_undo.available ? m.rules_undo : null;
+    const undoTitle = undo
+      ? `${safeText(undo.reason) || '규칙 교체'} 직전 규칙으로 되돌립니다${undo.at ? ` (${safeText(undo.at)})` : ''}`
+      : '';
+    const undoControl = undo
+      ? `<button type="button" class="cond-status-chip cond-undo-chip" data-cond-action="undo-rules" title="${escapeAttr(undoTitle)}">↩ 이전 규칙</button>`
       : '';
     return `
       <div class="cond-topbar">
-        <label class="mod-checkbox-item cond-enable-row">
+        <label class="mod-checkbox-item cond-enable-row" title="조건부 프롬프트 활성화">
           <input type="checkbox" ${m.enabled ? 'checked' : ''} data-cond-global="enabled">
-          <span class="mod-checkbox-label">조건부 프롬프트 활성화</span>
+          <span class="mod-checkbox-label">${windowed ? '활성화' : '조건부 프롬프트 활성화'}</span>
         </label>
         <div class="cond-mode-row">
           <button type="button" class="cond-mode-btn ${m.editor_mode !== 'v2' ? 'active' : ''}" data-cond-mode="legacy">Legacy DSL</button>
@@ -723,6 +835,7 @@ export function createConditionalPromptPanel({
         </div>
         <div class="cond-status-row">
           ${presetControl}
+          ${undoControl}
           <a class="cond-guide-link" href="/guides/conditional-prompt.html" data-open-external="1" target="_blank" rel="noopener noreferrer" title="조건부 프롬프트 문법 가이드를 브라우저에서 엽니다">📖 가이드</a>
           <span class="cond-status-chip" id="condDirtyChip">${dirty ? '미적용 변경' : '적용됨'}</span>
         </div>
@@ -760,11 +873,16 @@ export function createConditionalPromptPanel({
     //    ⚠️ 다만 **바이트 단위 원문 보존은 아니다**(정정, 실측): 왕복하면
     //    `(!hair)`->`(*hair)`, 앞뒤 공백 제거, `a|b&c`->`a|(b&c)` 로 정규화된다.
     //    보존되는 것은 **의미**다.
+    // 동반 창이 있으면 판은 거기에 그린다(창 안 팝오버를 쓰지 않는다).
+    const inlinePresetPane = !presetHost && m.can_manage_presets && presetPopoverOpen;
+    const testButton = m.can_test_rules
+      ? `<button class="mod-action-btn mod-start" data-cond-action="test-rules"${simHost ? ' title="검색 샘플 한 줄로 규칙을 돌려 보고, 옆 창에 결과를 띄웁니다"' : ''}>${simHost ? 'Test Rules / Simulation' : 'Test Rules'}</button>`
+      : '';
     moduleBody.innerHTML = `
-      <div class="cond-root${presetPopoverOpen ? ' cond-preset-popover-open' : ''}">
+      <div class="cond-root${presetPopoverOpen && !presetHost ? ' cond-preset-popover-open' : ''}">
         ${renderModeBar(m)}
         <input type="hidden" id="condEditorMode" value="${escapeAttr(m.editor_mode)}">
-        ${m.can_manage_presets && presetPopoverOpen ? renderPresetPane(m) : ''}
+        ${inlinePresetPane ? renderPresetPane(m) : ''}
         ${renderEmptyRulesNotice(m)}
         <div class="cond-rules-section">
           <div class="cond-rules-head">
@@ -776,16 +894,183 @@ export function createConditionalPromptPanel({
           </div>
         </div>
         ${renderLint(m)}
-        ${renderSyntaxGuide()}
-        ${m.can_test_rules ? `<div>
-          <button class="mod-action-btn mod-start" data-cond-action="test-rules">Test Rules</button>
-        </div>` : ''}
-        <div>
-          <div class="mod-section-label">Execution Log</div>
-          <div class="mod-log-viewer" id="condLogViewer">${formatLog(m.log)}</div>
-        </div>
+        ${windowed
+          ? `<div class="cond-foot-row">${renderSyntaxGuide()}${testButton}</div>`
+          : `${renderSyntaxGuide()}${testButton ? `<div>${testButton}</div>` : ''}`}
+        ${renderLog(m)}
         ${renderPresetDialog()}
       </div>`;
+    renderPresetHost(m);
+  }
+
+  /** 실행 기록. 창 안에서는 한 줄로 접어 두고 마지막 줄만 비춘다(누르면 펼친다). */
+  function renderLog(m) {
+    if (!windowed) {
+      return `<div>
+          <div class="mod-section-label">Execution Log</div>
+          <div class="mod-log-viewer" id="condLogViewer">${formatLog(m.log)}</div>
+        </div>`;
+    }
+    const lines = safeText(m.log).split('\n').map(line => line.trim()).filter(Boolean);
+    // 머리줄엔 요약(`=== … ===`)을 비춘다 - 마지막 줄은 대개 네거티브 문장이라 아무 정보가 없었다(사용자 캡처).
+    const summaryLine = lines.find(line => line.startsWith('==='));
+    const last = summaryLine ? summaryLine.replace(/^=+\s*|\s*=+$/g, '') : (lines.length ? lines[lines.length - 1] : '');
+    return `
+      <section class="cond-log-fold${logOpen ? ' is-open' : ''}">
+        <button type="button" class="cond-log-head" data-cond-action="toggle-log" aria-expanded="${logOpen ? 'true' : 'false'}">
+          <span class="cond-log-caret" aria-hidden="true"></span>
+          <span class="cond-log-name">실행 기록</span>
+          <span class="cond-log-meta">${escHtml(last)}</span>
+        </button>
+        <div class="mod-log-viewer" id="condLogViewer"${logOpen ? '' : ' hidden'}>${formatLog(m.log)}</div>
+      </section>`;
+  }
+
+  // ── Test Rules / Simulation 창(사용자 지정 2026-09-26) ─────────────────────────
+  // 예전엔 서버가 만든 글 덩어리(DSL 원문 · `^` 구분자 · 수백 자 최종 프롬프트)를 그대로 보여 줘
+  // 사람이 읽기 어려웠다. 규칙마다 **무엇을 바꿨는지**(서버가 테스트 때만 기록하는 steps)를 칩으로 그린다.
+  const SIM_WHERE = {prefix: '선행', main: '메인', postfix: '후행', neg: '네거티브'};
+
+  function simWhereLabel(where) {
+    if (SIM_WHERE[where]) return SIM_WHERE[where];
+    const match = /^(char|uc):(\d+)$/.exec(safeText(where));
+    if (match) return match[1] === 'uc' ? `캐릭터 ${match[2]} UC` : `캐릭터 ${match[2]}`;
+    return safeText(where);
+  }
+
+  function simConditionLabel(condition) {
+    const text = safeText(condition).trim();
+    if (!text) return '<span class="csim-cond is-always">항상</span>';
+    if (RATING_VALUES.has(text.toLowerCase())) return `<span class="csim-cond">등급 ${escHtml(text.toUpperCase())}</span>`;
+    return `<code class="csim-cond">${escHtml(text)}</code>`;
+  }
+
+  function simChips(tags, kind, already = null) {
+    return (tags || []).map(tag => (already && already.has(tag)
+      ? `<span class="csim-chip same" title="이미 있어서 바뀌지 않았습니다">= ${escHtml(tag)}</span>`
+      : `<span class="csim-chip ${kind}">${kind === 'add' ? '+' : '−'} ${escHtml(tag)}</span>`)).join('');
+  }
+
+  // negBefore: 네거티브 칸에 **이미 있던** 태그 - 규칙이 더해도 합칠 때 겹쳐 빠지므로 '이미 있음' 으로 보인다.
+  function simChangeRow(change, negBefore = null) {
+    const where = `<span class="csim-where">${escHtml(simWhereLabel(change.where))}</span>`;
+    if (change.active !== undefined) {
+      return `<div class="csim-change">${where}<span class="csim-chip ${change.active ? 'add' : 'del'}">${change.active ? '켬' : '끔'}</span></div>`;
+    }
+    const setNote = change.where === 'neg' && change.op === 'set' ? '<span class="csim-note">통째로 교체</span>' : '';
+    const already = change.where === 'neg' && change.op !== 'set' ? negBefore : null;
+    return `<div class="csim-change">${where}${setNote}${simChips(change.added, 'add', already)}${simChips(change.removed, 'del')}</div>`;
+  }
+
+  function splitPromptTags(text) {
+    return safeText(text).split(',').map(tag => tag.trim()).filter(Boolean);
+  }
+
+  function renderSimulationCard(sim) {
+    const notes = '검색 샘플 한 줄로 규칙을 돌려 본 결과입니다(조건부를 켠 것으로 가정). '
+      + '수동 Generate 는 지금 입력에서 네거티브 규칙만 평가하므로 실제 결과와 다를 수 있습니다.';
+    const rerun = `<button type="button" class="csim-rerun" data-cond-action="sim-rerun">다시 실행</button>`;
+    if (simRunning && !sim) {
+      return `<div class="csim-head"><span class="csim-status">실행 중…</span>${rerun}</div>`;
+    }
+    if (!sim) {
+      return `<div class="csim-empty">[Test Rules / Simulation] 을 누르면 검색 샘플 한 줄로 규칙을 돌려 보고 여기에 결과를 보입니다.</div>`;
+    }
+    const sample = sim.sample || {};
+    const sampleChips = [
+      sample.rating ? `<span class="csim-sample">등급 ${escHtml(String(sample.rating).toUpperCase())}</span>` : '',
+      sample.character ? `<span class="csim-sample">${escHtml(sample.character)}</span>` : '',
+      sample.artist ? `<span class="csim-sample">${escHtml(sample.artist)}</span>` : '',
+    ].join('');
+    const flags = [
+      simRunning ? '<div class="csim-flag">다시 실행 중…</div>' : '',
+      simStale ? '<div class="csim-flag stale">규칙이 바뀌었습니다 - [다시 실행] 으로 새 결과를 보세요.</div>' : '',
+    ].join('');
+    if (!sim.ok) {
+      return `<div class="csim-head"><span class="csim-status fail">✗ 실행 실패</span><span class="csim-info" title="${escapeAttr(notes)}">ⓘ</span>${rerun}</div>
+        ${flags}<div class="csim-error">${escHtml(sim.error || '알 수 없는 오류')}</div>`;
+    }
+    const steps = Array.isArray(sim.steps) ? sim.steps : null;
+    const negBefore = splitPromptTags(sim.negative_before);
+    const negBeforeSet = new Set(negBefore);
+    const multiPass = Boolean(steps && steps.some(step => Number(step.pass) > 1));
+    const fired = steps ? steps.length : Number(sim.matched_count || 0);
+    let stepRows = '';
+    if (steps) {
+      stepRows = steps.map((step, index) => {
+        const changes = Array.isArray(step.changes) && step.changes.length
+          ? step.changes.map(change => simChangeRow(change, negBeforeSet)).join('')
+          : '<div class="csim-change"><span class="csim-note">바뀐 것 없음 (이미 있거나 대상이 없음)</span></div>';
+        const pass = multiPass ? `<span class="csim-pass">${Number(step.pass) || 1}회차</span>` : '';
+        return `<div class="csim-step" title="${escapeAttr(step.rule)}">
+            <div class="csim-step-head"><span class="csim-idx">${index + 1}</span>${pass}${simConditionLabel(step.condition)}<span class="csim-arrow">→</span></div>
+            <div class="csim-step-body">${changes}</div>
+          </div>`;
+      }).join('');
+    } else {
+      // 옛 서버(steps 없음) - DSL 원문만 있다.
+      stepRows = (sim.matched_rule_texts || []).map((rule, index) =>
+        `<div class="csim-step"><div class="csim-step-head"><span class="csim-idx">${index + 1}</span><code class="csim-cond">${escHtml(rule)}</code></div></div>`).join('');
+    }
+    // 프롬프트에 더해진·빠진 태그 모두(선행·메인·후행).
+    const added = [];
+    const removed = [];
+    (steps || []).forEach(step => (step.changes || []).forEach(change => {
+      if (['prefix', 'main', 'postfix'].includes(change.where)) {
+        added.push(...(change.added || []));
+        removed.push(...(change.removed || []));
+      }
+    }));
+    const negAfter = splitPromptTags(sim.negative_after);
+    const negOps = Array.isArray(sim.conditional_negative_ops) ? sim.conditional_negative_ops.length : 0;
+    const negAdded = negAfter.filter(tag => !negBefore.includes(tag));
+    const negRemoved = negBefore.filter(tag => !negAfter.includes(tag));
+    const addedSet = new Set(added);
+    const fullPrompt = splitPromptTags(sim.final_prompt)
+      .map(tag => (addedSet.has(tag) ? `<mark>${escHtml(tag)}</mark>` : escHtml(tag))).join(', ');
+    return `
+      <div class="csim-head">
+        <span class="csim-status ${fired ? 'ok' : 'none'}">${fired ? `✓ ${fired}개 발동` : '발동한 규칙 없음'}</span>
+        <span class="csim-info" title="${escapeAttr(notes)}">ⓘ</span>
+        ${rerun}
+      </div>
+      ${flags}
+      <section class="csim-sec"><div class="csim-label">샘플</div><div class="csim-row">${sampleChips || '<span class="csim-note">정보 없음</span>'}</div></section>
+      <section class="csim-sec"><div class="csim-label">발동한 규칙</div>${stepRows || '<div class="csim-note">조건이 맞은 규칙이 없습니다.</div>'}</section>
+      <section class="csim-sec"><div class="csim-label">프롬프트에서 바뀐 것</div>
+        <div class="csim-row">${added.length || removed.length ? `${simChips(added, 'add')}${simChips(removed, 'del')}` : '<span class="csim-note">변화 없음</span>'}</div></section>
+      <section class="csim-sec"><div class="csim-label">네거티브</div>
+        <div class="csim-row">${negAdded.length || negRemoved.length ? `${simChips(negAdded, 'add')}${simChips(negRemoved, 'del')}`
+          : `<span class="csim-note">${negOps ? '변화 없음 (규칙이 더한 태그가 이미 있었음)' : '변화 없음'}</span>`}</div></section>
+      <section class="csim-sec">
+        <button type="button" class="csim-toggle" data-cond-action="sim-toggle-full" aria-expanded="${simShowFull ? 'true' : 'false'}">${simShowFull ? '▾' : '▸'} 최종 프롬프트</button>
+        ${simShowFull ? `<div class="csim-full">${fullPrompt || '<span class="csim-note">(비어 있음)</span>'}</div>` : ''}
+      </section>`;
+  }
+
+  function renderSimHost() {
+    if (!simHost) return;
+    simHost.innerHTML = `<div class="cond-root cond-sim-root">${renderSimulationCard(lastSimulation)}</div>`;
+  }
+
+  /** 프리셋 동반 창의 본문. 핸들러가 `.cond-root` 안만 받으므로 같은 뿌리 이름으로 감싼다. */
+  function renderPresetHost(m) {
+    if (!presetHost) return;
+    // 목록에 보이는 것이 그대로면 다시 그리지 않는다 - 이름 칸에 치는 중에 에코가 와서
+    // 칸을 갈아 끼우면 글자와 포커스가 날아간다(본 창은 규칙 편집마다 다시 그린다).
+    const signature = JSON.stringify([
+      Boolean(m && m.can_manage_presets), safeText(m && m.active_preset),
+      safeText(m && m.editor_mode), Array.isArray(m && m.presets) ? m.presets : [],
+    ]);
+    if (signature === lastPresetHostSignature && presetHost.firstElementChild) return;
+    lastPresetHostSignature = signature;
+    const list = presetHost.querySelector('.cond-preset-list');
+    const top = list ? list.scrollTop : 0;
+    presetHost.innerHTML = m && m.can_manage_presets
+      ? `<div class="cond-root cond-preset-root">${renderPresetPane(m)}</div>`
+      : '<div class="cond-root cond-preset-root"><div class="cond-empty">이 모드에서는 프리셋을 쓸 수 없습니다.</div></div>';
+    const nextList = presetHost.querySelector('.cond-preset-list');
+    if (nextList) nextList.scrollTop = top;
   }
 
   // 백엔드 lint 결과를 배지로 그린다. 규칙을 막지는 않는다 — 이미 그런 규칙을 돌리고 있는
@@ -872,35 +1157,50 @@ export function createConditionalPromptPanel({
 
   function renderV2(m) {
     const book = rulebook();
-    if (selectedRuleId && !book.rules.some(rule => rule.id === selectedRuleId)) selectedRuleId = null;
+    // ⚠️ 서버는 규칙 책을 파싱할 때마다 id 를 새로 매긴다(block_model 의 uuid4) - 에코가 오면 고른 규칙의
+    //    id 가 사라진다. 예전엔 그때마다 1번 규칙으로 튀었다(켜기 칸 하나만 눌러도). 같은 **순번**을 유지한다.
+    if (selectedRuleId && !book.rules.some(rule => rule.id === selectedRuleId)) {
+      selectedRuleId = lastSelectedIndex >= 0 && book.rules.length
+        ? book.rules[Math.min(lastSelectedIndex, book.rules.length - 1)].id
+        : null;
+    }
     if (!selectedRuleId && book.rules.length) selectedRuleId = book.rules[0].id;
     const selected = selectedRule();
+    lastSelectedIndex = selectedRuleIndex();
+    // 창 안에서는 칸이 작아 스크롤이 잦다 - 태그 하나 더할 때마다 맨 위로 튀지 않게 되살린다.
+    // 조건·동작 칸은 **같은 규칙을 다시 그릴 때만**(다른 규칙을 고르면 위에서 시작한다).
+    const keepScroll = !windowed ? [] : ['.cond-rule-list', '.cond-condition-scroll', '.cond-action-pane']
+      .filter(sel => sel === '.cond-rule-list' || (selected && selected.id === lastRenderedRuleId))
+      .map(sel => [sel, moduleBody.querySelector(sel)?.scrollTop || 0]);
+    lastRenderedRuleId = selected ? selected.id : null;
     moduleBody.innerHTML = `
-      <div class="cond-root cond-v2-editor${presetPopoverOpen ? ' cond-preset-popover-open' : ''}">
+      <div class="cond-root cond-v2-editor${presetPopoverOpen && !presetHost ? ' cond-preset-popover-open' : ''}">
         ${renderModeBar(m)}
         <input type="hidden" id="condEditorMode" value="${escapeAttr(m.editor_mode)}">
         ${renderEmptyRulesNotice(m)}
         <div class="cond-summary-box" id="condSelectedSummary">${escHtml(selected ? `${describeCondition(selected.condition)} → ${describeAction(selected.action)}` : '선택한 규칙 요약이 여기에 표시됩니다.')}</div>
         ${renderLint(m)}
         <div class="cond-v2-grid">
-          ${m.can_manage_presets ? renderPresetPane(m) : ''}
+          ${m.can_manage_presets && !presetHost ? renderPresetPane(m) : ''}
           ${renderRuleListPane(book)}
           ${renderConditionPane(selected)}
           ${renderActionPane(selected)}
         </div>
         <div class="cond-bottom-actions">
-          <button type="button" class="mod-action-btn" data-cond-action="reload-state">현재 DSL 다시 불러오기</button>
-          ${m.can_test_rules ? '<button type="button" class="mod-action-btn" data-cond-action="test-rules">시뮬레이션</button>' : ''}
-          ${m.can_edit_rulebook ? `<button type="button" class="mod-action-btn mod-start" data-cond-action="apply-book" ${dirty ? '' : 'disabled'}>✔ 모듈에 적용</button>` : ''}
+          <button type="button" class="mod-action-btn" data-cond-action="reload-state" title="서버에 적용된 규칙을 다시 불러옵니다(적용 안 한 편집은 버려집니다)">${windowed ? '다시 불러오기' : '현재 DSL 다시 불러오기'}</button>
+          ${m.can_test_rules ? `<button type="button" class="mod-action-btn" data-cond-action="test-rules"${simHost ? ' title="검색 샘플 한 줄로 지금 편집 중인 규칙을 돌려 보고, 옆 창에 결과를 띄웁니다"' : ''}>${simHost ? 'Test Rules / Simulation' : '시뮬레이션'}</button>` : ''}
+          ${m.can_edit_rulebook ? `<button type="button" class="mod-action-btn mod-start" data-cond-action="apply-book" ${dirty ? '' : 'disabled'}>✔ ${windowed ? '적용' : '모듈에 적용'}</button>` : ''}
         </div>
-        <div>
-          <div class="mod-section-label">Execution Log</div>
-          <div class="mod-log-viewer" id="condLogViewer">${formatLog(m.log)}</div>
-        </div>
+        ${renderLog(m)}
         ${renderPresetDialog()}
       </div>`;
+    keepScroll.forEach(([sel, top]) => {
+      const element = moduleBody.querySelector(sel);
+      if (element) element.scrollTop = top;
+    });
     updateDynamicText();
     bindV2Autocomplete();
+    renderPresetHost(m);
   }
 
   // New Editor(v2)의 태그 입력칸에 태그 자동완성을 부착한다. tagAssist는 전역 위임 바인더가
@@ -921,7 +1221,40 @@ export function createConditionalPromptPanel({
     }
   }
 
+  /** "이 이름은 이미 있습니다" 확인 상자. 서버가 파일 존재로 판정해 보내 준다.
+   *
+   *  ⚠️ 이름만 견주면 안 된다 - 파일명은 `:` 같은 글자가 빠지고 Windows 는
+   *  대소문자를 안 가리므로 `V5:기본` 이 `V5기본` 을 덮는다. 그래서 서버가 무엇을
+   *  덮게 되는지 이름째로 알려 주고, 여기서는 그대로 보여 주기만 한다.
+   */
+  function renderOverwriteDialog() {
+    const p = overwritePrompt || {};
+    const target = safeText(p.existing || p.name);
+    const count = Number.isFinite(Number(p.rule_count)) ? Number(p.rule_count) : 0;
+    const renamedNote = p.renamed
+      ? `<div class="cond-preset-dialog-warn">입력하신 이름 <b>${escHtml(safeText(p.name))}</b> 은(는) 파일 이름으로 쓸 수 없는 글자가 빠져 <b>${escHtml(target)}</b> 이(가) 됩니다.</div>`
+      : '';
+    return `
+      <div class="cond-preset-dialog-backdrop" role="presentation">
+        <section class="cond-preset-dialog" role="dialog" aria-modal="true" aria-labelledby="condOverwriteTitle">
+          <div class="cond-preset-dialog-title-row">
+            <div class="cond-preset-dialog-title" id="condOverwriteTitle">프리셋 덮어쓰기</div>
+            <button type="button" class="cond-preset-dialog-close" data-cond-action="cancel-overwrite" aria-label="닫기">×</button>
+          </div>
+          <div class="cond-preset-dialog-body">
+            이미 있는 프리셋 <b>${escHtml(target)}</b>(규칙 ${count}개)을(를) 덮어씁니다. 되돌릴 수 없습니다.
+          </div>
+          ${renamedNote}
+          <div class="cond-preset-dialog-actions">
+            <button type="button" data-cond-action="cancel-overwrite">취소</button>
+            <button type="button" class="primary" data-cond-action="confirm-overwrite">덮어쓰기</button>
+          </div>
+        </section>
+      </div>`;
+  }
+
   function renderPresetDialog() {
+    if (overwritePrompt) return renderOverwriteDialog();
     if (!presetDialogOpen) return '';
     const presets = Array.isArray(currentState?.presets) ? currentState.presets : [];
     const sourceOptions = presets.map(preset => {
@@ -962,7 +1295,32 @@ export function createConditionalPromptPanel({
       </div>`;
   }
 
+  /** 프리셋이 **어느 편집기에서** 저장됐는지 알리는 배지.
+   *
+   *  프리셋 파일은 두 편집기가 함께 쓴다. 반대쪽에서 저장한 것을 부르면 지금 칸이
+   *  그 내용으로 바뀌는데(그게 사용자 제보의 마지막 단계였다), 목록에 이름과 규칙
+   *  수만 있어 예고가 없었다. 지금 편집기와 **다를 때만** 띄운다 - 같은 쪽 것까지
+   *  표시하면 배지가 늘 붙어 있어 아무 신호도 못 준다.
+   *  이 필드가 생기기 전 프리셋은 `source_mode` 가 없어 표시하지 않는다.
+   */
+  function presetOriginBadge(preset, editorMode) {
+    const mode = preset?.source_mode;
+    if (mode !== 'legacy' && mode !== 'v2') return '';
+    const current = editorMode === 'v2' ? 'v2' : 'legacy';
+    if (mode === current) return '';
+    const label = mode === 'v2' ? 'New Editor' : 'Legacy DSL';
+    return ` <em class="cond-preset-origin" title="${escapeAttr(label)} 에서 저장된 프리셋입니다">${escHtml(label)}</em>`;
+  }
+
+  /** 저장 칸 · 복제 원본에 쓸 수 있는 프리셋 이름. `*snapshot`(스냅샷을 불러온 뒤의 임시 이름표)은
+   *  파일 프리셋이 아니라서 비운다 - 미리 채우면 [저장] 한 번에 그 이름의 프리셋을 만들려 든다. */
+  function savablePresetName(value) {
+    const name = safeText(value).trim();
+    return name.startsWith('*') ? '' : name;
+  }
+
   function renderPresetPane(m) {
+    if (presetHost) return renderPresetWindowPane(m);
     const presets = Array.isArray(m.presets) ? m.presets : [];
     const options = [
       `<option value="">프리셋 선택...</option>`,
@@ -978,7 +1336,7 @@ export function createConditionalPromptPanel({
       const active = name === m.active_preset;
       return `
         <button type="button" class="cond-preset-item${active ? ' active' : ''}" data-cond-action="load-preset" data-preset-name="${escapeAttr(name)}">
-          <span>${escHtml(name)}</span>
+          <span>${escHtml(name)}${presetOriginBadge(preset, m.editor_mode)}</span>
           <small>${preset.rule_count ?? 0}개${preset.is_bundled ? ' · 번들' : ''}</small>
         </button>`;
     }).join('');
@@ -990,13 +1348,43 @@ export function createConditionalPromptPanel({
         </div>
         <select class="mod-select" id="condPresetSelect">${options}</select>
         <div class="cond-preset-list">${presetItems || '<div class="cond-empty">저장된 프리셋 없음</div>'}</div>
-        <input class="mod-input" id="condPresetNameInput" placeholder="프리셋 이름" value="${escapeAttr(m.active_preset)}">
+        <input class="mod-input" id="condPresetNameInput" placeholder="프리셋 이름" value="${escapeAttr(savablePresetName(m.active_preset))}">
         <div class="cond-button-row">
           <button type="button" data-cond-action="new-preset">새 프리셋</button>
           <button type="button" data-cond-action="load-selected-preset">불러오기</button>
           <button type="button" data-cond-action="save-preset">저장</button>
           <button type="button" data-cond-action="delete-preset">삭제</button>
         </div>
+      </section>`;
+  }
+
+  /** 프리셋 동반 창 판(컴팩트). 줄을 누르면 불러오고, 줄 끝 × 로 지운다(번들은 못 지운다).
+   *  예전 판의 선택 상자 + [불러오기]·[삭제] 는 목록과 같은 일을 두 번 하던 것이라 뺐다. */
+  function renderPresetWindowPane(m) {
+    const presets = Array.isArray(m.presets) ? m.presets : [];
+    const rows = presets.map(preset => {
+      const name = safeText(preset.name);
+      const active = name === m.active_preset;
+      const del = preset.is_bundled
+        ? ''
+        : `<button type="button" class="cond-preset-del" data-cond-action="delete-preset" data-preset-name="${escapeAttr(name)}" title="프리셋 지우기" aria-label="${escapeAttr(name)} 지우기">×</button>`;
+      return `
+        <div class="cond-preset-row${active ? ' active' : ''}">
+          <button type="button" class="cond-preset-item${active ? ' active' : ''}" data-cond-action="load-preset" data-preset-name="${escapeAttr(name)}" title="불러오기 - 지금 편집기의 규칙이 이 프리셋으로 바뀝니다">
+            <span>${escHtml(name)}${presetOriginBadge(preset, m.editor_mode)}</span>
+            <small>${preset.rule_count ?? 0}개${preset.is_bundled ? ' · 번들' : ''}</small>
+          </button>
+          ${del}
+        </div>`;
+    }).join('');
+    return `
+      <section class="cond-pane cond-preset-pane">
+        <div class="cond-preset-list">${rows || '<div class="cond-empty">저장된 프리셋 없음</div>'}</div>
+        <div class="cond-preset-save-row">
+          <input class="mod-input" id="condPresetNameInput" placeholder="프리셋 이름" value="${escapeAttr(savablePresetName(m.active_preset))}" autocomplete="off" spellcheck="false">
+          <button type="button" data-cond-action="save-preset" title="지금 편집기의 규칙을 이 이름으로 저장합니다">저장</button>
+        </div>
+        <button type="button" class="cond-preset-new" data-cond-action="new-preset">+ 새 프리셋</button>
       </section>`;
   }
 
@@ -1010,6 +1398,23 @@ export function createConditionalPromptPanel({
         <strong>${escHtml(rule.kind === 'raw' ? (rule.raw_dsl || '직접 DSL 편집') : describeAction(rule.action))}</strong>
         <small>#${index + 1}</small>
       </button>`).join('');
+    const canUp = selectedRuleIndex() > 0;
+    const canDown = selectedRuleIndex() >= 0 && selectedRuleIndex() < book.rules.length - 1;
+    if (windowed) {
+      // 컴팩트: 도구는 한 줄(+ 규칙 · 켜기/끄기 · ↑ · ↓ · 삭제). 뜻은 title 로.
+      return `
+      <section class="cond-pane cond-rule-pane">
+        <div class="cond-pane-title">규칙 <small class="cond-pane-count">${book.rules.length}</small></div>
+        <div class="cond-rule-list">${rows || '<div class="cond-empty">규칙 없음</div>'}</div>
+        <div class="cond-rule-tools">
+          <button type="button" class="cond-tool-add" data-cond-action="add-rule" title="새 규칙을 맨 아래에 더합니다">+ 규칙</button>
+          <button type="button" data-cond-action="toggle-rule" title="선택한 규칙 켜기/끄기" ${selectedId ? '' : 'disabled'}>켜기/끄기</button>
+          <button type="button" data-cond-action="move-rule-up" title="위로" aria-label="위로" ${canUp ? '' : 'disabled'}>↑</button>
+          <button type="button" data-cond-action="move-rule-down" title="아래로" aria-label="아래로" ${canDown ? '' : 'disabled'}>↓</button>
+          <button type="button" data-cond-action="delete-rule" title="선택한 규칙 지우기" ${selectedId ? '' : 'disabled'}>삭제</button>
+        </div>
+      </section>`;
+    }
     return `
       <section class="cond-pane cond-rule-pane">
         <div class="cond-pane-title">규칙 목록</div>
@@ -1053,6 +1458,7 @@ export function createConditionalPromptPanel({
     const pathAttr = escapeAttr(path);
     const removable = path !== '';
     const depth = path ? path.split('.').length : 0;
+    if (windowed) return renderConditionNodeCompact(cond, path, pathAttr, removable, depth);
     if (cond.kind === 'group') {
       const children = cond.children.map((child, index) => renderConditionNode(child, path ? `${path}.${index}` : String(index))).join('');
       return `
@@ -1101,6 +1507,96 @@ export function createConditionalPromptPanel({
         </div>
         ${renderLeafFields(cond, pathAttr)}
       </div>`;
+  }
+
+  /** 창(컴팩트) 배치의 조건 한 칸. 이름표 줄(조건 형태:/판단 기준:/찾을 태그:)을 없애고
+   *  **한 줄**에 모은다 - 뜻은 title·placeholder 로 남긴다. data-* 는 옛 배치와 같아서
+   *  입력 처리(updateConditionField)는 그대로다. */
+  function renderConditionNodeCompact(cond, path, pathAttr, removable, depth) {
+    const kindSelect = `
+      <select class="mod-select cond-sel-kind" data-cond-node-field="kind" data-cond-node-path="${pathAttr}" title="조건 형태 - 묶음은 여러 조건을 '모두' 또는 '하나라도' 로 묶습니다">
+        ${option('leaf', '단일', cond.kind)}
+        ${option('group', '묶음', cond.kind)}
+      </select>`;
+    const removeBtn = removable
+      ? `<button type="button" class="cond-delete-node-btn" data-cond-action="delete-condition" data-cond-node-path="${pathAttr}" title="이 조건 지우기" aria-label="이 조건 제거">×</button>`
+      : '';
+    if (cond.kind === 'group') {
+      const children = cond.children.map((child, index) => renderConditionNode(child, path ? `${path}.${index}` : String(index))).join('');
+      return `
+        <div class="cond-condition-card group depth-${depth % 5}" data-cond-node-path="${pathAttr}">
+          <div class="cond-node-row cond-group-head">
+            ${kindSelect}
+            <select class="mod-select cond-sel-logical" data-cond-node-field="logical" data-cond-node-path="${pathAttr}" title="묶음 방식">
+              ${option('AND', '모두 만족 (AND)', cond.logical)}
+              ${option('OR', '하나라도 (OR)', cond.logical)}
+            </select>
+            <span class="cond-grow"></span>
+            <button type="button" class="cond-add-btn" data-cond-action="add-condition-leaf" data-cond-node-path="${pathAttr}" title="이 묶음에 조건 하나를 더합니다">+ 조건</button>
+            <button type="button" class="cond-add-btn" data-cond-action="add-condition-group" data-cond-node-path="${pathAttr}" title="이 묶음 안에 묶음을 더합니다">+ 묶음</button>
+            ${removeBtn}
+          </div>
+          <div class="cond-children">${children || '<div class="cond-empty compact">비어 있는 묶음 - [+ 조건] 으로 채우세요</div>'}</div>
+        </div>`;
+    }
+    const leafKind = cond.leaf_kind || 'tag';
+    return `
+      <div class="cond-condition-card leaf depth-${depth % 5}" data-cond-node-path="${pathAttr}">
+        <div class="cond-node-row cond-leaf-row">
+          ${kindSelect}
+          <select class="mod-select cond-sel-leaf" data-cond-node-field="leaf_kind" data-cond-node-path="${pathAttr}" title="판단 기준">
+            ${option('tag', '태그', leafKind)}
+            ${option('rating', '등급', leafKind)}
+            ${option('char_in', '캐릭터 안 태그', leafKind)}
+            ${option('char_on', '캐릭터 켜짐', leafKind)}
+          </select>
+          ${renderLeafFieldsCompact(cond, pathAttr)}
+          ${removeBtn}
+        </div>
+      </div>`;
+  }
+
+  function renderLeafFieldsCompact(cond, pathAttr) {
+    const not = `
+      <label class="mod-checkbox-item cond-inline-check" title="결과를 뒤집습니다">
+        <input type="checkbox" data-cond-node-field="negated" data-cond-node-path="${pathAttr}"${cond.negated ? ' checked' : ''}>
+        <span class="mod-checkbox-label">NOT</span>
+      </label>`;
+    const charIndex = `<input class="mod-input cond-in-num" type="number" min="1" max="99" value="${escapeAttr(cond.char_index || 1)}" data-cond-node-field="char_index" data-cond-node-path="${pathAttr}" title="캐릭터 번호">`;
+    const modifier = field => `
+      <select class="mod-select cond-sel-mod" data-cond-node-field="${field}" data-cond-node-path="${pathAttr}" title="찾는 방식">
+        ${option('contains', '포함', cond[field])}
+        ${option('exact', '정확히', cond[field])}
+        ${option('not_contains', '포함 안 함', cond[field])}
+        ${option('not_exact', '정확히 아님', cond[field])}
+      </select>`;
+    if (cond.leaf_kind === 'rating') {
+      return `
+        <select class="mod-select cond-sel-rating" data-cond-node-field="rating_value" data-cond-node-path="${pathAttr}" title="등급">
+          ${option('e', 'E', cond.rating_value)}
+          ${option('q', 'Q', cond.rating_value)}
+          ${option('s', 'S', cond.rating_value)}
+          ${option('g', 'G', cond.rating_value)}
+        </select>
+        <select class="mod-select cond-sel-source" data-cond-node-field="rating_source" data-cond-node-path="${pathAttr}" title="등급을 어디서 읽나">
+          ${option('auto', '자동 판단', cond.rating_source)}
+          ${option('row', '원본 행 값', cond.rating_source)}
+          ${option('override', '강제 지정', cond.rating_source)}
+          ${option('bayes', 'Bayes 결과', cond.rating_source)}
+        </select>
+        ${not}`;
+    }
+    if (cond.leaf_kind === 'char_in') {
+      return `
+        ${charIndex}
+        <input class="mod-input cond-in-tag" placeholder="찾을 태그 (예: blue_hair)" value="${escapeAttr(cond.char_tag_value)}" data-cond-node-field="char_tag_value" data-cond-node-path="${pathAttr}">
+        ${modifier('char_tag_modifier')}
+        ${not}`;
+    }
+    if (cond.leaf_kind === 'char_on') return `${charIndex}${not}`;
+    return `
+      <input class="mod-input cond-in-tag" placeholder="찾을 태그 (예: blue_hair)" value="${escapeAttr(cond.tag_value)}" data-cond-node-field="tag_value" data-cond-node-path="${pathAttr}">
+      ${modifier('tag_modifier')}`;
   }
 
   function renderLeafFields(cond, pathAttr) {
@@ -1174,15 +1670,16 @@ export function createConditionalPromptPanel({
 
   function renderActionPane(rule) {
     const dsl = rule ? serializeRule(rule) : '';
-    const simulation = currentState?.simulation;
+    // 옆 창(Test Rules / Simulation)이 있으면 결과는 거기에 - 이 칸은 DSL 미리보기로만 쓴다.
+    const simulation = simHost ? null : currentState?.simulation;
     const previewText = simulation ? formatSimulationText(simulation) : dsl;
     const previewTitle = simulation ? '시뮬레이션 결과' : 'DSL 미리보기 (선택한 규칙)';
     return `
       <section class="cond-pane cond-action-pane">
         <div class="cond-pane-title">이렇게 바꾸기</div>
         ${rule ? (rule.kind === 'raw' ? renderRawActionHelp() : renderActionEditor(rule.action)) : '<div class="cond-empty">규칙을 선택하세요.</div>'}
-        <div class="cond-dsl-viewer">
-          <div class="cond-pane-title small">${escHtml(previewTitle)}</div>
+        <div class="cond-dsl-viewer${simulation ? ' has-sim' : ''}">
+          <div class="cond-pane-title small" id="condSelectedDslTitle">${escHtml(previewTitle)}</div>
           <textarea id="condSelectedDsl" readonly spellcheck="false">${escHtml(previewText)}</textarea>
         </div>
       </section>`;
@@ -1194,6 +1691,8 @@ export function createConditionalPromptPanel({
     const sample = result.sample || {};
     const lines = [
       `[시뮬레이션 성공] 매칭 ${Number(result.matched_count || 0)}개`,
+      `검색 샘플 테스트 · 모듈 ON 가정 · max_passes=${result.engine_options?.max_passes ?? 1} · stop_on_match=${!!result.engine_options?.stop_on_match}`,
+      '수동 Generate는 현재 입력에서 neg 규칙만 평가합니다. 테스트 샘플과 조건이 다를 수 있습니다.',
     ];
     if (sample.rating || sample.character || sample.artist) {
       lines.push(`샘플: rating=${sample.rating || '-'} / character=${sample.character || '-'} / artist=${sample.artist || '-'}`);
@@ -1208,6 +1707,8 @@ export function createConditionalPromptPanel({
       lines.push('', '[최종 프롬프트]');
       lines.push(String(result.final_prompt));
     }
+    lines.push('', '[네거티브 적용 전]', String(result.negative_before || '(비어 있음)'),
+      '[네거티브 적용 후]', String(result.negative_after || '(비어 있음)'));
     return lines.join('\n');
   }
 
@@ -1217,6 +1718,7 @@ export function createConditionalPromptPanel({
 
   function renderActionEditor(action) {
     const act = normalizeAction(action);
+    if (windowed) return renderActionEditorCompact(act);
     return `
       <div class="cond-action-card">
         <div class="cond-node-row">
@@ -1231,6 +1733,69 @@ export function createConditionalPromptPanel({
           </select>
         </div>
         ${renderActionFields(act)}
+      </div>`;
+  }
+
+  /** 창(컴팩트) 배치의 동작 칸. 첫 줄 = 변경 방식 + 그 방식의 짧은 값들, 태그 목록은 그 아래.
+   *  data-* 는 옛 배치와 같다(updateActionField 그대로). */
+  function renderActionEditorCompact(act) {
+    const charIndex = `<span class="cond-mini">캐릭터</span><input class="mod-input cond-in-num" type="number" min="1" max="99" value="${escapeAttr(act.char_index || 1)}" data-cond-action-field="char_index" title="캐릭터 번호">`;
+    let head = '';
+    let rest = '';
+    if (act.kind === 'append_list' || act.kind === 'append') {
+      const target = parseTarget(act.target);
+      const showSlot = target.kind === 'char' || target.kind === 'uc';
+      head = `
+        <select class="mod-select cond-sel-target" data-cond-action-field="target_kind" title="적용 위치">
+          ${option('prefix', '선행고정 뒤', target.kind)}
+          ${option('main', '메인 프롬프트', target.kind)}
+          ${option('postfix', '후행고정 뒤', target.kind)}
+          ${option('neg', '네거티브', target.kind)}
+          ${option('char', '캐릭터 프롬프트', target.kind)}
+          ${option('uc', '캐릭터 UC', target.kind)}
+        </select>
+        ${showSlot ? `
+          <span class="cond-mini">슬롯</span><input class="mod-input cond-in-num" type="number" min="1" max="99" value="${escapeAttr(target.index)}" data-cond-action-field="target_index" title="대상 슬롯">
+          <label class="mod-checkbox-item cond-inline-check" title="켜져 있는 캐릭터 슬롯 전부에 적용합니다">
+            <input type="checkbox" data-cond-action-field="target_wildcard"${target.wildcard ? ' checked' : ''}>
+            <span class="mod-checkbox-label">모든 활성 슬롯</span>
+          </label>` : ''}`;
+      rest = renderTagEditor('tags', act.tags, '추가할 태그', '태그 추가 (Enter)');
+    } else if (act.kind === 'replace') {
+      head = `<input class="mod-input cond-in-tag" value="${escapeAttr(act.old_tag)}" placeholder="찾을 태그 (예: __bad_tag__)" data-cond-action-field="old_tag" title="이 태그를 찾아서">`;
+      rest = renderTagEditor('new_tags', act.new_tags, '바꿀 태그', '교체 후 태그 추가');
+    } else if (act.kind === 'char_set') {
+      head = `${charIndex}
+        <select class="mod-select" data-cond-action-field="char_state" title="상태">
+          ${option('enabled', '사용', act.char_state)}
+          ${option('disabled', '사용 안 함', act.char_state)}
+        </select>`;
+    } else if (act.kind === 'char_replace') {
+      head = charIndex;
+      rest = `
+        <div class="cond-node-row cond-pair-row">
+          <input class="mod-input cond-in-tag" value="${escapeAttr(act.char_old_tag)}" placeholder="기존 태그" data-cond-action-field="char_old_tag" title="기존 태그">
+          <span class="cond-mini">→</span>
+          <input class="mod-input cond-in-tag" value="${escapeAttr(act.char_new_tag)}" placeholder="새 태그" data-cond-action-field="char_new_tag" title="새 태그">
+        </div>`;
+    } else {
+      head = charIndex;
+      rest = renderTagEditor('tags', act.tags, '추가할 태그', '태그 추가 (Enter)');
+    }
+    return `
+      <div class="cond-action-card">
+        <div class="cond-node-row cond-action-head">
+          <select class="mod-select cond-sel-action" data-cond-action-field="kind" title="변경 방식">
+            ${option('append_list', '태그 추가', act.kind)}
+            ${option('append', '문장 끝에 붙이기', act.kind)}
+            ${option('replace', '태그 교체', act.kind)}
+            ${option('char_set', '캐릭터 사용 여부', act.kind)}
+            ${option('char_append', '캐릭터 태그 추가', act.kind)}
+            ${option('char_replace', '캐릭터 태그 교체', act.kind)}
+          </select>
+          ${head}
+        </div>
+        ${rest}
       </div>`;
   }
 
@@ -1455,6 +2020,8 @@ export function createConditionalPromptPanel({
     action[field] = tags;
     markDirty();
     render(currentState);
+    // 다시 그리면 입력칸이 새로 생겨 포커스가 빠진다 - 태그를 연달아 칠 수 있게 되돌린다.
+    moduleBody.querySelector(`[data-tag-input="${field}"]`)?.focus();
   }
 
   function removeTag(field, index) {
@@ -1470,7 +2037,8 @@ export function createConditionalPromptPanel({
 
   function handleClick(event) {
     const root = event.target.closest('.cond-root');
-    if (!root || !moduleBody.contains(root)) return;
+    if (!root || !(moduleBody.contains(root) || (presetHost && presetHost.contains(root))
+      || (simHost && simHost.contains(root)))) return;
     const modeButton = event.target.closest('[data-cond-mode]');
     if (modeButton) {
       const mode = normalizeMode(modeButton.dataset.condMode);
@@ -1489,8 +2057,22 @@ export function createConditionalPromptPanel({
     } else if (action === 'toggle-syntax') {
       actionEl.classList.toggle('open');
       actionEl.nextElementSibling?.classList.toggle('collapsed');
+    } else if (action === 'toggle-log') {
+      logOpen = !logOpen;
+      const fold = actionEl.closest('.cond-log-fold');
+      fold?.classList.toggle('is-open', logOpen);
+      actionEl.setAttribute('aria-expanded', logOpen ? 'true' : 'false');
+      const viewer = fold?.querySelector('#condLogViewer');
+      if (viewer) {
+        viewer.hidden = !logOpen;
+        if (logOpen) viewer.scrollTop = viewer.scrollHeight;
+      }
     } else if (action === 'toggle-preset-popover') {
       if (currentState?.can_manage_presets === false) return;
+      if (presetHost && typeof togglePresets === 'function') {
+        togglePresets();
+        return;
+      }
       presetPopoverOpen = !presetPopoverOpen;
       renderWithScrollRestore(['.cond-rule-list', '.cond-condition-scroll']);
     } else if (action === 'select-rule') {
@@ -1553,13 +2135,24 @@ export function createConditionalPromptPanel({
       if (typeof globalThis.requestModuleState === 'function') {
         globalThis.requestModuleState('conditional_prompt');
       }
-    } else if (action === 'test-rules') {
+    } else if (action === 'test-rules' || action === 'sim-rerun') {
       if (currentState?.can_test_rules === false) return;
+      if (simHost) {
+        // 결과는 옆 창(Test Rules / Simulation)에 그린다 - 창부터 열고 '실행 중' 을 보인다.
+        if (typeof showSimulation === 'function') showSimulation();
+        simRunning = true;
+        renderSimHost();
+      }
       if (currentState?.editor_mode === 'v2') {
         sendModuleParam('conditional_prompt', 'simulate_v2', JSON.stringify({book: currentBookPayload()}));
       } else {
+        // 옛 배치(창 없음)에선 결과가 실행 기록으로만 온다 - 접혀 있으면 펼쳐 둔다.
+        if (!simHost) logOpen = true;
         sendModuleParam('conditional_prompt', 'test', '1');
       }
+    } else if (action === 'sim-toggle-full') {
+      simShowFull = !simShowFull;
+      renderSimHost();
     } else if (action === 'save-preset') {
       savePreset();
     } else if (action === 'new-preset') {
@@ -1568,11 +2161,33 @@ export function createConditionalPromptPanel({
       closePresetDialog();
     } else if (action === 'confirm-new-preset') {
       confirmPresetDialog();
+    } else if (action === 'confirm-overwrite') {
+      const payload = pendingSavePayload;
+      overwritePrompt = null;
+      pendingSavePayload = null;
+      if (!payload) {
+        if (typeof globalThis.showToast === 'function') {
+          globalThis.showToast('저장 요청을 잃었습니다 — 다시 눌러 주세요', 'error');
+        }
+        render(currentState);
+        return;
+      }
+      sendModuleParam('conditional_prompt', 'preset_save',
+                      JSON.stringify({...payload, overwrite: true}));
+      render(currentState);
+    } else if (action === 'cancel-overwrite') {
+      overwritePrompt = null;
+      pendingSavePayload = null;
+      render(currentState);
+    } else if (action === 'undo-rules') {
+      sendModuleParam('conditional_prompt', 'rules_undo', '1');
     } else if (action === 'delete-preset') {
       if (currentState?.can_manage_presets === false) return;
+      // 창 판은 줄마다 × 가 이름을 들고 있다. 옛 판은 선택 상자에서 읽는다.
       const select = document.getElementById('condPresetSelect');
-      const name = safeText(select?.value).trim();
-      if (name) sendModuleParam('conditional_prompt', 'preset_delete', name);
+      const name = safeText(actionEl.dataset.presetName || select?.value).trim();
+      // 삭제도 한 번 묻는다 - 프리셋 파일에는 백업이 없다.
+      if (name) askDeletePreset(name);
     } else if (action === 'load-selected-preset') {
       if (currentState?.can_manage_presets === false) return;
       const select = document.getElementById('condPresetSelect');
@@ -1713,6 +2328,19 @@ export function createConditionalPromptPanel({
     moduleBody.addEventListener('input', handleInput);
     moduleBody.addEventListener('change', handleChange);
     moduleBody.addEventListener('keydown', handleKeydown);
+    if (simHost) simHost.addEventListener('click', handleClick);
+    if (presetHost) {
+      presetHost.addEventListener('click', handleClick);
+      presetHost.addEventListener('keydown', handlePresetHostKeydown);
+    }
+  }
+
+  // 프리셋 창의 이름 칸에서 Enter = [저장].
+  function handlePresetHostKeydown(event) {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    if (event.target?.id !== 'condPresetNameInput') return;
+    event.preventDefault();
+    savePreset();
   }
 
   function focusedCondTextarea() {
@@ -1783,6 +2411,21 @@ export function createConditionalPromptPanel({
 
   function render(state) {
     bindEvents();
+    // ⚠️ `preset_overwrite_prompt` 는 서버가 **그 응답에만** 실어 보내는 값이다
+    //    (`_state_with(extra=...)`). 아래 시그니처 가드에 걸려 렌더가 blur 까지
+    //    미뤄질 수 있고 다음 에코에는 이 값이 없으므로, 가드보다 **먼저** 우리
+    //    쪽으로 옮겨 둔다 - 안 그러면 확인 상자가 영영 안 뜨고 저장만 조용히
+    //    무시된 것처럼 보인다.
+    if (state && state.preset_overwrite_prompt) {
+      overwritePrompt = state.preset_overwrite_prompt;
+    }
+    // 시뮬레이션 결과도 그 응답에만 실린다 - 아래 가드에 걸려 렌더가 미뤄져도 옆 창은 바로 그린다.
+    if (simHost && state && state.simulation) {
+      lastSimulation = state.simulation;
+      simRunning = false;
+      simStale = false;
+      renderSimHost();
+    }
     // Skip the destructive innerHTML rebuild when the Legacy DSL rules editor (or raw
     // DSL editor) is focused and only the rules text changed — replacing the textarea
     // drops focus mid-typing (same regression as Character/Img2Img: 38d3898 / c9edf4b).
@@ -1795,8 +2438,33 @@ export function createConditionalPromptPanel({
     clearDeferredCondRender();
     lastRenderedStructureSignature = structureSignature;
     const preserveDirty = state === currentState;
+    // ⚠️ New Editor 의 편집은 [적용] 전까지 **이 화면에만** 있다. 예전엔 서버 에코가 올 때마다(시뮬레이션 응답,
+    //    활성화 체크 등) 서버의 규칙 책으로 통째로 갈아 끼워 **적용 안 한 편집이 사라졌다**(09-26 라이브:
+    //    규칙 하나 더하고 Test Rules / Simulation 을 누르자 규칙이 0개가 됐다). 서버 쪽 규칙이 **그대로**인
+    //    에코면 편집 중인 책을 지킨다. 서버 규칙이 실제로 바뀐 경우(프리셋 불러오기·되돌리기)는 서버 것을 쓴다.
+    const incomingRulesV2 = state ? safeText(state.rules_v2) : '';
+    const keepLocalBook = !preserveDirty && dirty && currentState
+      && currentState.editor_mode === 'v2' && normalizeMode(state?.editor_mode || state?.mode) === 'v2'
+      && lastServerRulesV2 !== null && incomingRulesV2 === lastServerRulesV2;
+    const localBook = keepLocalBook ? rulebook() : null;
+    if (!preserveDirty) lastServerRulesV2 = incomingRulesV2;
     currentState = normalizeState(state);
-    if (!preserveDirty) dirty = Boolean(currentState.local_dirty);
+    if (localBook) {
+      currentState.rules_v2_book = localBook;
+      currentState.rules_v2 = serializeRulebook(localBook);
+      currentState.rules = currentState.rules_v2;
+      currentState.active_rules = currentState.rules_v2;
+    }
+    // 위에서 우리 쪽(`overwritePrompt`)으로 옮겼다. 상태에 남겨 두면 확인·취소 뒤
+    // `render(currentState)` 가 그걸 다시 주워 상자가 영영 안 닫힌다.
+    delete currentState.preset_overwrite_prompt;
+    // 시뮬레이션 응답은 서버가 local_dirty 를 세워 보낸다(편집을 지키려던 옛 방식). 편집 보존은 위에서 하므로
+    // 그 응답으로 '미적용 변경' 을 켜지 않는다 - 테스트만 눌렀는데 적용 안 한 것처럼 보였다.
+    if (!preserveDirty) {
+      dirty = state && state.simulation
+        ? (dirty || Boolean(localBook))
+        : (Boolean(currentState.local_dirty) || Boolean(localBook));
+    }
     if (currentState.editor_mode === 'v2') renderV2(currentState);
     else renderLegacy(currentState);
   }
@@ -1832,6 +2500,11 @@ export function createConditionalPromptPanel({
     return state;
   }
 
+  /** 프리셋 창이 열리고 닫힐 때 머리줄의 [프리셋] 단추 눌림 표시만 바꾼다(다시 그리지 않는다). */
+  function syncPresetsToggle(open) {
+    moduleBody?.querySelectorAll('.cond-preset-toggle').forEach(btn => btn.classList.toggle('is-open', Boolean(open)));
+  }
+
   return {
     formatLog,
     formatRules,
@@ -1839,5 +2512,6 @@ export function createConditionalPromptPanel({
     syncScroll,
     render,
     collectState,
+    syncPresetsToggle,
   };
 }

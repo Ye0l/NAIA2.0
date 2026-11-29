@@ -13,6 +13,8 @@ export function createImg2ImgPanel({
   // 이 패널이 지금 화면을 소유하고 있는가. V5 인페인트는 팝업을 열지 않고 Result 안
   // 가상 캔버스에서 고치는데, 마스크 편집기는 여전히 **이 패널의 상태**를 본다.
   isOpen = () => true,
+  // 인페인트 프롬프트 스왑 칩 줄(메인 칸 맨 아래). 상태를 받아 HTML 을 준다 - 클릭은 그 모듈이 문서에서 받는다.
+  renderPromptSwap = () => '',
 }) {
   const MASK_CELL_SIZE = 8;
   // 브러시 한계와 휠 한 칸. 슬라이더의 min/max/step 과 **같은 값**이어야 한다 -
@@ -282,6 +284,14 @@ export function createImg2ImgPanel({
         && (liveDraft.sourceWidth !== (Number(state.width) || 0)
           || liveDraft.sourceHeight !== (Number(state.height) || 0))) {
         closeMaskEditor();
+      } else {
+        // 크기는 그대로인데 합성이 바뀌었다(다른 탭이 레이어를 숨기거나 옮겼다). 바탕만
+        // 갈아 끼운다 - 칠한 자국은 캔버스 좌표라 그대로 맞다. 안 바꾸면 옛 그림의 얼굴을
+        // 칠하는데 마스크는 옮겨진 합성에 먹는다(Codex 재리뷰 2026-10-03).
+        const liveBase = document.getElementById('img2imgMaskDialogBase');
+        if (liveBase && state.preview && liveBase.getAttribute('src') !== state.preview) {
+          liveBase.setAttribute('src', state.preview);
+        }
       }
     }
     if (!isOpen()) {
@@ -364,10 +374,14 @@ export function createImg2ImgPanel({
           <span class="mod-checkbox-label">해상도를 1MP로 리사이즈</span>
         </label>
       </div>`;
+    const swapRow = inpaint ? String(renderPromptSwap(state) || '') : '';
     const promptsHtml = `
       <div class="mod-img2img-prompt-block">
         <div class="mod-section-label">메인 프롬프트</div>
-        <textarea class="mod-textarea mod-textarea-lg mod-img2img-main-prompt" id="img2imgMainPrompt" oninput="img2imgText('main_prompt', this.value)">${escHtml(state.main_prompt || '')}</textarea>
+        <div class="mod-img2img-main-wrap${swapRow ? ' has-inpaint-swap' : ''}">
+          <textarea class="mod-textarea mod-textarea-lg mod-img2img-main-prompt" id="img2imgMainPrompt" oninput="img2imgText('main_prompt', this.value)">${escHtml(state.main_prompt || '')}</textarea>
+          ${swapRow}
+        </div>
       </div>
       <div class="mod-img2img-prompt-block">
         <div class="mod-section-label">네거티브 프롬프트</div>
@@ -934,8 +948,14 @@ export function createImg2ImgPanel({
   function close() {
     flushPendingModuleEdit('img2img');
     closeMaskEditor();
-    setModuleParam('img2img', 'close', 'true');
+    // ⚠️ 못 보냈으면 '닫았습니다' 라고 하지 않는다. 연결이 끊긴 사이에 누르면 서버 세션은 그대로인데
+    //    성공 토스트가 떠서, 화면이 닫힌 줄 알고 다시 열 길을 치웠다(Codex 조사 2026-11-14 F4).
+    if (!setModuleParam('img2img', 'close', 'true')) {
+      showToast('서버에 연결되어 있지 않아 세션을 닫지 못했습니다. 다시 연결된 뒤 눌러 주세요.', 'error');
+      return false;
+    }
     showToast('Img2Img 세션을 닫았습니다', 'success');
+    return true;
   }
 
   function maskBrush(value) {

@@ -17,8 +17,11 @@ from core.api_config_service import ApiConfigService, CloudflaredService
 from core.headless_autocomplete_state import AutocompleteRuntimeState
 from core.headless_event_bus import WebSessionEventBus
 from core.seam_observer import seam_observer  # 관측 전용(기본 OFF) 이벤트 버스 계측
-from core.headless_remote_state_service import REMOTE_OPTION_DEFAULTS, SUPPORTED_API_MODES
+from core.headless_remote_state_service import (
+    REMOTE_OPTION_DEFAULTS, SESSION_OPTION_DEFAULTS, SUPPORTED_API_MODES,
+)
 from core.headless_result_service import HeadlessResultStore
+from core.local_generation_timeout import DEFAULT_SECONDS as LOCAL_GENERATION_TIMEOUT_DEFAULT
 from core.headless_search_state_service import DEFAULT_ACTIVE_RATINGS
 from core.headless_token_store import InMemoryTokenManager, TokenStore
 from core.pipeline_run_registry import PipelineRunRegistry, PromptPipelineRun
@@ -51,10 +54,14 @@ class WebSessionContext:
     # (e.g. a NAI random prompt leaking into COMFYUI). prompt_text/negative_prompt_text
     # always reflect the ACTIVE mode's plane; set_api_mode stashes/activates here.
     prompt_planes: dict[str, dict[str, str]] = field(default_factory=dict)
-    # Ollama Auto Boost — 세션 전용 토글(비영속). 항상 OFF로 시작하고 save/preset에 절대
-    # 기록하지 않는다. 사용자가 직접 켜야만 ON이며 Ollama가 준비됐을 때만 enable 가능.
+    # Auto Boost — 세션 전용 토글(비영속, 이름만 Ollama 시절 것). 항상 OFF로 시작하고 save/preset에 절대
+    # 기록하지 않는다. 사용자가 직접 켜야만 ON이며 앱 내장 엔진 · 모델이 준비됐을 때만 enable 가능.
     ollama_auto_boost: bool = False
     remote_options: dict[str, bool] = field(default_factory=lambda: dict(REMOTE_OPTION_DEFAULTS))
+    # 로컬 생성(ComfyUI · WEBUI) 한 장을 기다리는 한도(초 · 0 = Off). Settings > 생성 · core/local_generation_timeout.py
+    local_generation_timeout_seconds: int = LOCAL_GENERATION_TIMEOUT_DEFAULT
+    # 세션 옵션 - 프로그램이 도는 동안만 산다. 저장하지 않는다(headless_remote_state_service.SESSION_OPTION_DEFAULTS).
+    session_options: dict[str, bool] = field(default_factory=lambda: dict(SESSION_OPTION_DEFAULTS))
     remote_params: dict[str, Any] = field(default_factory=dict)
     remote_param_planes: dict[str, dict[str, Any]] = field(default_factory=dict)
     remote_option_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -159,6 +166,11 @@ class WebSessionContext:
     def _character_asset_service(self):
         return self._lazy_service("character_asset")
 
+    def _ref_vibe_library(self):
+        from core.ref_vibe_library import get_ref_vibe_library
+
+        return get_ref_vibe_library(self)
+
     def _vibe_transfer_service(self):
         return self._lazy_service("vibe_transfer")
 
@@ -206,6 +218,15 @@ class WebSessionContext:
 
     def _set_v5_scene_param(self, key, value):
         return self._v5_scene_service().set_param(key, value)
+
+    def _snapshot_service(self):
+        return self._lazy_service("snapshot")
+
+    def _snapshot_module_state(self):
+        return self._snapshot_service().state()
+
+    def _set_snapshot_param(self, key, value):
+        return self._snapshot_service().set_param(key, value)
 
     def _wildcard_service(self):
         return self._lazy_service("wildcard")
@@ -273,6 +294,8 @@ class WebSessionContext:
         """
         with self._search_pool_state_lock:
             self._search_pool_generation = self.search_pool_generation() + 1
+            from core.event_compress import request_event_compress
+            request_event_compress(self)
             return self._search_pool_generation
 
     def tag_filter_revision(self) -> int:
@@ -460,6 +483,9 @@ class WebSessionContext:
     def get_options(self) -> dict[str, bool]:
         return self._remote_state_service().get_options()
 
+    def persistent_options(self) -> dict[str, bool]:
+        return self._remote_state_service().persistent_options()
+
     def set_param(self, key: str, value: Any) -> None:
         self._remote_state_service().set_param(key, value)
 
@@ -524,6 +550,19 @@ class WebSessionContext:
 
     def save_search_filter_state_from_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._search_state_service().save_search_filter_state_from_payload(payload)
+
+    def save_permanent_exclude_if(self, base: str | None, text: str) -> bool:
+        """영구 제외 글 저장. `base` 를 주면 지금 글이 그것일 때만(앞뒤 공백 무시) 쓰고 True - 아니면 쓰지 않고 False.
+        비교와 저장은 Search 필터 저장과 같은 잠금 안에서 한 덩어리다(Draft 영구 제외 창 · Codex 리뷰 2026-11-13)."""
+        from core.headless_search_state_service import SEARCH_FILTER_LOCK
+        with SEARCH_FILTER_LOCK:
+            if base is not None:
+                current = str(self.normalize_search_filter_state(
+                    getattr(self, "search_filter_state", None)).get("exclude_permanent") or "")
+                if base.strip() != current.strip():
+                    return False
+            self.save_search_filter_state(exclude_permanent=text)
+            return True
 
     def custom_parquet_dir(self) -> Path:
         return self._search_state_service().custom_parquet_dir()

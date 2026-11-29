@@ -14,6 +14,7 @@ from urllib.parse import quote
 from core.headless_image_utils import data_url_payload, image_hash, image_to_png_bytes, thumbnail_b64
 from core.nai_model_contract import resolve_nai_model_for_context
 from core.nai_vibe_limits import MAX_NAI_VIBE_REFERENCES, NAI_VIBE_INCLUDED_REFERENCES
+from core.generation_access_policy import access_policy, generation_operation
 
 
 def _as_float(value: Any, default: float) -> float:
@@ -77,6 +78,7 @@ def _post_encode_vibe(token: str, source_bytes: bytes, ie: float, api_model: str
     return base64.b64encode(resp.content).decode("utf-8")
 
 
+@generation_operation
 def encode_vibe_bytes(context: Any, source_bytes: bytes, ie: float, *, model_key: str | None = None) -> str:
     """1회성 vibe 인코딩(Storyteller Use Vibe 등): 검증 후 encode-vibe를 호출해 인코딩
     문자열만 돌려준다. Storage/프레임/영속(_persist, _save_encoding_to_storage,
@@ -158,7 +160,7 @@ class HeadlessVibeTransferService:
             print(f"[ERROR] Vibe Transfer settings load failed: {exc}")
             return [], False
 
-    def _frame_from_persisted(self, raw: Any) -> dict[str, Any] | None:
+    def _frame_from_persisted(self, raw: Any, *, use_storage_metadata: bool = True) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
             return None
         encodings = raw.get("vibe_encodings") if isinstance(raw.get("vibe_encodings"), dict) else {}
@@ -169,7 +171,7 @@ class HeadlessVibeTransferService:
         # 영속된 분) storage json에서 보강(SSOT=storage). 재시작 후에도 이미지 없는 번들 vibe는
         # IE 잠긴 채 유지된다.
         no_source = bool(raw.get("no_source"))
-        if not no_source and file_hash and source_model:
+        if use_storage_metadata and not no_source and file_hash and source_model:
             try:
                 _jp = self.context._existing_save_path("vibe_transfer", source_model, f"{file_hash}.json")
                 if _jp.exists():
@@ -227,7 +229,29 @@ class HeadlessVibeTransferService:
             "vibe_encodings": {str(k): str(v) for k, v in (frame.get("vibe_encodings") or {}).items() if v},
         }
 
-    def _persist(self) -> None:
+    def capture_snapshot(self) -> dict[str, Any]:
+        self._ensure_loaded()
+        frames = [self._persistable_frame(frame) for frame in self.context.vibe_transfer_frames]
+        for frame in frames:
+            frame["target_model"] = frame["target_model"] or self.context._current_model_key()
+        return {"normalize_strength": bool(self.context.vibe_transfer_normalize), "frames": frames}
+
+    def restore_snapshot(self, section: Any, image_directory: Path) -> None:
+        from core.snapshot_reference_transfer import (
+            merge_reference_frames, restore_reference_images, validate_reference_section,
+        )
+
+        raw_frames = validate_reference_section(section, "vibe_transfer")
+        self._ensure_loaded()
+        restore_reference_images(self.context, "vibe_transfer", raw_frames, image_directory)
+        # 스냅샷 값은 완전한 기록이므로 현재 Storage의 보강값으로 덮지 않는다.
+        frames = [self._frame_from_persisted(raw, use_storage_metadata=False) for raw in raw_frames]
+        # enable 액션의 상대 도구 끄기를 거치면 스냅샷에 기록된 두 도구의 상태가 바뀐다.
+        self.context.vibe_transfer_frames = merge_reference_frames(self.context.vibe_transfer_frames, frames)
+        self.context.vibe_transfer_normalize = section["normalize_strength"]
+        self._persist(raise_errors=True)
+
+    def _persist(self, *, raise_errors: bool = False) -> None:
         context = self.context
         mode = self._settings_mode()
         try:
@@ -237,6 +261,9 @@ class HeadlessVibeTransferService:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(payload, ensure_ascii=False, indent=4), encoding="utf-8")
         except Exception as exc:
+            # 스냅샷은 구역별 실패를 보고해야 한다. 기존 편집 경로의 오류 처리는 유지한다.
+            if raise_errors:
+                raise
             print(f"[ERROR] Vibe Transfer settings save failed: {exc}")
 
     @staticmethod
@@ -375,6 +402,8 @@ class HeadlessVibeTransferService:
         the caller MUST then not start a second /ai/encode-vibe call, which would spend
         Anlas twice and let two workers mutate the same frame."""
         context = self.context
+        if access_policy(context).blocked:
+            return {"ok": False, "messages": [context._toast(access_policy(context).reason(), level="error")]}
         self._ensure_loaded()
         index = context._index_from_key(key, "encode_")
         frames = context.vibe_transfer_frames
@@ -441,19 +470,20 @@ class HeadlessVibeTransferService:
                 if not model_spec.supports_vibe:
                     raise RuntimeError(f"{model_spec.key} 모델은 Vibe 인코딩을 지원하지 않습니다.")
                 api_model = model_spec.api_model
-                encoding = _post_encode_vibe(token, source_bytes, ie, api_model)
+                with access_policy(context).operation():
+                    encoding = _post_encode_vibe(token, source_bytes, ie, api_model)
                 if not encoding:
                     toast = context._toast("Vibe 인코딩 응답이 비어 있습니다.", level="error")
                 else:
                     frame["information_extracted"] = ie  # the freshly-encoded IE becomes current
                     encodings = frame.get("vibe_encodings")
-                    if not isinstance(encodings, dict):
+                    if frame.get("source_model") != model_key or not isinstance(encodings, dict):
                         encodings = {}
                     encodings[f"{ie:.2f}"] = encoding
                     frame["vibe_encodings"] = encodings
-                    frame["source_model"] = frame.get("source_model") or model_key
+                    frame["source_model"] = model_key
                     self._persist()
-                    self._save_encoding_to_storage(frame, source_bytes, model_key)
+                    self._save_encoding_to_storage(frame, source_bytes, model_key, ie_key=f"{ie:.2f}", encoding=encoding)
                     toast = context._toast(f"Vibe 인코딩 완료 — IE {ie:.2f} (2 Anlas 소모)", level="success")
         except Exception as exc:
             toast = context._toast(f"Vibe 인코딩 실패: {exc}", level="error")
@@ -461,7 +491,10 @@ class HeadlessVibeTransferService:
             frame["encoding_in_progress"] = False
         return [toast, self.module_state()] if toast else [self.module_state()]
 
-    def _save_encoding_to_storage(self, frame: dict[str, Any], source_bytes: bytes, model_key: str) -> None:
+    def _save_encoding_to_storage(
+        self, frame: dict[str, Any], source_bytes: bytes, model_key: str,
+        *, ie_key: str | None = None, encoding: str | None = None,
+    ) -> None:
         context = self.context
         file_hash = str(frame.get("file_hash") or "")
         if not file_hash or not model_key:
@@ -478,7 +511,14 @@ class HeadlessVibeTransferService:
                 except Exception:
                     existing = {}
             enc = existing.get("encodings") if isinstance(existing.get("encodings"), dict) else {}
-            enc.update({str(k): str(v) for k, v in (frame.get("vibe_encodings") or {}).items() if v})
+            # The worker passes the exact result, even if the live frame changes.
+            # Keep direct callers compatible by selecting only the current IE.
+            if ie_key is None:
+                ie_key = f"{_as_float(frame.get('information_extracted'), 1.0):.2f}"
+            if encoding is None:
+                encoding = (frame.get("vibe_encodings") or {}).get(ie_key)
+            if encoding:
+                enc[ie_key] = str(encoding)
             existing.update({
                 "file_hash": file_hash,
                 "file_name": str(frame.get("file_name") or f"{file_hash}.png"),
@@ -749,6 +789,9 @@ class HeadlessVibeTransferService:
             except Exception as exc:
                 print(f"[ERROR] Vibe storage delete failed: {exc}")
         self._session_imported.discard(f"{model}|{file_hash}")
+        from core.ref_vibe_library import get_ref_vibe_library
+
+        get_ref_vibe_library(context).cleanup_vibe(model, file_hash)
         if not removed:
             return [context._toast("이미 삭제된 항목입니다.", level="info"), self.scan_storage()]
         return [context._toast("Vibe를 Storage에서 삭제했어요.", level="success"), self.scan_storage()]
@@ -784,6 +827,13 @@ class HeadlessVibeTransferService:
         context = self.context
         self._ensure_loaded()
         runtime_can_encode = self._runtime_can_encode()
+        # Encoding writes storage before returning module_state. Record creation
+        # here so the encoding implementation can stay independent of the index.
+        from core.ref_vibe_library import get_ref_vibe_library
+
+        library = get_ref_vibe_library(context)
+        library.record_stored_vibes(context.vibe_transfer_frames)
+        display_names = library.display_names("vibe", [f.get("file_hash", "") for f in context.vibe_transfer_frames])
         frames = []
         enabled_count = 0
         strength_total = 0.0
@@ -805,7 +855,11 @@ class HeadlessVibeTransferService:
             frames.append({
                 "index": index,
                 "file_hash": frame.get("file_hash", ""),
+                # 어느 모델 폴더의 인코딩인가 - 창이 '이미 활성' 을 해시 + 모델로 가른다(같은 그림의 V4 인코딩이 V4.5 항목을
+                # 활성으로 보이게 해 [적용] 을 막던 결함 - Codex 릴리즈 리뷰 2026-10-23).
+                "source_model": str(frame.get("source_model") or ""),
                 "file_name": frame.get("file_name", ""),
+                "display_name": display_names.get(frame.get("file_hash", ""), ""),
                 "is_enabled": bool(frame.get("is_enabled")),
                 "is_no_image": bool(frame.get("is_no_image")),
                 "no_source": bool(frame.get("no_source")),  # 번들 placeholder(재인코딩 불가) → 프런트 IE 잠금
@@ -856,10 +910,20 @@ class HeadlessVibeTransferService:
         context = self.context
         self._ensure_loaded()
         if key == "upload_image":
+            image_bytes = base64.b64decode(data_url_payload(str(value or "")))
+            frame = self.frame_from_bytes(image_bytes, file_name="remote_vibe.png")
+            # 같은 이미지가 이미 활성에 있으면 새 칸을 만들지 않고 그 칸을 켠다(사용자 제보 2026-10-23: 결과 우클릭 >
+            # Set as ... 를 누를 때마다 같은 그림이 쌓였다). 창 업로드 · 붙여넣기 · Detected Image 패널도 이 길을 지난다.
+            existing = next((f for f in context.vibe_transfer_frames if f.get("file_hash") == frame["file_hash"]), None)
+            if existing is not None:
+                existing["is_enabled"] = True
+                context._disable_all_character_reference_frames()
+                self._persist()
+                slot = context.vibe_transfer_frames.index(existing) + 1
+                return [context._toast(f"이미 V{slot} 칸에 있는 이미지입니다 - 그 칸을 켰습니다.", level="info"), self.module_state()]
             if len(context.vibe_transfer_frames) >= MAX_NAI_VIBE_REFERENCES:
                 return context._toast(f"Maximum {MAX_NAI_VIBE_REFERENCES} Vibe Transfer frames allowed", level="error")
-            image_bytes = base64.b64decode(data_url_payload(str(value or "")))
-            context.vibe_transfer_frames.append(self.frame_from_bytes(image_bytes, file_name="remote_vibe.png"))
+            context.vibe_transfer_frames.append(frame)
             context._disable_all_character_reference_frames()
         elif key.startswith("remove_frame_"):
             index = context._index_from_key(key, "remove_frame_")
@@ -899,9 +963,7 @@ class HeadlessVibeTransferService:
         elif key == "cluster_list":
             return self.scan_clusters()
         elif key == "cluster_load":
-            loaded = self.load_cluster(str(value or ""))
-            if isinstance(loaded, dict):
-                return loaded
+            return self.load_cluster(str(value or ""))
         elif key == "restore_metadata":
             return self.restore_metadata(str(value or ""))
         elif key in {"cluster_save", "cluster_delete", "cluster_rename", "cluster_thumbnail"}:
@@ -957,23 +1019,50 @@ class HeadlessVibeTransferService:
 
     def apply_storage(self, value: str) -> dict[str, Any] | None:
         context = self.context
-        if len(context.vibe_transfer_frames) >= MAX_NAI_VIBE_REFERENCES:
-            return context._toast(f"Maximum {MAX_NAI_VIBE_REFERENCES} Vibe Transfer frames allowed", level="error")
-        parts = str(value or "").split("|")
-        if len(parts) < 3:
+        from core.ref_vibe_library import clean_encodings, finite, get_ref_vibe_library, safe_component
+
+        try:
+            if str(value or "").lstrip().startswith("{"):
+                request = json.loads(value)
+            else:
+                parts = str(value or "").split("|")
+                request = {"model": parts[0], "file_hash": parts[1], "ie": parts[2]}
+            model = safe_component(request.get("model"))
+            file_hash = safe_component(request.get("file_hash"))
+            ie_text = finite(request.get("ie"))
+            if ie_text is None:
+                raise ValueError("Invalid IE")
+        except (ValueError, TypeError, IndexError, AttributeError):
             return context._toast("Invalid Vibe storage request", level="error")
-        model, file_hash, ie_text = parts[0], Path(parts[1]).name, parts[2]
+        library = get_ref_vibe_library(context)
+        meta = library.metadata("vibe", file_hash)
         json_path = context._existing_save_path("vibe_transfer", model, f"{file_hash}.json")
         if not json_path.exists():
             return context._toast("Vibe storage item not found", level="error")
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
-            raw_encodings = data.get("encodings") if isinstance(data.get("encodings"), dict) else {}
-            encodings = {str(k): str(v) for k, v in raw_encodings.items() if v}
+            encodings = clean_encodings(data.get("encodings"))
             if not encodings:
                 return context._toast("Stored Vibe encoding not found", level="error")
+            # RS: 요청 -> 지난번 쓴 값 -> 보관 파일의 값(번들 가져오기가 적는다) -> 0.6
+            strength = max(-1.0, min(1.0, finite(request.get("rs"), finite(meta.get("last_rs"),
+                                                 finite(data.get("reference_strength"), 0.6)))))
             selected_ie = float(ie_text)
             closest_ie = min((float(key) for key in encodings.keys()), key=lambda key: abs(key - selected_ie))
+            # 이미 활성에 있으면 새 칸을 만들지 않고 **그 칸**을 고친다(사용자 제보 2026-10-23: [적용] 을 누를 때마다 같은 Vibe 가
+            # V8 ~ V13 으로 쌓였다). 같은 모델이면 인코딩을 합치고, 다른 모델 폴더에서 왔으면 갈아 끼운다(모델끼리 섞지 않는다).
+            existing = next((f for f in context.vibe_transfer_frames if str(f.get("file_hash") or "") == file_hash), None)
+            if existing is not None:
+                merged = dict(existing.get("vibe_encodings") or {}) if existing.get("source_model") == model else {}
+                merged.update(encodings)
+                existing.update(vibe_encodings=merged, information_extracted=closest_ie, is_enabled=True, source_model=model)
+                if request.get("rs") is not None:
+                    existing["reference_strength"] = strength
+                library.record("vibe", file_hash, used=True, ie=closest_ie, rs=existing.get("reference_strength"))
+                context._disable_all_character_reference_frames()
+                return None
+            if len(context.vibe_transfer_frames) >= MAX_NAI_VIBE_REFERENCES:
+                return context._toast(f"Maximum {MAX_NAI_VIBE_REFERENCES} Vibe Transfer frames allowed", level="error")
             image_path = context._existing_save_path("vibe_transfer", model, "images", f"{file_hash}.png")
             thumb = ""
             image_bytes = b""
@@ -998,15 +1087,17 @@ class HeadlessVibeTransferService:
                 "image_data": image_data,
                 "thumbnail": thumb,
                 "is_enabled": True,
-                "is_no_image": bool(data.get("is_no_image")) or data.get("storage_type") == "metadata_vibe",
+                "is_no_image": bool(data.get("is_no_image")) or not image_bytes or data.get("storage_type") == "metadata_vibe",
                 "is_naid3": "NAID3" in model,
-                "reference_strength": float(data.get("reference_strength", 0.6) or 0.6),
+                "reference_strength": strength,
                 "information_extracted": closest_ie,
                 "vibe_encodings": encodings,
                 "storage_type": str(data.get("storage_type") or ""),
-                "no_source": bool(data.get("no_source")),  # 원본 이미지 없음(번들 placeholder) → IE 잠금
+                "no_source": bool(data.get("no_source")) or not image_bytes or bool(data.get("is_no_image")),
                 "source_model": model,
             }
+            library.record("vibe", file_hash, used=True, ie=closest_ie, rs=strength,
+                           created_at=json_path.stat().st_mtime)
             context.vibe_transfer_frames.append(frame)
             context._disable_all_character_reference_frames()
             return None
@@ -1039,14 +1130,15 @@ class HeadlessVibeTransferService:
         source_model = str(payload.get("source_model") or context._current_model_key() or "")
         is_naid3 = "NAID3" in source_model
         available = MAX_NAI_VIBE_REFERENCES - len(context.vibe_transfer_frames)
-        if available <= 0:
-            return context._toast(f"Maximum {MAX_NAI_VIBE_REFERENCES} Vibe Transfer frames allowed", level="error")
+        updated = 0
         # raw_refs는 외부 페이로드라 크기가 무제한일 수 있다. 비싼 작업(문자열화 + 프레임 생성)은
         # available(≤MAX) 개로 바운드한다 — 캡에 도달하면 즉시 break(전체 materialize 안 함).
         added = 0
         truncated = False
         for index, raw_encoding in enumerate(raw_refs):
-            if added >= available:
+            # 외부 페이로드 - 앞의 MAX 개까지만 본다(비싼 작업 바운드). 빈 칸 한계는 아래 '새 칸' 에서 따로 센다 -
+            # 이미 있는 Vibe 는 칸이 꽉 차 있어도 켤 수 있어야 한다.
+            if index >= MAX_NAI_VIBE_REFERENCES:
                 truncated = True
                 break
             encoding = str(raw_encoding) if raw_encoding else ""
@@ -1062,6 +1154,23 @@ class HeadlessVibeTransferService:
             ie = max(0.01, min(1.0, round(ie, 2)))
             # 인코딩 내용으로 고유 file_hash 부여(동일 인코딩 충돌 방지, placeholder처럼 내용 해시).
             file_hash = image_hash(f"{source_model}|{ie:.2f}|{encoding}".encode("utf-8"))
+            # 같은 Vibe 가 이미 활성에 있으면(다시 복원 · 보관함에서 같은 인코딩을 적용한 칸) 새 칸을 만들지 않는다
+            # (사용자 제보 2026-10-23 - 같은 것을 여러 번 넣는 길을 전부 막는다). 그 칸을 켜고 RS · IE 를 메타데이터 값으로.
+            existing = next((f for f in context.vibe_transfer_frames
+                             if f.get("file_hash") == file_hash
+                             or str(encoding) in (f.get("vibe_encodings") or {}).values()), None)
+            if existing is not None:
+                existing["is_enabled"] = True
+                existing["reference_strength"] = strength
+                for key_text, value_text in (existing.get("vibe_encodings") or {}).items():
+                    if value_text == str(encoding):
+                        existing["information_extracted"] = _as_float(key_text, ie)
+                        break
+                updated += 1
+                continue
+            if added >= available:
+                truncated = True
+                break
             context.vibe_transfer_frames.append({
                 "file_hash": file_hash,
                 "file_name": f"metadata_vibe_{file_hash[:8]}.png",
@@ -1080,7 +1189,9 @@ class HeadlessVibeTransferService:
                 "source_model": source_model,
             })
             added += 1
-        if not added:
+        if not added and not updated:
+            if available <= 0:
+                return context._toast(f"Maximum {MAX_NAI_VIBE_REFERENCES} Vibe Transfer frames allowed", level="error")
             return context._toast("복원할 Vibe Transfer 데이터가 없습니다.", level="error")
         norm = payload.get("normalize_reference_strength_multiple")
         if isinstance(norm, bool):
@@ -1088,6 +1199,8 @@ class HeadlessVibeTransferService:
         context._disable_all_character_reference_frames()
         self._persist()
         message = f"메타데이터에서 Vibe {added}개를 복원했어요."
+        if updated:
+            message += f" 이미 있던 {updated}개는 새 칸 없이 그 칸을 켰어요."
         if truncated:
             message += f" (슬롯 한계 {MAX_NAI_VIBE_REFERENCES}개 초과분 제외)"
         # 모델 불일치 경고: vibe 인코딩은 모델 버전별로 다르다. 정확한 키 비교는 별칭(NAID4.5 등)·
@@ -1136,53 +1249,67 @@ class HeadlessVibeTransferService:
             "max_frames": MAX_NAI_VIBE_REFERENCES,
         }
 
-    def load_cluster(self, value: str) -> dict[str, Any] | None:
-        from core.vibe_cluster_resolver import resolve_vibe_cluster
+    def load_cluster(self, value: str) -> Any:
+        from core.ref_vibe_clusters import get_ref_vibe_clusters
+        from core.ref_vibe_library import clean_encodings, finite
+        from PIL import Image
 
         context = self.context
+        self._ensure_loaded()
         try:
             payload = json.loads(value or "{}")
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        cluster_id = str(payload.get("id") or "")
-        mode = str(payload.get("mode") or "append")
-        root = context._existing_save_path("vibe_transfer_clusters")
-        try:
-            data = resolve_vibe_cluster(cluster_id, root)
-        except Exception as exc:
+            if not isinstance(payload, dict) or payload.get("mode", "append") not in {"clean", "append"}:
+                raise ValueError("Invalid cluster request")
+            data = get_ref_vibe_clusters(context).load(payload.get("id"))
+        except (ValueError, TypeError) as exc:
             return context._toast(str(exc), level="error")
-        if mode == "clean":
-            context.vibe_transfer_frames.clear()
-        frames = data.get("frames") if isinstance(data.get("frames"), list) else []
-        for frame_data in frames:
-            if len(context.vibe_transfer_frames) >= MAX_NAI_VIBE_REFERENCES:
+        mode = payload.get("mode", "append")
+        available = MAX_NAI_VIBE_REFERENCES - (0 if mode == "clean" else len(context.vibe_transfer_frames))
+        frames = []
+        for frame_data in data["frames"]:
+            if len(frames) >= available:
                 break
-            encodings = frame_data.get("encodings") if isinstance(frame_data.get("encodings"), dict) else {}
+            encodings = clean_encodings(frame_data.get("encodings"))
             if not encodings:
                 continue
-            context.vibe_transfer_frames.append({
-                "file_hash": str(
-                    frame_data.get("file_hash")
-                    or hashlib.sha256(json.dumps(frame_data, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-                ),
+            frame = {
+                "file_hash": str(frame_data.get("file_hash") or frame_data["_fallback_hash"]),
                 "file_name": str(frame_data.get("file_name") or "cluster_vibe"),
-                "file_path": str(frame_data.get("file_path") or ""),
+                "file_path": "",
                 "image_bytes": b"",
                 "image_data": "",
                 "thumbnail": "",
                 "is_enabled": bool(frame_data.get("is_enabled", True)),
                 "is_no_image": True,
+                "no_source": True,
                 "is_naid3": context._is_naid3_model(),
-                "reference_strength": float(frame_data.get("reference_strength", 0.6) or 0.6),
-                "information_extracted": float(frame_data.get("information_extracted", 1.0) or 1.0),
-                "vibe_encodings": {str(k): str(v) for k, v in encodings.items() if v},
+                "reference_strength": finite(frame_data.get("reference_strength"), 0.6),
+                "information_extracted": finite(frame_data.get("information_extracted"), 1.0),
+                "vibe_encodings": encodings,
                 "storage_type": "cluster_vibe",
-                "source_model": str(data.get("model") or ""),
-            })
+                "source_model": str(frame_data.get("target_model") or data.get("model") or ""),
+            }
+            image_path = frame_data.get("_image_path")
+            if image_path is not None:
+                try:
+                    image_bytes = image_path.read_bytes()
+                    with Image.open(io.BytesIO(image_bytes)) as image:
+                        thumbnail = thumbnail_b64(image)
+                    # 보관함에 원본이 있으면 보통 프레임이다 - IE 를 바꾸고 다시 인코딩할 수 있다(사용자 확인 2026-10-23:
+                    # 클러스터로 불러온 Vibe 가 썸네일은 있는데 '원본 없음' 으로 IE 가 잠겼다). 원본이 없을 때만 잠근다.
+                    frame.update(image_bytes=image_bytes, image_data=base64.b64encode(image_bytes).decode("ascii"),
+                                 thumbnail=thumbnail, is_no_image=False, no_source=False, file_path=str(image_path))
+                except (OSError, ValueError):
+                    pass
+            frames.append(frame)
+        if mode == "clean":
+            context.vibe_transfer_frames.clear()
+        context.vibe_transfer_frames.extend(frames)
+        if mode == "clean":
+            context.vibe_transfer_normalize = bool(data.get("normalize_strength", False))
         context._disable_all_character_reference_frames()
-        return None
+        self._persist()
+        return [context._toast(f"{len(frames)}개 적용"), self.module_state()]
 
     def active_params(self) -> dict[str, Any]:
         context = self.context

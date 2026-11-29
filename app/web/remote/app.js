@@ -5,8 +5,15 @@
 let ws, blobUrl = null, latestResultBlob = null, generating = false;
 const escHtml = s => s ? s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/'/g,'&#39;').replace(/"/g,'&quot;') : '';
 let genTimer = null, genStartTime = 0;
+// 큐에 **기다리는** 요청 수(지금 도는 것 제외) - 마지막 queue_state 의 items 수.
+// 사람이 생성 중에 Generate 를 더 누를 수 있게 되면서(사용자 지정 2026-09-23) "바쁘다" 는
+// `generating` 만으로 말할 수 없다: 한 장이 끝나고 다음 장이 시작하기 전 수 ms 동안
+// `generating` 은 false 인데 큐는 차 있다. 그 틈에 스스로 발사하는 루프(Interactive
+// Auto Gen · 반응형 · Studio · 프리셋 Auto Gen)는 이 값도 본다 - `busyForLoops()`.
+let queuePending = 0;
+let lastHumanGenerateAt = 0;
 const genDurations = [];  // last 5 generation durations (ms)
-// Ollama Auto Boost(=Ollama 모드) ON일 때 Random 버튼에 boost 재작성 경과시간을 실시간 표시.
+// Auto Boost ON 일 때 Random 버튼에 boost 재작성 경과시간을 실시간 표시.
 let rndTimer = null, rndStartTime = 0;
 const _RND_BTN_LABEL = '<span class="shortcut-hint">ALT + ENTER</span>Random';
 let activePromptTab = 'prompt';
@@ -14,6 +21,15 @@ let presetGenerationPending = null;
 let presetAutoGenToken = 0;
 let presetAutoGenTimer = null;
 let latestImageMeta = null;
+
+// 좁은 화면(모바일) 판정. 앱의 기준폭은 767px 하나다 — CSS 의 `@media (max-width: 767px)`
+// 와 `mobileHistoryMediaQuery` 와 반드시 같은 값이어야 한다. 이 값으로 갈리는 것들:
+// Interactive 진입 · 캐릭터 프롬프트 모듈 진입 · 퀵 패널의 Manage · Enhance 버튼 글자.
+const narrowViewportQuery = typeof window !== 'undefined' && window.matchMedia
+  ? window.matchMedia('(max-width: 767px)') : null;
+function isNarrowViewport() {
+  return Boolean(narrowViewportQuery?.matches);
+}
 
 // --- GPU 절약: 창이 비포커스/숨김일 때 모든 CSS 애니메이션 정지 ---
 // Electron 컴포지터는 창이 가려져도 무한 애니메이션 때문에 매 프레임을 계속 그려
@@ -87,6 +103,8 @@ let latestImageMeta = null;
 
 let _initDone = false;  // init_complete 수신 후 true → 초기 시딩 제외
 let syncingOptions = false, syncingPrompt = false, promptSendTimer = null;
+// 걸려 있는 디바운스가 **보낼 일**. `firePendingPromptSend` 가 기다리지 않고 같은 일을 시킬 때 쓴다.
+let promptSendFire = null;
 // 사용자가 로컬 편집을 했지만 아직 서버로 flush되지 않은 상태 — 서버 브로드캐스트 덮어쓰기 차단
 let _localPromptDirty = false;
 // **네거티브 입력창에 사용자가 직접 친 것**이 아직 프리셋에 안 들어간 상태.
@@ -100,10 +118,46 @@ let _localPromptDirty = false;
 // `_localPromptDirty` 를 지우는 자리가 여럿인데, 거기서 같이 지우면 500ms 안에
 // Generate/Random 을 누른 사용자의 네거티브 편집이 조용히 사라진다.
 let _negativeUserDirty = false;
+// 그 네거티브를 **치기 시작했을 때** 화면이 믿던 프리셋. 메인 프롬프트의 `_promptDirtyPreset` 과 같은 일을 한다 -
+// 다른 탭이 프리셋을 바꾼 뒤에 닿은 네거티브 편집을 서버가 버릴 수 있게 함께 보낸다. 표식이 없던 때에는 그 글이
+// **새 프리셋**에 써졌다(Codex 리뷰 2026-10-10 - Random 앞에 네거티브를 먼저 보내면서 그 길이 하나 더 늘었다).
+let _negativeDirtyPreset = '';
+// 들고 있는 프리셋 이름을 **믿을 수 없는 동안** 참이다 - 새 PE 상태가 올 때까지 표식을 비운다(서버는 표식이 없으면
+// 판정하지 않는다).
+// ⚠️ 프리셋을 바꾼 결과(PE 상태)는 **바꾼 창에만** 온다. 다른 창은 옛 이름을 쥔 채라, 서버가 "그 편집은 앞 프리셋의
+//    것" 이라며 칸을 고쳐 준 뒤에도 옛 이름표를 계속 달았다 - 고쳐진 칸을 다시 고쳐도 **매번 버려졌다**
+//    (Codex 리뷰 2026-10-10). 모드를 바꾼 직후도 같다(새 모드의 PE 상태가 오기 전).
+let _presetStampStale = false;
+let _presetStampRetry = null;
+function refreshPresetStamp() {
+  _presetStampStale = true;
+  try { requestModuleState('prompt_engineering'); } catch (_) {}
+  // 그 답은 **삼켜질 수 있다** - 떼었던 창을 다시 붙인 직후의 가드(0.9초)가 PE 상태를 버린다. 그 뒤에도 이름을
+  // 못 믿는 채면 한 번 더 청한다. 가드의 타이머에 얹지 않는다 - 다른 모듈을 다시 붙이면 그 타이머가 갈린다
+  // (Codex 리뷰 2026-10-10).
+  if (_presetStampRetry) clearTimeout(_presetStampRetry);
+  _presetStampRetry = setTimeout(() => {
+    _presetStampRetry = null;
+    if (_presetStampStale) { try { requestModuleState('prompt_engineering'); } catch (_) {} }
+  }, 1500);
+}
+function markNegativeEdited() {
+  // 처음 세울 때만 잡는다 - 계속 치는 동안 다시 잡으면 스왑 뒤의 이름으로 바뀌어 표식의 뜻이 사라진다.
+  if (!_negativeUserDirty) {
+    _negativeDirtyPreset = _currentPresetStamp();
+    // 페이지를 연 뒤 PE 상태를 **한 번도** 받지 않았으면 프리셋 이름을 모른다(부팅 때 받는 모듈이 아니다 - 실측).
+    // 표식이 비면 서버는 판정하지 않는다(예전 동작). 다음 편집부터는 알 수 있게 지금 청해 둔다.
+    if (!moduleStateCache.get('prompt_engineering') && !lastPromptEngineeringState) {
+      try { requestModuleState('prompt_engineering'); } catch (_) {}
+    }
+  }
+  _negativeUserDirty = true;
+}
 /** 지금 화면이 믿고 있는 프리셋 이름. 사용자가 친 프롬프트에 함께 실어 보내면
  *  백엔드가 **스왑 뒤 늦게 도착한 글**을 버릴 수 있다(Prefix/Postfix 와 같은 방식).
  *  패널이 안 열려 있어도 모듈 상태 캐시에 남아 있으므로 여기서 읽는다. */
 function _currentPresetStamp() {
+  if (_presetStampStale) return '';
   const st = moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState;
   return st && typeof st.preset === 'string' ? st.preset : '';
 }
@@ -112,6 +166,9 @@ function _currentPresetStamp() {
 // 만 선택된 프리셋에 반영된다. Random 이 서버에서 만든 프롬프트는 `prompt_sync` 로
 // 내려올 뿐 이 경로로 돌아오지 않으므로, 랜덤 결과가 프리셋에 굳지 않는다.
 let _promptUserDirty = false;
+// 우클릭 '불러오기' 가 applyMetadataPrompt 로 칸만 채우고, 전송은 표식을 단 **한 번**으로 하려고 잠깐 세운다
+// (loadFromImage). 표식 없는 전송이 먼저 나가면 그 사이 바뀐 프리셋 위에 얹힌다(Codex 리뷰 2차 M11).
+let _metadataPromptSendHeld = false;
 // 그 편집을 **시작할 때** 화면이 믿던 프리셋. 보낼 때 다시 읽으면 안 된다 - 500ms
 // 디바운스 동안 다른 창이 프리셋을 바꾸면, A 를 보며 친 글이 B 의 이름표를 달고
 // B 에 저장된다(Codex 리뷰 2026-08-27).
@@ -121,6 +178,8 @@ let _promptDirtyPreset = '';
 let _lastSentPromptValue = null;
 let awaitingMyRandom = false;  // 내가 Random 클릭했는지 추적
 let pendingRandomRequestId = '';
+let artistTagRefreshHold = 0;     // 아티스트 태그 관리 창이 제 [랜덤+생성] 을 돌리는 중 - Random 도착 때 다시 읽지 않고 끝나서 한 번 읽는다
+let randomArrivalWaiter = null;   // 내 Random 응답을 기다리는 쪽 {id, done}(requestRandomAndWait) - 한 번에 하나
 let initialStateRefreshTimer = null;
 let promptHighlightIndexTimer = null;
 let initialHistoryRefreshTimer = null;
@@ -198,6 +257,12 @@ let resultUnsavedActionBusy = false;
 let naiConfigured = false;  // api_status.nai_configured — NAI Director 버튼 게이팅
 let grokReady = false;      // progrok proxy 'ready'(로그인 완료) — Grok 컨텍스트 메뉴 게이팅 (Electron 전용)
 let promptHighlighter = null;
+// 메인 프롬프트 말고 다른 칸에 붙인 강조들(리모컨의 PE 빠른 수정). 색인과 모드는
+// 여기 하나가 쥐고 모두에게 나눠 준다 - 두 곳에서 받아 오면 한쪽이 색 없이 남는다.
+let createPromptHighlighterFn = null;
+let promptHighlightIndexData = null;
+let extraPromptHighlightSeq = 0;
+const extraPromptHighlighters = new Set();
 let moduleBadges = null;
 let moduleLauncherControl = null;
 let webUiHiresfixAssistState = {enabled: true, target: 512};
@@ -206,6 +271,11 @@ let comfyuiWorkflowState = {
   workflow_label: 'Basic Workflow',
   workflow_type: '',
 };
+// 관리형 ANIMA 엔진 동안 화면의 COMFYUI 플래그는 ANIMA 로 덮는다(사용자 지정 09-27: EPS · V-Pred 미지원).
+// 서버가 들고 있는 값은 외부 ComfyUI 로 돌아갈 때 되돌리려고 기억만 한다.
+let comfySamplingModeStored = '';
+let animaFlagsLocked = false;
+let lastAnimaView = false;
 let comfyuiWorkflowFileInput = null;
 let comfyuiFreeWorkflowFileInput = null;
 let cloudflaredControls = null;
@@ -282,6 +352,9 @@ function initNaiaTitleTooltips() {
         // aria-label 은 그 title 에서 베껴 온 것일 때만 거둔다 - 원래 있던 것은 남긴다.
         if (element.getAttribute('aria-label') === adopted) element.removeAttribute('aria-label');
       }
+      // 그 설명이 지금 떠 있으면 같이 닫는다 - 안 그러면 지운 설명이 마우스를 뗄 때까지 남는다
+      // (E621 검색칸: 자동완성 목록이 뜨면 칸의 도움말을 뗀다 - 툴팁이 목록의 첫 줄들을 가렸다).
+      if (owner === element) hideTooltip();
       return;
     }
     element.dataset.naiaTitle = title;
@@ -425,9 +498,24 @@ function initNaiaTitleTooltips() {
     if (pendingTarget && !pendingTarget.isConnected) cancelPending();
   }).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['title']});
 
+  // 손가락으로 누를 때는 툴팁을 띄우지 않는다(사용자 제보 2026-11-06 - 휴대폰에서 메뉴 · 단추를 가렸다).
+  // 누르면 pointerover 가 오고, 단추가 초점을 쥔 채 남아 focusin 툴팁이 **닫히지 않았다**. 그래서 누른 직후의
+  // 초점도 건너뛴다. 명시적 [ⓘ 가이드] 단추만은 손가락으로도 연다. 마우스 · 키보드(PC)는 그대로다.
+  const TOUCH_FOCUS_WINDOW_MS = 1000;
+  let lastTouchAt = 0;
+  const isGuideButtonTarget = target => !!target?.classList?.contains('header-guide-btn');
+  document.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'touch' && event.pointerType !== 'pen') return;
+    lastTouchAt = Date.now();
+    // pointerover 가 pointerdown 보다 먼저 온다 - 방금 연 [ⓘ 가이드] 를 여기서 닫으면 안 된다.
+    const tapped = event.target?.closest?.('[data-naia-title],[data-naia-guide],[data-naia-thumb]');
+    if (!isGuideButtonTarget(tapped)) hideTooltip();
+  }, true);
   document.addEventListener('pointerover', event => {
     const target = event.target?.closest?.('[data-naia-title],[data-naia-guide],[data-naia-thumb]');
-    if (target) showTooltip(target);
+    if (!target) return;
+    if ((event.pointerType === 'touch' || event.pointerType === 'pen') && !isGuideButtonTarget(target)) return;
+    showTooltip(target);
   });
   document.addEventListener('pointerout', event => {
     const target = event.target?.closest?.('[data-naia-title],[data-naia-guide],[data-naia-thumb]');
@@ -435,7 +523,9 @@ function initNaiaTitleTooltips() {
   });
   document.addEventListener('focusin', event => {
     const target = event.target?.closest?.('[data-naia-title],[data-naia-guide],[data-naia-thumb]');
-    if (target) showTooltip(target);
+    if (!target) return;
+    if (Date.now() - lastTouchAt < TOUCH_FOCUS_WINDOW_MS && !isGuideButtonTarget(target)) return;
+    showTooltip(target);
   });
   document.addEventListener('focusout', event => {
     const target = event.target?.closest?.('[data-naia-title],[data-naia-guide],[data-naia-thumb]');
@@ -449,7 +539,21 @@ let automationPanel = null;
 let characterPanel = null;
 let characterQuickPanel = null;
 let characterAssetControl = null;
+let characterBuilderV5Control = null;
 let conditionalPromptPanel = null;
+// 조건부 프롬프트는 모듈 팝업이 아니라 떠 있는 창이다(conditionalPromptWindow.mjs).
+let conditionalPromptWindow = null;
+// E621 연구모듈도 떠 있는 창이다(e621Window.mjs, 사용자 지정 2026-10-03). 별도 브라우저 창으로 떼어 낸
+// 모듈 화면(?detached=module)은 그 창 전체가 모듈 팝업이라 예전 배치를 그대로 쓴다.
+const e621UsesWindow = !isDetachedModule;
+let e621Window = null;
+// 프롬프트 엔지니어링도 떠 있는 창이다(promptEngineeringWindow.mjs, 사용자 지시 2026-10-15 - PE 개편 1단계).
+// 떼어 낸 모듈 화면(?detached=module)은 그 창 전체가 모듈 팝업이라 예전 배치를 그대로 쓴다(E621 과 같다).
+const peUsesWindow = !isDetachedModule;
+let promptEngineeringWindow = null;
+// Auto Save · Save Directory 도 떠 있는 창이다(saveSettingsWindow.mjs, 사용자 지시 2026-11-18).
+// 떼어 낸 모듈 화면(?detached=module)은 그 창 전체가 모듈 팝업이라 예전 배치를 그대로 쓴다(PE 와 같다).
+const saveUsesWindow = !isDetachedModule;
 let eventStreamPanel = null;
 let wildcardPanel = null;
 let latestWildcardFreezeState = {locations: [], legacy: [], characters: []};
@@ -460,6 +564,8 @@ let wildcardManagerPanel = null;
 let instantWildcardPanel = null;
 let e621EventPanel = null;
 let imageModulePanels = null;
+// REF & VIBE 창(CR · VT). 만들어지기 전에 불리는 함수(인셋 배지 자리 등)가 있어 맨 위에 둔다.
+let refVibeWindow = null;
 let img2imgPanel = null;
 let lastAutoHiddenImg2ImgSubmission = '';
 let refinePanelControl = null;
@@ -468,11 +574,19 @@ let tagSearchPopup = null;
 let tagSearchPopupReady = null;
 let memoPopup = null;
 let memoPopupReady = null;
+let wildcardChunkPopup = null;
+let wildcardChunkPopupReady = null;
 let mobileViewportControl = null;
 let searchPanelControl = null;
 let chunkPanelControl = null;
 let sequencePresetControl = null;
 let inpaintCanvasControl = null;
+// 캔버스 모듈을 끝내 못 불러왔다. 그러면 캔버스 세션도 재개 dock 으로 열고 닫는다 - 안 그러면
+// 세션은 잠금을 걸고 있는데 화면에 아무 길이 없다(Codex 조사 2026-11-14 F1).
+let inpaintCanvasFailed = false;
+// 지금까지 받은 img2img 상태의 가장 높은 순번(서버 `session_revision`). 이보다 낮은 상태는 닫기 · 새 열기
+// 전에 만들어진 옛것이다 - 늦게 도착해도 버린다(Codex 조사 2026-11-14 F3).
+let img2imgRevisionSeen = 0;
 // 인페인트 진입점이 세션을 요청해 두고 상태를 기다리는 중인가. 상태가 오면 계열에 따라
 // 캔버스를 드러내거나 옛 팝업을 연다(위 onModuleState 참조).
 let pendingImg2ImgSurface = false;
@@ -508,16 +622,117 @@ function virtualCharacterState(session) {
     // `'custom'` 으로 못 박아 AUTO 로 갈 길이 없었다 - 인페인트는 해상도가 고정이라
     // 좌표가 뜻을 가지므로 AUTO/CUSTOM 을 고를 수 있어야 한다. RAND 는 없다.
     position_mode: String(session.position_mode || 'custom'),
+    // 모델별 위치 규칙(사용자 지정 2026-11-05): V5 = 자유 좌표 · V4/V4.5 = 5x5 칸 · V3 = 위치도 캐릭터도 안 나감(보관만).
+    // 저장된 좌표는 그대로다 - 칸에 붙이는 것은 요청을 만들 때(백엔드)와 화면에 그릴 때뿐이다.
+    position_policy: String(session.position_policy || 'continuous'),
+    // ⚠️ 세션의 `active` 는 **이번 요청에 나가나**(✔/✘)다 - 메인의 `active`(목록에 있나 · ▼)가 아니다.
+    //    예전에는 그대로 `active` 로 옮겨, 꺼진 세션 캐릭터가 목록에서 사라지고 되살릴 길이 없었다.
     characters: (session.characters || []).map(c => ({
       prompt: String(c.prompt || ''),
       uc: String(c.uc || ''),
-      active: c.active !== false,
-      muted: false,
+      active: true,
+      muted: c.active === false,
       position: (c.position && w > 0 && h > 0)
         ? {x: c.position.x / w, y: c.position.y / h}
         : null,
     })),
   };
+}
+
+// ── 레퍼런스 인셋의 가상 캐릭터 프롬프트 (사용자 결정 2026-10-18) ───────────────
+//
+// 인셋이 켜져 있는 동안 생성은 메인 캐릭터 슬롯 대신 **인셋의 가상 캐릭터만** 쓴다(우회 모드 - 위 인페인트 세션의
+// 가상 캐릭터와 같은 방식). 퀵 패널은 같은 UI 로 그것을 보여 주고(머리말 `가상 · 인셋`), 편집은 인셋으로 간다.
+// POS 는 AUTO 만이다(좌표를 싣지 않는다). ⚠️ 인페인트 세션이 열려 있으면 그쪽이 먼저다(그때 인셋은 안 실린다).
+function insetVirtualCharacters() {
+  if (virtualCharacterSession()) return null;
+  const state = referenceInsetState;           // 켜져 있을 때만 값이 있다(`setReferenceInsetBadge`)
+  return state && state.configured && Array.isArray(state.characters) ? state : null;
+}
+
+function insetVirtualCharacterState(inset) {
+  return {
+    type: 'module_state',
+    module_id: 'character',
+    virtual: true,
+    virtual_label: '인셋',
+    activated: true,
+    position_mode: 'auto',
+    characters: inset.characters.map(c => ({
+      prompt: String(c.prompt || ''), uc: String(c.uc || ''), active: true, muted: false, position: null,
+    })),
+  };
+}
+
+/** 퀵 패널이 보낸 가상 캐릭터 편집을 인셋으로 보낸다. 답(인셋 상태)이 띠 · 창 · 패널을 함께 맞춘다.
+ *
+ *  ⚠️ **누른 차례대로 한 줄로 보낸다**(Codex 리뷰). 글자마다 따로 보내면 서버가 `g` 를 `girl` 뒤에 받아 옛 글로
+ *     덮고, 그 답은 더 높은 차례 번호라 화면도 받아들인다 - 생성에는 옛 글이 나간다. 아직 안 나간 같은 칸의 글은
+ *     마지막 값 하나로 합치고, 뒤에 기다리는 편집이 있으면 앞의 답은 그리지 않는다(입력 중인 글을 옛 메아리가 덮지 않게). */
+let insetCharacterChain = Promise.resolve();
+let insetCharacterWaiting = 0;
+const insetCharacterQueuedText = new Map();     // 아직 안 나간 글 편집: key -> 마지막 값
+// 줄 안의 어느 편집이 실패했나 - 그러면 앞서 성공한 답을 안 그렸을 수 있다(뒤에 기다리는 편집이 있어 건너뛰었다).
+// 줄이 비는 순간 서버의 지금 상태를 다시 받아 맞춘다(Codex 리뷰 2차: 서버 6명 · 화면 5명).
+let insetCharacterFailed = false;
+// 실패 횟수 - Sequence 가 생성 전에 '기다리는 사이 실패했나' 를 본다(`settleInsetCharacterEdits`).
+let insetCharacterFailures = 0;
+
+async function refreshInsetAfterCharacterFailure() {
+  try {
+    const response = await fetch('/api/character-asset/inset/state');
+    const fresh = response.ok ? await response.json().catch(() => null) : null;
+    if (fresh) setReferenceInsetBadge(fresh);
+  } catch (_error) { /* 다음 편집의 답이 맞춘다 */ }
+}
+
+function insetCharacterParam(key, value) {
+  const text = /^(char_prompt_|char_uc_)\d+$/.test(key);
+  if (text && insetCharacterQueuedText.has(key)) {
+    insetCharacterQueuedText.set(key, value);   // 줄에 이미 있다 - 그 자리에서 마지막 값으로 나간다
+    return insetCharacterChain;
+  }
+  if (text) insetCharacterQueuedText.set(key, value);
+  insetCharacterWaiting += 1;
+  const run = insetCharacterChain.then(async () => {
+    const sentValue = text ? insetCharacterQueuedText.get(key) : value;
+    if (text) insetCharacterQueuedText.delete(key);
+    try {
+      const response = await fetch('/api/character-asset/inset/character', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key, value: sentValue}),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data || data.error) {
+        showToast(data?.error || `가상 캐릭터를 바꾸지 못했습니다 (${response.status})`, 'error');
+        insetCharacterFailed = true;
+        insetCharacterFailures += 1;
+        return null;
+      }
+      if (insetCharacterWaiting <= 1) setReferenceInsetBadge(data);   // 뒤에 더 새 편집이 있으면 그 답이 맞춘다
+      return data;
+    } catch (error) {
+      showToast(`가상 캐릭터를 바꾸지 못했습니다: ${error.message}`, 'error');
+      insetCharacterFailed = true;                // 답을 못 받았다 - 서버는 바꿨을 수 있다
+      insetCharacterFailures += 1;
+      return null;
+    } finally {
+      insetCharacterWaiting -= 1;
+      if (insetCharacterWaiting === 0 && insetCharacterFailed) {
+        insetCharacterFailed = false;
+        await refreshInsetAfterCharacterFailure();
+      }
+    }
+  });
+  insetCharacterChain = run.catch(() => null);
+  return run;
+}
+
+/** 줄에 선 가상 캐릭터 편집이 다 끝날 때까지 기다린다. 기다리는 사이 실패가 있었으면 false.
+ *  Sequence 는 자기 HTTP 로 생성을 보내 이 줄을 앞지를 수 있다 - 화면의 최신 글이 아니라 옛 인물로 그렸다(Codex 리뷰). */
+async function settleInsetCharacterEdits() {
+  const failuresBefore = insetCharacterFailures;
+  while (insetCharacterWaiting > 0) await insetCharacterChain;   // 기다리는 사이 새 편집이 붙으면 그것까지
+  return insetCharacterFailures === failuresBefore;
 }
 
 /** 인페인트 세션이 화면을 잡고 있는 동안 잠가 두는 것들(사용자 지정 2026-08-26).
@@ -558,7 +773,7 @@ function applyInpaintSessionLock() {
   };
 
   setLock(modeSelect, locked, reason);
-  setLock(paramEls?.model, locked, 'V5 인페인트 세션 중에는 모델을 바꿀 수 없습니다');
+  setLock(paramEls?.model, locked, '인페인트 세션 중에는 모델을 바꿀 수 없습니다');
   // ⚠️ **이미 켜져 있으면 잠그지 않는다.** 진입만 막으려던 건데 버튼째 얼려 놓으니
   //    Interactive 를 켠 채로 인페인트에 들어간 사람은 **끄지도 못했다**. 진입 거절은
   //    `canEnter` 가 맡고, 나가는 문은 늘 열어 둔다(Codex 리뷰 2026-08-26).
@@ -596,18 +811,38 @@ function applyInpaintSessionLock() {
  *     바로 그리면, 그쪽이 늦게 돌 때 가상이 메인으로 덮인다 - 실측: 퀵 패널이 동적
  *     import 라 새로고침 때 img2img 상태보다 늦게 준비되어 늘 메인 0명을 그렸다.
  */
+// 퀵 패널이 지금 그리는 캐릭터 상태 - 인페인트 세션 > 인셋 > 메인(bypass 체크박스도 같은 것을 본다)
+function quickPanelCharacterState() {
+  const session = virtualCharacterSession();
+  const inset = session ? null : insetVirtualCharacters();
+  return session
+    ? virtualCharacterState(session)
+    : inset ? insetVirtualCharacterState(inset)
+      : (moduleStateCache.get('character') || {module_id: 'character', characters: []});
+}
+
 function renderCharacterQuickPanel() {
   if (!characterQuickPanel) return;
-  const session = virtualCharacterSession();
-  characterQuickPanel.render(session
-    ? virtualCharacterState(session)
-    : (moduleStateCache.get('character') || {module_id: 'character', characters: []}));
+  characterQuickPanel.render(quickPanelCharacterState());
 }
 
 /** 퀵 패널이 `character` 로 쓰려는 것을 인페인트 세션으로 돌린다. */
-function virtualSetModuleParam(moduleId, key, value) {
+function virtualSetModuleParam(moduleId, key, value, options) {
   const session = virtualCharacterSession();
-  if (moduleId !== 'character' || !session) return setModuleParam(moduleId, key, value);
+  if (moduleId === 'character' && !session && insetVirtualCharacters()) {
+    // 인셋의 가상 캐릭터: 프롬프트 · UC · 더하기 · 빼기 · POS AUTO 만. 나머지는 말해 준다.
+    if (/^(char_prompt_|char_uc_|remove_character_)\d+$/.test(key) || key === 'add_character') {
+      return insetCharacterParam(key, key === 'add_character' ? '' : value);
+    }
+    if (key === 'position_mode') {
+      if (String(value) !== 'auto') showToast("인셋의 가상 캐릭터는 POS AI's Choice 만 씁니다", 'info');
+      return undefined;
+    }
+    showToast('인셋의 가상 캐릭터에는 없는 기능입니다', 'error');
+    return undefined;
+  }
+  // `options.slotUuid` 도 넘긴다 - 퀵 패널의 Find 가 보관함 줄을 올릴 때 그 캐릭터의 uuid 를 싣는다(번호는 낡을 수 있다).
+  if (moduleId !== 'character' || !session) return setModuleParam(moduleId, key, value, options);
   const w = Number(session.canvas_width) || 0;
   const h = Number(session.canvas_height) || 0;
 
@@ -615,8 +850,11 @@ function virtualSetModuleParam(moduleId, key, value) {
     const index = key.slice('char_pos_'.length);
     const [nx, ny] = String(value).split(',').map(Number);
     if (!(w > 0) || !(h > 0) || !Number.isFinite(nx) || !Number.isFinite(ny)) return undefined;
+    // ⚠️ V4/V4.5(grid5)는 반올림하지 않는다 - 832 폭에서 0.2 를 166px 로 줄이면 서버는 166/832 < 0.2 라 옆 칸을 고른다
+    //    (화면은 0.3 칸에 그렸다 - Codex 리뷰 2026-11-05). V5 는 예전 그대로 정수 픽셀이다.
+    const exact = session.position_policy === 'grid5';
     return setModuleParam('img2img', `char_position_${index}`,
-      {x: Math.round(nx * w), y: Math.round(ny * h)});
+      exact ? {x: nx * w, y: ny * h} : {x: Math.round(nx * w), y: Math.round(ny * h)});
   }
   if (key.startsWith('char_slot_state_')) {
     // ⚠️ ▼ 는 슬롯을 목록에서 내려두는 것인데, **되살리는 UI 가 캐릭터 모듈 팝업에만**
@@ -628,24 +866,34 @@ function virtualSetModuleParam(moduleId, key, value) {
   if (key.startsWith('remove_character_') || key === 'add_character') {
     return setModuleParam('img2img', key, value);
   }
+  if (key.startsWith('char_muted_')) {
+    // ✔/✘ = 세션 캐릭터의 켬/끔(`char_active_N`). 꺼진 캐릭터는 보관되고 요청에만 안 나간다.
+    const index = key.slice('char_muted_'.length);
+    const muted = value === true || String(value) === 'true';
+    return setModuleParam('img2img', `char_active_${index}`, String(!muted));
+  }
   if (key === 'position_mode') {
     // ⚠️ RAND 는 세션에 없다 - 백엔드도 거절하지만 여기서 먼저 말해 준다.
     if (String(value) === 'random') {
-      showToast('가상 캐릭터에는 POS RAND 가 없습니다 (AUTO / CUSTOM)', 'error');
+      showToast("가상 캐릭터에는 POS RAND 가 없습니다 (AI's Choice / CUSTOM)", 'error');
       return undefined;
     }
     return setModuleParam('img2img', 'position_mode', value);
   }
-  // 세션에 없는 개념(Connect · 음소거 · 활성 토글 · POS 모드)은 조용히 흘리지 않고
+  // 세션에 없는 개념(Connect · 활성 토글)은 조용히 흘리지 않고
   // 말해 준다 - 눌렀는데 아무 일이 없으면 고장으로 읽힌다.
   showToast('가상 캐릭터에는 없는 기능입니다', 'error');
   return undefined;
 }
 
 /** 퀵 패널의 프롬프트/네거티브 편집을 인페인트 세션으로 돌린다. */
-function virtualModTextEdit(moduleId, field, value) {
+function virtualModTextEdit(moduleId, field, value, slotUuid) {
   const session = virtualCharacterSession();
-  if (moduleId !== 'character' || !session) return onModTextEdit(moduleId, field, value);
+  if (moduleId === 'character' && !session && insetVirtualCharacters()
+      && /^(char_prompt_|char_uc_)\d+$/.test(String(field))) {
+    return insetCharacterParam(String(field), value);
+  }
+  if (moduleId !== 'character' || !session) return onModTextEdit(moduleId, field, value, undefined, slotUuid);
   const map = {char_prompt_: 'char_prompt_', char_uc_: 'char_uc_'};
   for (const prefix of Object.keys(map)) {
     if (String(field).startsWith(prefix)) {
@@ -656,12 +904,18 @@ function virtualModTextEdit(moduleId, field, value) {
 }
 let inpaintSequenceControl = null;
 let v5SceneControl = null;
+let snapshotControl = null;
+let snapshotSaveControl = null;
 let danbooruFeedbackControl = null;
 let resolutionManagerPanel = null;
 let naiModelManagerPanel = null;
 let danbooruTabControl = null;
 let thumbTabControl = null;
 let artistThumbControl = null;
+// 결과 화면 작가 패널(사용자 지정 2026-11-03) - [메인 랜덤 버튼 연결] 중 보이는 그림의 작가를 고정 · 임시 · 숨김 · 그룹.
+let artistLinkPanel = null;
+let artistLinkPendingEarly = null;   // 패널 모듈이 오기 전에 받은 '다음' 작가 - 패널이 서면 넘긴다
+let artistInsertTray = null;      // 작가 패널 위의 삽입 그룹 판(js/features/artistInsertTray.mjs)
 let characterViewerControl = null;
 let studioTabControl = null;
 let customSelectsControl = null;
@@ -673,7 +927,7 @@ let promptHighlightIndexPromise = null;
 const moduleStateCache = new Map();
 let detachedAttachPosted = false;
 let transferredModuleStateGuard = {moduleId: '', until: 0, timer: null};
-const quickFilterReady = import('./js/features/quickFilter.mjs?v=20260831-snapshot')
+const quickFilterReady = import('./js/features/quickFilter.mjs?v=20260927-acpending')
   .then(({createQuickFilterController}) => {
     quickFilter = createQuickFilterController({
       document,
@@ -690,12 +944,20 @@ const quickFilterReady = import('./js/features/quickFilter.mjs?v=20260831-snapsh
       catStyle,
       fmtCount,
       showToast,
+      // 저장된 필터를 불러오기 전에 묻는 NAIA 팝업(지금 칩이 덮인다 - 사용자 제보 2026-09-25).
+      confirmDialog: options => showAppDialog('', options),
       lockTagSurface,
       unlockTagSurface,
+      // Tag Filter 는 Search | Tag Filter 리모컨 창의 아래층에 산다(searchQuickWindow.mjs).
+      tagSurface: () => (searchQuickWindow ? searchQuickWindow.tagSurface : null),
       // 필터가 바뀌면 프롬프트 하이라이팅을 다시 칠한다. ⚠️ 우클릭 경로에서만
       // 부르면 **Quick Filter 패널에서 바꿨을 때 낡은 채로 남는다** - 상태가 굳는
       // 자리에서 한 번만 울리게 두고 여기서 받는다.
       onFilterChanged: () => updatePromptHighlight(),
+      // 칩을 누르면 그 태그의 정보 카드를 층 아래 빈 자리(host)에 그린다.
+      showTagInfo: (tag, host) => { if (tagAssist) tagAssist.lookupPromptInfoTag(tag, {host, rawTag: tag}); },
+      // [Filters] = Search 창 옆 '저장된 필터' 창. 창이 없으면 false - 옛 접이식 목록.
+      togglePresetsWindow: () => Boolean(searchQuickWindow && searchQuickWindow.togglePresets()),
     });
     quickFilter.bindInputs();
   })
@@ -724,6 +986,7 @@ function applyRightTabAvailability(tabAvailability) {
     danbooruTabControl?.setActive?.(activeTab === 'danbooru');
     // Assets 탭이 숨겨지며 Result로 복귀한 경우 컨트롤 활성 상태도 동기화.
     characterAssetControl?.setActive?.(activeTab === 'charAssets');
+    syncAssetsV5Mode(activeTab);
     return;
   }
   pendingRightTabAvailability = {...(pendingRightTabAvailability || {}), ...tabAvailability};
@@ -743,7 +1006,7 @@ async function loadRuntimeCapabilities() {
 }
 
 loadRuntimeCapabilities();
-const danbooruTabReady = import('./js/features/danbooruTab.mjs?v=20260714-a3fix')
+const danbooruTabReady = import('./js/features/danbooruTab.mjs?v=20260930-dbwin2')
   .then(({createDanbooruBrowserController}) => {
     danbooruTabControl = createDanbooruBrowserController({
       document,
@@ -776,13 +1039,51 @@ const thumbTabReady = import('./js/features/thumbTab.mjs?v=20260829-mark0')
   .catch(error => {
     console.error('Failed to initialize Thumb tab module', error);
   });
-const artistThumbReady = import('./js/features/artistThumbTab.mjs?v=20260829-keys')
+import('./js/features/artistLinkPanel.mjs?v=20261114-pause1')
+  .then(async ({installArtistLinkPanel}) => {
+    artistLinkPanel = installArtistLinkPanel({
+      document, fetch: window.fetch.bind(window), showToast, escHtml,
+      // [그룹 ▴] 의 임시 그룹 줄 - 아티스트 그룹 창으로 연다 · 패널이 그룹을 바꾸면 열린 그룹 창이 새로 읽는다.
+      openGroupWindow: groupId => artistThumbReady.then(() => artistThumbControl?.openGroupWindow?.(groupId)),
+      onGroupsChanged: () => artistThumbControl?.reloadGroups?.(),
+      onBanChanged: (artist, banned) => artistThumbControl?.artistBanChanged?.(artist, banned),
+      // [삽입 ▴] - Prefix 맨 앞 / Postfix 맨 뒤에 넣고 삽입 그룹 판이 추적한다.
+      onInsert: request => artistInsertTray?.insert(request),
+      // 이름을 누르면 뜨는 썸네일 미리보기 - 아티스트 태그 관리와 같은 팩 차례로 그림을 찾는다(사용자 지정 2026-11-14).
+      getThumbMode: () => document.getElementById('artistThumbMode')?.value || '',
+      // '다음' 작가의 [× 가중치] - 지금 프롬프트의 그 작가 가중치도 바꾼다(생성 없음 · 사용자 지정 2026-11-14).
+      onPendingWeight: pendingLinkArtistReweight,
+    });
+    artistLinkPanel?.setAsset(resultUnsavedActionAsset);
+    if (artistLinkPendingEarly) artistLinkPanel?.setPending(artistLinkPendingEarly);
+    artistLinkPendingEarly = null;
+    // 삽입 그룹 판은 패널 바로 위에 붙는다 - 패널이 생긴 뒤에 깐다. 글은 `/pe` 편집창과 같은 길로 고친다.
+    const {installArtistInsertTray} = await import('./js/features/artistInsertTray.mjs?v=20261104-rv3');
+    const peKey = slot => (slot === 'post' ? 'post_prompt' : 'pre_prompt');
+    artistInsertTray = installArtistInsertTray({
+      document, fetch: window.fetch.bind(window), showToast, escHtml,
+      readField: slot => peFieldText(peKey(slot)),
+      writeField: (slot, text) => slashPeSetField(peKey(slot), text),
+      formatToken: (artist, weight, withPrefix) => artistThumbControl?.formatArtistToken?.(artist, weight, withPrefix) || '',
+      getPreset: () => slashPeState().preset || '',
+      isNai: () => String(currentMode || modeSelect?.value || 'NAI').toUpperCase() === 'NAI',
+    });
+    await artistThumbReady;                            // 작가 태그 서식은 아티스트 창이 준다
+    artistInsertTray?.reload();
+  })
+  .catch(error => {
+    console.error('Failed to initialize artist link panel', error);
+  });
+const artistThumbReady = import('./js/features/artistThumbTab.mjs?v=20261114-pause1')
   .then(({createArtistThumbController}) => {
     artistThumbControl = createArtistThumbController({
       document,
       fetch: window.fetch.bind(window),
       escHtml,
       showToast,
+      // [V5 영점 프리셋] 이 쓴다 - 추천 설정 적용과 **같은 함수**를 건넨다.
+      confirmDialog: showConfirmDialog,
+      setModuleParam,
       promptEdit,
       negEdit,
       onPromptEdit: onPromptAuthoredEdit,
@@ -799,12 +1100,46 @@ const artistThumbReady = import('./js/features/artistThumbTab.mjs?v=20260829-key
       },
       isComfyUiAnimaMode,
       isAnimaArtistMode,
+      // 리모컨은 더 늦게 실린다(둘 다 지연 로드) - 그때그때 물어본다.
+      getRemoteController: () => remoteController,
+      // 리모컨을 켜면 Result 로 보낸다(사용자 지정).
+      showResultTab: () => { try { switchRightTab('result'); } catch (_) {} },
+      // [외부 브라우저] — 작가 썸네일 단독 화면(artist-viewer.html)을 시스템 브라우저로 연다.
+      openExternalUrl: openUrlInSystemBrowser,
+      // 믹스 판 아래 PE 빠른 수정. `/pe` 임시 편집창과 **같은 길**을 쓴다.
+      getPeField: key => peFieldText(key),
+      setPeField: (key, text, seenPreset) => slashPeSetField(key, text, seenPreset),
+      getPePreset: () => String(slashPeState().preset || ''),
+      beforeMixApply: () => {
+        if (syncingParams) throw new Error('설정을 동기화하고 있습니다. 잠시 뒤 다시 누르세요.');
+        return {blocked_keys: virtualCharacterSession() ? ['model'] : []};
+      },
+      onMixApplied: result => {
+        // 모델 서식은 조합을 조립하기 전에 갱신한다. WS 에코의 도착 차례에 기대지 않는다.
+        if (result.params) updateParams(result.params);
+        if (result.applied?.includes('negative') && !virtualCharacterSession()) {
+          negEdit.value = result.negative;
+          syncNegativeMirror();
+          _negativeUserDirty = false;
+          updateNegativeTokenEstimate();
+        }
+      },
+      requestPeState: () => { try { requestModuleState('prompt_engineering'); } catch (_) {} },
+      // 빠른 수정 창의 셋째 칸 = **이 네거티브 칸**(사용자 지정 2026-10-04). 읽기는 칸의 지금 글,
+      // 쓰기는 '칸에 직접 친 것' 과 같은 길(`applyNegativeAuthoredEdit`)이다.
+      getNegativeField: () => String(negEdit.value || ''),
+      setNegativeField: text => applyNegativeAuthoredEdit(text),
+      // 믹스 모드의 칸들도 메인 프롬프트와 **같은** 강조·같은 자동완성을 쓴다(사용자 지정).
+      attachPromptHighlight,
+      bindTagAssist,
+      // 큐의 이름줄이 진짜 아티스트 태그인지 - 아니면 색이 안 붙어 오타가 드러난다.
+      classifyPromptTag: tag => (promptHighlighter ? promptHighlighter.classifyPromptTag(tag) : null),
     });
   })
   .catch(error => {
     console.error('Failed to initialize Artist Thumb tab module', error);
   });
-const characterViewerReady = import('./js/features/characterViewerTab.mjs?v=20260823-thumbrev1')
+const characterViewerReady = import('./js/features/characterViewerTab.mjs?v=20261022-chw1')
   .then(({createCharacterViewerController}) => {
     characterViewerControl = createCharacterViewerController({
       document,
@@ -816,12 +1151,91 @@ const characterViewerReady = import('./js/features/characterViewerTab.mjs?v=2026
       onPromptEdit,
       setPromptFields: applyPromptFields,
       getGenerationMode: () => currentMode || modeSelect.value || 'NAI',
+      // 탭에서 저장한 Prefix · Postfix 를 떠 있는 생성 설정 창에도 맞춘다(사용자 지시 2026-10-21).
+      onOptionsSaved: options => characterGenSettings?.sync(options),
     });
   })
   .catch(error => {
     console.error('Failed to initialize Character Viewer tab module', error);
   });
-const characterAssetReady = import('./js/features/characterAssetTab.mjs?v=20260831-assetframe')
+// ---------------------------------------------------------------------------
+// Assets 신 사양(V5) - 캐릭터 제작. Assets 탭 위의 [구 사양 · V4.5] [신 사양 · V5] 가 가른다.
+//
+// 신 사양 탭이 **보이는 동안만** 왼쪽 메인 프롬프트 자리를 블록 줄이 덮는다(사용자 지정 2026-10-11).
+// Result 로 가면(= Assets 탭을 떠나면) 덮개가 저절로 걷힌다 - 이 모드는 Result 를 띄우지 않으므로
+// 다른 기능과 같은 자리를 다투지 않는다. 메인 프롬프트 글에는 쓰지 않아 되돌릴 것도 없다.
+// 처음 보여 주는 것은 **늘 신 사양**이다(사용자 지시 2026-10-11). 고른 탭은 이 창이 떠 있는 동안만 기억한다 -
+// 브라우저에 저장해 두면 구 사양을 한 번 눌러 본 사람은 그 뒤로 계속 구 사양으로 열린다.
+let assetSpecTab = 'v5';
+// 신 사양 모듈을 **못** 불러왔는가. 아직 불러오는 중인 것과는 다르다 - 불러오는 중에는 구 사양 화면으로 떨어지지 않는다
+// (기본 탭이 신 사양이라, 떨어지면 앱을 켤 때마다 구 사양 화면이 몇 초 보였다가 바뀐다).
+let characterBuilderV5Failed = false;
+
+function syncAssetsV5Mode(activeRightTab) {
+  const rightTab = activeRightTab
+    || document.querySelector('.right-tab-btn.active')?.dataset.rightTab || 'result';
+  // 모듈을 못 불러왔으면 신 사양 탭은 고를 수 없는 것으로 친다 - 빈 화면을 덮개로 올리지 않는다.
+  const showV5 = assetSpecTab === 'v5' && !characterBuilderV5Failed;
+  const shown = showV5 && !isDetachedShell && rightTab === 'charAssets';
+  document.querySelectorAll('#charAssetSpecTabs [data-asset-spec]').forEach(button => {
+    const hit = button.dataset.assetSpec === (showV5 ? 'v5' : 'legacy');
+    button.classList.toggle('is-on', hit);
+    button.setAttribute('aria-selected', String(hit));
+  });
+  const legacyRoot = document.getElementById('charAssetRoot');
+  const v5Root = document.getElementById('charBuilderV5Root');
+  if (legacyRoot) legacyRoot.hidden = showV5;
+  if (v5Root) v5Root.hidden = !showV5;
+  // 아직 불러오는 중이면 자리만 잡아 둔다(모듈이 뜨면 이 자리를 자기 화면으로 갈아 끼운다).
+  if (v5Root && showV5 && !characterBuilderV5Control && !v5Root.childElementCount) {
+    v5Root.innerHTML = '<div class="mod-empty">불러오는 중...</div>';
+  }
+  characterBuilderV5Control?.setActive(shown);
+  // 덮개는 **제작 · 바리에이션 화면에서만** 올라온다. 신 사양 탭의 기본 화면(캐릭터 선택)에서는 메인 프롬프트가
+  // 그대로 보이고 Generate 도 평소대로다(사용자 정정 2026-10-11). 화면이 바뀌면 모듈이 `onViewChange` 로 다시 부른다.
+  const cover = shown && !!characterBuilderV5Control?.wantsCover?.();
+  if (cover && window.draftMode?.isActive?.()) void window.draftMode.exit({toast: 'Assets 신 사양 화면을 열어 Draft 를 껐습니다'});
+  document.body.classList.toggle('assets-v5-mode', cover);
+  // 블록 줄은 Prompt 탭 안에 있다. 다른 탭(Params 등)을 보고 있었으면 덮개가 안 보인다.
+  if (cover && activePromptTab !== 'prompt') switchTab('prompt');
+}
+
+document.getElementById('charAssetSpecTabs')?.addEventListener('click', event => {
+  const button = event.target.closest('[data-asset-spec]');
+  if (!button) return;
+  assetSpecTab = button.dataset.assetSpec === 'v5' ? 'v5' : 'legacy';
+  syncAssetsV5Mode();
+  if (assetSpecTab === 'legacy') characterAssetControl?.load?.();
+});
+
+const characterBuilderV5Ready = import('./js/features/characterBuilderV5.mjs?v=20261018-insetvc1')
+  .then(({createCharacterBuilderV5}) => {
+    characterBuilderV5Control = createCharacterBuilderV5({
+      document,
+      fetchFn: window.fetch.bind(window),
+      escHtml,
+      showToast,
+      showAppDialog,
+      showPromptDialog,
+      leftMount: document.getElementById('cbBlocks'),
+      rightMount: document.getElementById('charBuilderV5Root'),
+      isNai: () => String(currentMode || modeSelect?.value || 'NAI').toUpperCase() === 'NAI',
+      onViewChange: () => syncAssetsV5Mode(),
+      onReferenceInsetPin: state => afterReferenceInsetApplied(state),
+      bindTagAssist: (textarea, options) => bindTagAssist(textarea, options),
+    });
+    syncAssetsV5Mode();
+  })
+  .catch(error => {
+    console.error('Failed to initialize Character Builder V5 module', error);
+    characterBuilderV5Failed = true;
+    const v5Root = document.getElementById('charBuilderV5Root');
+    if (v5Root) v5Root.innerHTML = '';
+    syncAssetsV5Mode();
+    if (assetSpecTab === 'v5') characterAssetControl?.load?.();      // 구 사양 화면으로 떨어진다 - 목록을 채운다
+  });
+
+const characterAssetReady = import('./js/features/characterAssetTab.mjs?v=20261018-insetvc1')
   .then(({createCharacterAssetTabController}) => {
     characterAssetControl = createCharacterAssetTabController({
       document,
@@ -829,6 +1243,7 @@ const characterAssetReady = import('./js/features/characterAssetTab.mjs?v=202608
       escHtml,
       showToast,
       showPromptDialog,
+      showAppDialog,
       bindTagAssist,
       getGenerationMode: () => currentMode || modeSelect.value || 'NAI',
       // onModuleState가 모든 module_state를 일반 캐시하므로(접속 직후 일괄 요청 포함)
@@ -837,7 +1252,7 @@ const characterAssetReady = import('./js/features/characterAssetTab.mjs?v=202608
       // CR capability(is_naid45)는 모듈 팝업을 연 적 없어도 캐시에서 읽는다.
       // 게이트에서 버려지는 건 renderModuleState뿐이고 캐시 적재는 그 앞에서 일어난다.
       getCharacterReferenceState: () => moduleStateCache.get('character_reference') || null,
-      onReferenceInsetPin: state => setReferenceInsetBadge(state),
+      onReferenceInsetPin: state => afterReferenceInsetApplied(state),
     });
     // 리로드 복원: 백엔드 인셋 핀은 리로드와 무관하게 살아 있다(생성이 계속
     // 인셋으로 나감) - 배지가 없으면 사용자가 이유 모를 1152x896 생성을 본다.
@@ -851,22 +1266,166 @@ const characterAssetReady = import('./js/features/characterAssetTab.mjs?v=202608
   });
 
 // ---------------------------------------------------------------------------
-// 레퍼런스 인셋 핀 배지 - Result 뷰어 좌상단 고정(캐릭터 에셋 [C1+레퍼런스 인셋]).
-// 핀이 살아 있는 동안 plain 생성이 전부 인셋 인페인트로 나가므로, 항상 보이는 배지 +
-// X 즉시 해제를 제공한다(사용자 계약).
+// 레퍼런스 인셋 - Result 뷰어 왼쪽 위의 **띠**(켜져 있는 동안) + 인셋 창(Fn > 레퍼런스 인셋).
+// 켜져 있는 동안 plain 생성이 전부 인셋 인페인트로 나가므로, 항상 보이는 띠 + x 로 바로 끄기를 준다(사용자 계약).
 //
-// 해상도는 **눌러서 고른다**(사용자 지정 2026-08-25, V5). 예전에는 `1152x896 고정`
-// 이라고만 적혀 있었다. 고를 수 있는 목록은 백엔드가 `sizes` 로 실어 보낸다 - 여기에
-// 표를 복사하면 한쪽만 고쳐져 서로 다른 말을 한다(SSOT = reference_inpaint_preprocess).
+// 끄는 것과 꽂아 둔 것은 따로다(사용자 결정 2026-10-10): x 로 꺼도 그림 · 배치 · 해상도는 서버에 남고,
+// Fn > 레퍼런스 인셋의 스위치로 다시 켠다. 그래서 상태를 둘로 쥔다.
+//   referenceInsetFull  = 서버가 준 상태 그대로(꺼져 있거나 꽂아 둔 것이 없는 상태 포함) - 창이 이것을 본다
+//   referenceInsetState = **켜져 있을 때만** - 띠가 이것을 그린다
+//
+// 해상도는 **눌러서 고른다**(사용자 지정 2026-08-25, V5). 고를 수 있는 목록은 백엔드가 `sizes` 로 실어
+// 보낸다 - 여기에 표를 복사하면 한쪽만 고쳐져 서로 다른 말을 한다(SSOT = reference_inpaint_preprocess).
 let referenceInsetState = null;
+let referenceInsetFull = null;
 let referenceInsetMenuEl = null;
 let referenceInsetMenuDismiss = null;
 let referenceInsetPanelObserver = null;
 let referenceInsetObservedPanel = null;
+let referenceInsetWindow = null;
+// 접힌 캐릭터 퀵 슬롯(`.cq-box`)의 너비 = 퀵 패널의 이 비율. ⚠️ style.css 의 `.cq-box { width: 58% }` 와 짝이다
+// (띠가 그 크기를 따라간다 - 사용자 지정 2026-10-10). 한쪽만 고치면 시험이 잡는다.
+const CQ_COLLAPSED_RATIO = 0.58;
 
+// 마지막으로 받아들인 상태의 차례(서버가 상태마다 `sync_session` · `sync_seq` 를 싣는다).
+let referenceInsetSync = {session: '', seq: -1};
+let referenceInsetRefreshTimers = [];
+
+/** 서버의 인셋 상태를 다시 받는다. `followUp` 이면 몇 번 더 묻는다 - 답을 못 받은 요청은 서버가 **나중에** 끝낼 수 있다
+ *  (창의 `followUp` 과 같은 까닭). 받은 상태는 차례 번호로 가려진다 - 옛것이면 버려진다. */
+function refreshReferenceInsetState({followUp = false} = {}) {
+  const ask = () => fetch('/api/character-asset/inset/state')
+    .then(response => (response.ok ? response.json() : null))
+    .then(state => { if (state) setReferenceInsetBadge(state); })
+    .catch(() => {});
+  ask();
+  if (!followUp) return;
+  referenceInsetRefreshTimers.forEach(timer => clearTimeout(timer));
+  referenceInsetRefreshTimers = [2000, 5000, 15000].map(delay => setTimeout(ask, delay));
+}
+
+/** 서버가 준 인셋 상태를 받아들인다 - 띠 · 창 · 해상도 메뉴가 **전부 이 한 곳**을 지난다.
+ *  ⚠️ 답이 오는 길이 여럿이라(창의 요청 줄 · 띠의 x · 해상도 메뉴 · 에셋 탭) 순서가 뒤바뀔 수 있다. 늦게 온 옛 답을
+ *     그대로 그리면, 방금 x 로 끈 띠가 그 전에 떠난 답 때문에 도로 켜진 것처럼 보인다(서버는 꺼져 있다 - Codex 리뷰
+ *     2026-10-10). 같은 실행(`sync_session`) 안에서 번호가 더 작은 답은 버린다. */
 function setReferenceInsetBadge(state) {
-  referenceInsetState = state && state.active ? state : null;
+  let next = state && typeof state === 'object' ? state : null;
+  if (next && Number.isFinite(next.sync_seq)) {
+    const session = String(next.sync_session || '');
+    if (session === referenceInsetSync.session && next.sync_seq < referenceInsetSync.seq) return;
+    referenceInsetSync = {session, seq: next.sync_seq};
+  }
+  // ⚠️ 인셋의 차례는 같아도 **금액표는 더 옛것일 수 있다**(인셋은 그대로인데 그 사이에 스텝 · 모델이 바뀌었다).
+  //    늦게 온 답을 통째로 받으면 창과 띠 메뉴의 'Anlas 소모' 표시가 옛 기준으로 되돌아간다(Codex 리뷰 7차) -
+  //    쥐고 있는 금액표가 더 새것이면 그것을 지키고, 이 답의 금액은 쓰지 않는다.
+  const heldCost = referenceInsetFull?.nai_cost_rev;
+  const nextCost = next?.nai_cost_rev;
+  if (next && heldCost && nextCost && String(heldCost.session || '') === String(nextCost.session || '')
+      && nextCost.rev < heldCost.rev) {
+    const {nai_anlas_cost: _oldCost, nai_anlas_cost_if_paid: _oldPaid, ...rest} = next;
+    next = {...rest, canvas_costs: referenceInsetFull.canvas_costs, nai_cost_rev: heldCost};
+  }
+  referenceInsetFull = next;
+  referenceInsetState = referenceInsetFull && referenceInsetFull.active ? referenceInsetFull : null;
+  syncRefBypassVisibility();          // 인셋의 가상 캐릭터 프롬프트도 ref: 를 쓴다(리뷰 #7)
+  // Generate 옆의 금액도 이 답으로 맞춘다. 인셋이 켜져 있으면 일반 생성이 **인셋 캔버스**로 나가고, 그 캔버스는 1MP 를
+  // 넘을 수 있다(고해상도 - 사용자 지정 2026-10-10). 금액은 평소 파라미터 메시지로만 오므로, 인셋을 켜고 끄거나
+  // 캔버스를 바꾼 직후에는 여기서 안 받으면 옛 금액(또는 "무료")이 남는다.
+  // ⚠️ 금액은 파라미터 메시지로도 온다 - 순서가 뒤바뀔 수 있다. `applyNaiCost` 가 서버의 차례 번호로 옛 금액을 버린다.
+  if (next) applyNaiCost(next);
+  // 유료 판정은 인셋 캔버스를 본다 - 금액을 안 받았어도(옛 백엔드) 켜고 끌 때마다 칩을 다시 맞춘다.
+  updateAnlasPaidIndicator();
   renderReferenceInsetBadge();
+  // 창이 떠 있으면 같은 상태를 본다. 꺼져도 창은 닫히지 않는다 - 거기서 다시 켠다.
+  referenceInsetWindow?.sync(referenceInsetFull);
+  // 퀵 패널: 인셋이 켜져 있으면 가상 캐릭터, 꺼지면 메인(사용자 결정 2026-10-18 - 우회 모드).
+  try { renderCharacterQuickPanel(); } catch (_) { /* 패널이 아직 없다 */ }
+}
+
+/** 레퍼런스 인셋 창(사용자 지정 2026-10-09 · 10-10 개편). Fn > 레퍼런스 인셋 · 띠의 이름을 누르면 뜬다.
+ *  **꽂아 둔 것이 없어도 열린다** - 거기서 그림을 붙여넣거나 Storage 에서 꺼낸다. 처음 열 때만 읽어 온다. */
+/** 에셋에서 [C1 + 레퍼런스 인셋 적용] 이 끝났을 때(사용자 지시 2026-10-11): 배지를 맞추고 **Result 탭으로 넘어간다**.
+ *  인셋 창은 **닫힌 채**다 - 떠 있었으면 닫는다(결과를 가린다). 켜져 있다는 것은 Result 의 띠가 보여 주고, 거기서 다시 연다.
+ *  제작 화면의 시험 그림 · 신 사양 / 구 사양의 캐릭터 목록 어디서 눌러도 여기로 온다. */
+function afterReferenceInsetApplied(state) {
+  setReferenceInsetBadge(state);
+  referenceInsetWindow?.close?.();
+  switchRightTab('result');
+}
+
+/** 레퍼런스 인셋은 **NAI 전용**이다(사용자 지시 2026-11-25 - ANIMA 에서 창이 떠서 써 봤는데 안 먹는다는 제보).
+ *  서버도 NAI 생성에만 싣는다(`HeadlessImageModuleParamService.apply` 가 비NAI 면 바로 빠진다). 그래서 로컬 생성
+ *  (WEBUI · ComfyUI · ANIMA)에서는 입구(Fn 메뉴 · 빠른 칸) · Result 띠 · 창을 **전부 숨긴다**. 켜 둔 상태는 서버에
+ *  그대로 남는다 - NAI 로 돌아오면 띠가 다시 보인다.
+ *  ⚠️ `currentMode` 는 이 파일 아래쪽에서 선언된다 - 모듈 평가 중에 불리면 TDZ 라 try 로 감싼다. */
+function referenceInsetModeAllowed() {
+  let mode = '';
+  try { mode = currentMode || modeSelect?.value || ''; } catch (_) { /* 아직 선언 전 */ }
+  return mode === 'NAI';
+}
+
+/** 모드가 바뀔 때(`syncMode`) 인셋의 화면을 모드에 맞춘다. */
+function syncReferenceInsetModeGate() {
+  const allowed = referenceInsetModeAllowed();
+  const item = document.getElementById('fnReferenceInsetItem');
+  // ⚠️ `.fn-menu button` 이 `display: flex` 라 `hidden` 속성으로는 안 숨는다.
+  if (item) item.style.display = allowed ? '' : 'none';
+  if (!allowed) referenceInsetWindow?.close?.();
+  renderReferenceInsetBadge();
+  renderFnQuick();
+}
+
+async function openReferenceInsetWindow() {
+  closeReferenceInsetMenu();
+  if (!referenceInsetModeAllowed()) {
+    showToast('레퍼런스 인셋은 NAI 모드 전용입니다', 'info');
+    return;
+  }
+  // 상태를 아직 못 받았으면(접속 직후 · 받다가 실패) 지금 받는다.
+  if (!referenceInsetFull) {
+    try {
+      const response = await fetch('/api/character-asset/inset/state');
+      if (response.ok) setReferenceInsetBadge(await response.json());
+    } catch (_error) { /* 아래에서 말한다 */ }
+  }
+  if (!referenceInsetFull) {
+    showToast('레퍼런스 인셋의 상태를 받지 못했습니다', 'error');
+    return;
+  }
+  // 재시작 전의 옛 백엔드는 `configured` 를 모르거나(그림 없이 여는 길 · Storage 가 없다) 배치(`box` · `divider`)를
+  // 안 실어 보낸다 - 창을 띄우면 누르는 것마다 실패하니 띄우지 않고 까닭을 말한다.
+  const usable = 'configured' in referenceInsetFull && (!referenceInsetFull.configured
+    || (referenceInsetFull.box && referenceInsetFull.limits && referenceInsetFull.divider > 0));
+  if (!usable) {
+    showToast('레퍼런스 인셋 창을 쓰려면 앱을 다시 시작해 주세요', 'warning');
+    return;
+  }
+  if (!referenceInsetWindow) {
+    try {
+      const {createReferenceInsetWindow} = await import('./js/features/referenceInsetWindow.mjs?v=20261018-inset43');
+      referenceInsetWindow = createReferenceInsetWindow({
+        document, window, fetch: window.fetch.bind(window), escHtml, showToast,
+        onState: state => setReferenceInsetBadge(state),
+        // [Assets] - Assets 탭을 연다. 에셋의 그림은 거기서 [C1 + 레퍼런스 인셋 적용] 으로 꽂는다.
+        openAssets: () => switchRightTab('charAssets'),
+        // [붙여넣기] - 클립보드를 읽어 **이 창으로만** 넘긴다. 받는 쪽을 지목한 붙여넣기라 앱의 평소 붙여넣기
+        // (이미지 동작 팝업 · 인페인트 레이어)로 가지 않는다. ⚠️ Ctrl+V 는 이리로 오지 않는다(회수 - 사용자 결정).
+        // `pressed` = 누른 순간의 {epoch, slot} - 그 붙여넣기의 답에 그대로 돌려준다(요청마다 따로).
+        requestPaste: pressed => {
+          if (!resultImageInput) { showToast('Image input is not ready', 'error'); return; }
+          resultImageInput.pasteFromClipboard({
+            label: 'Reference Inset',
+            onImageBlob: blob => { referenceInsetWindow?.acceptPastedImage?.(blob, pressed); },
+          });
+        },
+      });
+    } catch (error) {
+      console.error('Failed to load the reference inset window', error);
+      showToast('인셋 창을 열지 못했습니다', 'error');
+      return;
+    }
+  }
+  referenceInsetWindow.open(referenceInsetFull);
 }
 
 function syncReferenceInsetWithCharRef(m) {
@@ -879,8 +1438,9 @@ function syncReferenceInsetWithCharRef(m) {
     .then(response => (response.ok ? response.json() : null))
     .then(state => {
       if (state && state.active) return;
-      setReferenceInsetBadge(null);
-      showToast('Character Reference 활성화로 레퍼런스 인셋이 해제되었습니다', 'warning');
+      // 꺼졌을 뿐이다 - 꽂아 둔 그림 · 배치는 남아 있다(창이 그 상태를 본다).
+      setReferenceInsetBadge(state);
+      showToast('Character Reference 를 켜서 레퍼런스 인셋이 꺼졌습니다 (그림과 배치는 남아 있습니다)', 'warning');
     })
     .catch(() => {});
 }
@@ -889,45 +1449,62 @@ function renderReferenceInsetBadge() {
   const viewer = document.getElementById('resultViewer');
   if (!viewer) return;
   let badge = document.getElementById('referenceInsetBadge');
-  if (!referenceInsetState) {
+  // 로컬 생성 모드에서는 켜져 있어도 띠를 그리지 않는다 - 서버가 인셋을 싣지 않는다(`referenceInsetModeAllowed`).
+  if (!referenceInsetState || !referenceInsetModeAllowed()) {
     closeReferenceInsetMenu();
     badge?.remove();
     return;
   }
-  const characterId = String(referenceInsetState.character_id || '');
-  const variation = String(referenceInsetState.variation || '');
-  const thumb = `/api/character-asset/thumb?id=${encodeURIComponent(characterId)}`
-    + (variation ? `&variation=${encodeURIComponent(variation)}` : '') + '&size=grid';
   if (!badge) {
     badge = document.createElement('div');
     badge.id = 'referenceInsetBadge';
     badge.className = 'reference-inset-badge';
     viewer.appendChild(badge);
   }
+  // 띠 한 줄이다(사용자 지정 2026-10-10): 접힌 캐릭터 퀵 슬롯과 같은 크기 · 그림 미리보기 없음 · 해상도를 보여 준다.
+  // 이름은 '인셋' 두 글자다 - '레퍼런스 인셋' 은 해상도가 아홉 글자(1472x1472)가 되면 197px 띠에서 잘렸다(실측).
+  // 예전의 썸네일 달린 96px 배지는 결과 그림을 가렸다. 그림은 이름을 눌러 창에서 본다.
   const width = Number(referenceInsetState.width) || 0;
   const height = Number(referenceInsetState.height) || 0;
   const sizeText = width && height ? `${width}x${height}` : '크기 미상';
+  // 이 캔버스가 Anlas 를 무는가(1MP 초과 등) - 해상도 글자의 색으로 알린다. 금액은 메뉴와 Generate 옆에 있다.
+  const paid = (Number(referenceInsetState.canvas_costs?.[sizeText]) || 0) > 0;
   badge.innerHTML = `
-    <img src="${thumb}" alt="레퍼런스 인셋 핀">
-    <button type="button" class="reference-inset-badge-x" aria-label="레퍼런스 인셋 해제">x</button>
-    <button type="button" class="reference-inset-badge-label" aria-haspopup="listbox"
-            aria-expanded="false" data-naia-title="눌러서 인셋 해상도를 고릅니다">레퍼런스 인셋<br>${
-      escHtml(sizeText)} <span aria-hidden="true">&#9662;</span></button>`;
+    <button type="button" class="reference-inset-badge-open"
+            data-naia-title="레퍼런스 인셋이 켜져 있습니다 - 눌러서 창을 엽니다 (그림 · 배치 · 켜고 끄기)"
+            ><span class="reference-inset-badge-mark" aria-hidden="true"></span><span
+            class="reference-inset-badge-name">인셋</span></button>
+    <button type="button" class="reference-inset-badge-label${paid ? ' is-paid' : ''}" aria-haspopup="listbox"
+            aria-expanded="false" data-naia-title="눌러서 인셋 해상도를 고릅니다${
+              paid ? ' (이 해상도는 Anlas 를 소모합니다)' : ''}">${
+      escHtml(sizeText)} <span aria-hidden="true">&#9662;</span></button>
+    <button type="button" class="reference-inset-badge-x" aria-label="레퍼런스 인셋 끄기"
+            data-naia-title="레퍼런스 인셋을 끕니다 - 그림과 배치는 남아 있습니다 (Fn > 레퍼런스 인셋에서 다시 켭니다)"
+            >&times;</button>`;
   badge.querySelector('.reference-inset-badge-label').onclick = event => {
     event.stopPropagation();
     toggleReferenceInsetMenu(event.currentTarget);
   };
+  badge.querySelector('.reference-inset-badge-open').onclick = () => openReferenceInsetWindow();
   watchQuickPanelForInsetBadge();
   positionReferenceInsetBadge();
   badge.querySelector('.reference-inset-badge-x').onclick = async () => {
     closeReferenceInsetMenu();
+    // 끄기만 한다. 끈 뒤의 상태(꽂아 둔 것은 남아 있다)를 다시 받아 창과 맞춘다.
+    let state = null;
     try {
       await fetch('/api/character-asset/inset/unpin', {method: 'POST'});
+      const response = await fetch('/api/character-asset/inset/state');
+      state = response.ok ? await response.json() : null;
     } catch (error) {
-      console.error('reference inset unpin failed', error);
+      console.error('reference inset off failed', error);
     }
-    setReferenceInsetBadge(null);
-    showToast('레퍼런스 인셋 핀 해제됨 - 일반 생성으로 복귀합니다', 'success');
+    if (!state || state.active) {
+      showToast('레퍼런스 인셋을 끄지 못했습니다', 'error');
+      return;
+    }
+    setReferenceInsetBadge(state);
+    showToast('레퍼런스 인셋을 껐습니다 - 일반 생성으로 나갑니다 (Fn > 레퍼런스 인셋에서 다시 켭니다)', 'success');
   };
 }
 
@@ -948,19 +1525,29 @@ function positionReferenceInsetBadge() {
   const viewer = document.getElementById('resultViewer');
   const panel = document.querySelector('.cq-float.open');
   const panelBox = panel ? panel.getBoundingClientRect() : null;
-  if (!viewer || !panelBox || panelBox.height <= 0) {
+  // 퀵 패널 -> REF & VIBE 알약 -> 인셋 배지 순으로 쌓는다(사용자 지시 2026-10-23). 알약은 DOM 으로만 읽는다 -
+  // 알약이 퀵 패널 크기를 스스로 따라가고(refVibeWindow 의 ResizeObserver), 옮긴 뒤 이 함수를 다시 부른다.
+  const pill = document.querySelector('.rvp.open');
+  const pillBox = pill ? pill.getBoundingClientRect() : null;
+  const anchorBox = pillBox && pillBox.height > 0 ? pillBox : null;
+  if (!viewer || (!anchorBox && (!panelBox || panelBox.height <= 0))) {
     badge.style.top = '';
     badge.style.left = '';
+    badge.style.width = '';
     return;
   }
+  // 접힌 퀵 슬롯과 같은 너비로(사용자 지정 2026-10-10). 패널이 없을 때의 너비는 CSS 가 같은 식으로 정한다.
+  if (panelBox && panelBox.height > 0) badge.style.width = `${Math.round(panelBox.width * CQ_COLLAPSED_RATIO)}px`;
+  else badge.style.width = `${Math.round(anchorBox.width)}px`;
   const viewerBox = viewer.getBoundingClientRect();
-  const gap = 10;
-  let top = panelBox.bottom - viewerBox.top + gap;
+  const gap = 6;
+  const above = anchorBox || panelBox;
+  let top = above.bottom - viewerBox.top + gap;
   // 패널이 아주 길면 배지가 뷰어 밖으로 나간다 - 바닥 안쪽으로 물린다.
   const room = viewerBox.height - badge.offsetHeight - gap;
   if (room > 0) top = Math.min(top, room);
   badge.style.top = `${Math.round(Math.max(gap, top))}px`;
-  badge.style.left = `${Math.round(panelBox.left - viewerBox.left)}px`;
+  badge.style.left = `${Math.round(above.left - viewerBox.left)}px`;
 }
 
 /** 퀵 패널의 높이가 바뀌면 배지를 다시 앉힌다.
@@ -1002,15 +1589,23 @@ function toggleReferenceInsetMenu(button) {
   referenceInsetMenuEl = document.createElement('div');
   referenceInsetMenuEl.className = 'cq-connect-menu reference-inset-menu';
   referenceInsetMenuEl.setAttribute('role', 'listbox');
+  // 비율(종류)별로 묶어 보인다(사용자 지정 2026-10-10). 묶음 · 금액은 서버가 실어 보낸다 - 옛 백엔드면 한 묶음이다.
+  const groups = Array.isArray(referenceInsetState.size_groups) && referenceInsetState.size_groups.length
+    ? referenceInsetState.size_groups : [{label: '', sizes}];
+  const costs = referenceInsetState.canvas_costs || {};
   referenceInsetMenuEl.innerHTML = '<div class="cq-connect-menu-head">인셋 해상도</div>'
-    + sizes.map(pair => {
-      const w = Number(pair[0]) || 0;
-      const h = Number(pair[1]) || 0;
-      const on = `${w}x${h}` === current;
-      return `<button type="button" class="cq-connect-item${on ? ' is-on' : ''}" role="option"
-              aria-selected="${on ? 'true' : 'false'}" data-inset-w="${w}" data-inset-h="${h}"
-              ><b>${w} x ${h}</b></button>`;
-    }).join('');
+    + groups.map(group => (group.label
+      ? `<div class="reference-inset-menu-kind">${escHtml(group.label)}</div>` : '')
+      + (Array.isArray(group.sizes) ? group.sizes : []).map(pair => {
+        const w = Number(pair[0]) || 0;
+        const h = Number(pair[1]) || 0;
+        const on = `${w}x${h}` === current;
+        const price = Number(costs[`${w}x${h}`]) || 0;
+        return `<button type="button" class="cq-connect-item${on ? ' is-on' : ''}" role="option"
+                aria-selected="${on ? 'true' : 'false'}" data-inset-w="${w}" data-inset-h="${h}"
+                ><b>${w} x ${h}</b>${price > 0
+                  ? '<span class="reference-inset-menu-cost">Anlas 소모</span>' : ''}</button>`;
+      }).join('')).join('');
   document.body.appendChild(referenceInsetMenuEl);
   button.setAttribute('aria-expanded', 'true');
 
@@ -1037,7 +1632,9 @@ function toggleReferenceInsetMenu(button) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({width: w, height: h}),
       });
-      const data = await response.json().catch(() => null);
+      let bodyLost = false;
+      const data = await response.json().catch(() => { bodyLost = true; return null; });
+      if (response.ok && bodyLost) throw new Error('response body lost');      // 아래: 결과를 모른다
       if (!response.ok || !data || data.error) {
         showToast(`인셋 해상도를 바꾸지 못했습니다: ${data?.error || response.status}`, 'error');
         return;
@@ -1045,7 +1642,10 @@ function toggleReferenceInsetMenu(button) {
       setReferenceInsetBadge(data);
       showToast(`인셋 해상도 ${w} x ${h}`, 'success');
     } catch (error) {
-      showToast('인셋 해상도를 바꾸지 못했습니다', 'error');
+      // 답을 못 받았다(끊김 · 본문 유실) - 서버는 **바꿨을 수 있다**. '못 바꿨다' 고 단정하고 옛 해상도 · 옛 금액을
+      // 두면, 유료 캔버스로 바뀌었는데 화면은 무료로 남는다(Codex 리뷰 5차). 서버 상태를 다시 받아 맞춘다.
+      showToast('인셋 해상도의 답을 받지 못했습니다 - 서버 상태로 다시 맞춥니다', 'warning');
+      refreshReferenceInsetState({followUp: true});
     }
   });
 
@@ -1066,7 +1666,9 @@ const studioTabReady = import('./js/features/studioTab.mjs?v=20260825-dialogue2'
       localStorage,
       WebSocket,
       getWs: () => ws,
-      getGenerating: () => generating,
+      // Studio 는 이 값이 false 인 순간 다음 프레임을 쏜다 - 큐에 사람 장이 남았으면
+      // 기다린다(안 그러면 뒤에 선 사람 그림이 Studio 프레임 결과로 붙는다).
+      getGenerating: () => busyForLoops(),
       promptEdit,
       negEdit,
       getResolutionOptions: () => Array.from(paramEls.resolution?.options || [])
@@ -1087,7 +1689,190 @@ const studioTabReady = import('./js/features/studioTab.mjs?v=20260825-dialogue2'
   .catch(error => {
     console.error('Failed to initialize Studio tab module', error);
   });
-const customSelectsReady = import('./js/features/customSelects.mjs?v=20260829-noroom')
+// Ctrl+F 한 칸 검색. 복사하거나 이벤트 맵으로 검색 조건을 전달한다. 프롬프트에 자동 삽입하지 않는다.
+import('./js/features/fastSearch.mjs?v=20260928-review2')
+  .then(({initFastSearch}) => { window.fastSearch = initFastSearch({openTagSearch: openTagSearchAll, searchEventMap: async item => {
+    try {
+      if (!window.eventMap) throw new Error("이벤트 맵을 아직 불러오지 못했습니다.");
+      await window.eventMap.searchCombination(item);
+    } catch (error) { showToast(error.message || "이벤트 맵 검색에 실패했습니다."); }
+  }}); })
+  .catch(error => console.error('Failed to initialize Fast Search', error));
+// Ctrl+E 이벤트 맵. 핀을 쌓아 함께 달린 태그를 따라간다. **삽입과 복사 둘 다** 한다 -
+// Fast Search 와 계약이 다르다(사용자 지시 2026-09-11). 삽입은 Tag Search 와 같은 커서 삽입.
+import('./js/features/eventMapPanel.mjs?v=20261123-pins2')
+  .then(({initEventMap}) => {
+    window.eventMap = initEventMap({
+      // 색인을 받고 나면 Draft 의 '색인 없음' 을 새로 묻는다(알약 툴팁 · 켜기).
+      onMapReady: () => { if (window.draftMode?.isAvailable?.() === false) void window.draftMode.reload(); },
+      insertTag: text => insertTagIntoPrompt(text),
+      insertAtCursor: text => insertTagAtLastPromptCursor(text),
+      showToast,
+      getPromptText: () => (promptEdit ? promptEdit.value : ''),
+      // [적용+생성]: 적용된 프롬프트가 칸에 들어온 뒤 **Generate 버튼과 같은 길**로 낸다.
+      generateNow: () => generateAction(),
+      onRandomLinkChange: () => { updateGenerateButtonMode(); window.eventStaging?.paint?.(); },
+      // S 창(스테이징 · 저장된 조합 - 사용자 지시 2026-10-14). 이벤트 맵 [⋯] 의 '스테이징에 넣기' · '저장된 조합'.
+      onStage: selection => window.eventStaging?.stage?.(selection),
+      onOpenSaved: () => window.eventStaging?.show?.('saved'),
+      onLibraryChange: () => window.eventStaging?.refreshCounts?.(),
+      isStaged: selection => Boolean(window.eventStaging?.isStaged?.(selection)),
+      stagedKind: selection => window.eventStaging?.stagedKind?.(selection) || '',
+      // [스테이징] 옆 숫자 단추 = 스테이징 수 · 누르면 S 창의 스테이징 탭(S 단추를 숨겨도 여기서 연다).
+      getStagedCount: () => window.eventStaging?.stagedCount?.() || 0,
+      getStagedTotal: () => window.eventStaging?.stagedTotal?.() || 0,
+      onOpenStaging: () => window.eventStaging?.show?.('stage'),
+      // [PE설정] = 메인 프롬프트의 `/pe` **그 목록**을 연다. 베껴 그리지 않는다 -
+      // ON/OFF 상태가 두 곳이 되면 반드시 어긋난다.
+      openPeSlash: () => tagAssist?.openSlashCommandByName?.('pe', promptEdit) || false,
+      // 압축 중 막의 PE 특징 제거 칸 - Quick Filter 이벤트 압축 창과 같은 길(지금 프리셋에도 들어간다).
+      setPeOption: (key, checked) => setPromptEngineeringOption(key, checked),
+      // 영구 제외는 Search 의 붉은 줄과 같은 글이다. 이벤트 맵이 저장하면 Search 칸도 같은 글로 바꿔 둔다 -
+      // 안 그러면 Search 가 다음 저장 때 옛 글을 다시 써 넣는다(칸의 값을 통째로 보낸다). input 이벤트는
+      // 칸 높이 · [영구 제외 · n] 단추만 고친다(저장하지 않는다).
+      onPermanentExcludeChange: text => {
+        syncPermanentExcludeField(text);
+        if (window.draftMode?.isActive?.()) void window.draftMode.reload();   // Draft 의 남은 게시물 · [제외 : N] 도 새 글로
+      },
+    });
+  })
+  .catch(error => console.error('Failed to initialize Event Map', error));
+// S · 조합 - 스테이징(동결한 이벤트 맵 조합의 랜덤 풀)과 저장된 조합. 왼쪽 가장자리 E · A 아래의 [S] 단추.
+import('./js/features/eventMapStaging.mjs?v=20261113-persons')
+  .then(({initEventMapStaging}) => {
+    window.eventStaging = initEventMapStaging({
+      showToast,
+      getPromptText: () => (promptEdit ? promptEdit.value : ''),
+      generateNow: () => generateAction(),
+      // 프리셋 바꾸기의 세 갈래(저장하고 · 저장하지 않고 · 취소) = choices · 프리셋 이름 = 입력 창(사용자 지시 2026-10-31)
+      confirmDialog: (message, options) => showConfirmDialog(message, options),
+      promptDialog: (message, options) => showPromptDialog(message, options),
+      isTabHidden: () => getOptionChecked('hide_staging_button'),
+    });
+  })
+  .catch(error => console.error('Failed to initialize Staging', error));
+/** 서버의 영구 제외 글을 Search 칸에 맞춰 넣는다(칸 높이 · [영구 제외 · n] 단추만 고치는 input - 저장하지 않는다).
+ *  Draft 영구 제외 창은 청할 때의 칸 글과 건넬 때의 칸 글을 견줘, 그 사이 어느 길로든 바뀌었으면 건네지 않는다
+ *  (Codex 리뷰 2026-11-13 6~8차 - 사용자 타자 · 자동완성 · 이벤트 맵 창 · Search 서버 상태 갱신을 한 번에 지킨다). */
+function syncPermanentExcludeField(text) {
+  const field = document.getElementById('searchExcludePermanent');
+  if (!field || field.value === text) return;
+  field.value = text;
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+// Draft Mode(사용자 구상 2026-11-07) - 투명 BG 옆 [Draft]. 메인 칸을 포함 · 제외 · Extra 칩 판으로 바꾼다. 상태 · 셈 · 뽑기는
+// 서버(/api/event-map/draft*)가 하고, 판은 서버가 보낸 스냅숏을 그린다. 메인 칸 글은 서버가 확정한 글로 늘 맞춘다(재검수 C3).
+import('./js/features/draftMode.mjs?v=20261121-rv2')
+  .then(({initDraftMode}) => {
+    window.draftMode = initDraftMode({
+      host: promptEdit ? promptEdit.closest('.prompt-highlight-wrap') : null,
+      pill: document.getElementById('draftPill'),
+      escHtml,
+      showToast,
+      getPeField: key => peFieldText(key),
+      setPeField: (key, text, seenPreset) => {
+        if (!slashPeSetField(key, text, seenPreset)) throw new Error('WS 연결이 끊겨 있습니다');
+      },
+      getPePreset: () => slashPeState().preset || '',
+      bindTagAssist: (textarea, options) => bindTagAssist(textarea, options),
+      dismissTagAssist: textarea => !!tagAssist?.dismissFor?.(textarea),
+      attachHighlight: (textarea, overlay) => attachPromptHighlight(textarea, overlay, {palette: 'pe'}),
+      isAutocompleteEnabled: () => tagAutocompleteEnabled(),
+      // 인페인트 세션이 입력창을 쥐고 있으면 쓰지 않는다 - 세션을 닫을 때 원본(promptBeforeInpaint)이 돌아온다.
+      applyServerPrompt: (prompt, source) => { if (!inpaintOwnsPromptBox()) updatePromptOnly({prompt, source, draftSnapshot: true}); },
+      // 안 보낸 편집이 있으면 지금 보내고 그 글을 enter 에 싣는다 - WS 와 HTTP 는 순서가 보장되지 않는다(DRAFT_MODE_API.md).
+      takePendingPrompt: () => {
+        if (!promptSendTimer && !_localPromptDirty) return null;
+        const text = promptTextForSave();
+        firePendingPromptSend();
+        return text;
+      },
+      prepareEnter: async () => draftPrepareEnter(),
+      dropForeignOwners: () => draftDropForeignOwners(),
+      openEventMap: () => { try { void window.eventMap?.show?.(); } catch (_) {} },
+      openStaging: () => window.eventStaging?.show?.('stage'),
+      onActiveChange: () => { updateGenerateButtonMode(); window.eventStaging?.paint?.(); },
+      // Draft 의 영구 제외 창이 저장했다 - Search 칸도 같은 글로(이벤트 맵 창과 같은 이유: 안 그러면 Search 가 옛 글을 다시 쓴다)
+      onPermanentExcludeChange: text => syncPermanentExcludeField(text),
+      permanentExcludeFieldText: () => document.getElementById('searchExcludePermanent')?.value ?? null,
+    });
+  })
+  .catch(error => console.error('Failed to initialize Draft Mode', error));
+
+/** Draft 를 켜기 전 - 겹치는 기능(D24)을 끄거나 막는다. Interactive 는 기존 끄기(원문 복원)를 쓴다. */
+async function draftPrepareEnter() {
+  if (virtualCharacterSession() || inpaintOwnsPromptBox()) {
+    return {ok: false, message: '인페인트 세션을 닫은 뒤 Draft 를 켜세요'};
+  }
+  if (document.body.classList.contains('assets-v5-mode')) {
+    return {ok: false, message: 'Assets 신 사양 제작 화면을 닫은 뒤 Draft 를 켜세요'};
+  }
+  if (document.body.classList.contains('preset-bench-mode')) {
+    return {ok: false, message: 'Presets 탭을 떠난 뒤 Draft 를 켜세요'};
+  }
+  if (interactivePanel?.isActive?.()) {
+    interactivePanel.setActive(false);
+    showToast('Draft 를 켜려고 Interactive 를 껐습니다', 'info');
+  }
+  return {ok: true};
+}
+
+/** 다른 창이 Draft 를 켰다(재검수 C6) - 이 탭이 쥔 Interactive 를 **원문 복원 없이** 내려놓는다(서버가 이미 보관했다). */
+function draftDropForeignOwners() {
+  if (interactivePanel?.isActive?.()) {
+    promptBeforeInteractive = null;
+    interactivePanel.setActive(false);
+    showToast('다른 창에서 Draft 를 켰습니다', 'info');
+  }
+}
+// Wire-Flow · 조건부 와일드카드(사용자 지시 2026-10-31) - 노드 그래프 창 + 모드. 모드가 켜지면 조건부 프롬프트 · E · S 가
+// 일시 해제되고 결과 가장자리에 W 가 뜬다(W 단추 · 상태 읽기 때문에 처음부터 싣는다 - 창은 처음 열 때 만든다).
+// ⛔ 아직 개발 중이라 임시로 막는다(사용자 지시 2026-11-03): 런처 줄(moduleLauncher.mjs)과 같은 개발 표식
+// localStorage 'naia.wireFlow.dev' = '1' 이 있을 때만 창 모듈을 읽는다. 없으면 wireFlowControl 은 null 그대로이고
+// 아래 쓰는 곳은 전부 ?. 라서 조용히 빠진다. 공개할 때 이 막음을 걷는다.
+let wireFlowControl = null;
+const WIRE_FLOW_DEV = (() => {
+  try { return window.localStorage?.getItem('naia.wireFlow.dev') === '1'; } catch { return false; }
+})();
+const wireFlowReady = !WIRE_FLOW_DEV ? Promise.resolve() : import('./js/features/wireFlowWindow.mjs?v=20261101-wf8')
+  .then(({installWireFlow}) => {
+    wireFlowControl = installWireFlow({
+      document,
+      window,
+      showToast,
+      confirmDialog: (message, options) => showConfirmDialog(message, options),
+      promptDialog: (message, options) => showPromptDialog(message, options),
+      // [테스트 실행] 의 기본 입력 - 지금 메인 · 네거티브 칸(캐릭터는 서버가 지금 캐릭터 설정에서).
+      getPromptText: () => (promptEdit ? promptEdit.value : ''),
+      getNegativeText: () => (negEdit ? negEdit.value : ''),
+      onChange: () => { if (moduleLauncherControl) moduleLauncherControl.updateState(); },
+    });
+    window.wireFlow = wireFlowControl;
+  })
+  .catch(error => console.error('Failed to initialize Wire-Flow', error));
+// Ctrl+O Assist - 말로 찾는 한국어 어시스트(docs/ASSIST_V2_DESIGN_2026_09_23.md). [생성] 은 가상 프롬프트로 뽑아
+// 메인·캐릭터 칸을 **건드리지 않는다**(서버 /api/assist/generate). 칸에 넣는 것은 [프롬프트에 넣기] 를 눌렀을 때만 -
+// 메인은 이벤트 맵 [적용] 과 같은 Random 파이프라인, 캐릭터 칸은 기존을 **비활성으로** 보내고 덧붙인다(아무것도
+// 잃지 않는다 — 메타데이터 적용의 'inactive' 와 같다. Assist 는 넣을 때마다 묻지 않는다).
+import('./js/features/assistPanel.mjs?v=20261001-agefix2')
+  .then(({initAssist}) => {
+    window.assistPanel = initAssist({
+      showToast,
+      getApiMode: () => currentMode || modeSelect.value,
+      applyCharacters: characters => {
+        if (!canApplyCharactersNow()) return false;
+        return setModuleParam('character', 'bulk_characters', JSON.stringify({
+          characters, characters_uc: [], existing: 'inactive',
+        }));
+      },
+      // 결과의 메인 · 캐릭터 칸(고칠 수 있다)에 메인 프롬프트와 같은 자동완성(09-26)
+      bindTagAssist: (textarea, options) => bindTagAssist(textarea, options),
+      // [현재 모델 : …] 으로 모델 바꾸기 — 설정 창(API 설정 › AI 모델)과 같은 저장 길(부분 저장 — 서버가 디스크 값에 합친다)
+      saveLlmSettings: patch => setModuleParam('prompt_engineering', 'boost_v2_settings', JSON.stringify(patch)),
+    });
+  })
+  .catch(error => console.error('Failed to initialize Assist', error));
+const customSelectsReady = import('./js/features/customSelects.mjs?v=20261102-axquiet')
   .then(({createCustomSelectController}) => {
     customSelectsControl = createCustomSelectController({
       document,
@@ -1112,7 +1897,7 @@ const resultInfoResizerReady = import('./js/features/resultInfoResizer.mjs?v=202
   .catch(error => {
     console.error('Failed to initialize result info resizer module', error);
   });
-const resultHistoryReady = import('./js/features/resultHistory.mjs?v=20260830-railbar')
+const resultHistoryReady = import('./js/features/resultHistory.mjs?v=20261123-nopopup')
   .then(({createResultHistoryController}) => {
     resultHistory = createResultHistoryController({
       document,
@@ -1133,10 +1918,14 @@ const resultHistoryReady = import('./js/features/resultHistory.mjs?v=20260830-ra
       openSaveDirectory: () => openSaveDirectoryPanel(),
       getSaveDirectory: () => saveDirectoryPanel?.getState()?.current_save_directory || '',
       requestSaveDirectory: () => requestModuleState('save_directory'),
-      openQuicksaveSettings: () => openModule('auto_save'),
+      openQuicksaveSettings: () => openModule('auto_save', {forceOpen: true}),
       // 미저장 이미지는 지우면 휴지통에도 안 남는다 — 확인 창을 건너뛸지
       // 말지가 이 값에 걸린다. 상태가 아직 없으면 -1(모름)로 넘긴다.
       clearAllHistory: () => clearResultHistory(),
+      // 인페인트 편집 화면에서는 Del 이 레이어의 것이다(히스토리의 그림을 지우지 않는다). 세션 중의
+      // 히스토리 삭제는 '묻지 않기' 를 켜 놨어도 반드시 묻는다(사용자 지정 2026-10-05).
+      deleteKeyGuard: () => inpaintCanvasControl?.handleDeleteKey?.() === true,
+      mustConfirmDelete: () => inpaintCanvasControl?.isSessionActive?.() === true,
       getUnsavedCount: () => {
         const n = autoSavePanel?.getState()?.unsaved_history_count;
         return Number.isFinite(Number(n)) ? Number(n) : -1;
@@ -1146,7 +1935,7 @@ const resultHistoryReady = import('./js/features/resultHistory.mjs?v=20260830-ra
   .catch(error => {
     console.error('Failed to initialize result history module', error);
   });
-const resultEnhanceReady = import('./js/features/resultEnhance.mjs?v=20260517-webui-enhance-queue1')
+const resultEnhanceReady = import('./js/features/resultEnhance.mjs?v=20260903-mobile1')
   .then(({createResultEnhanceController}) => {
     resultEnhance = createResultEnhanceController({
       document,
@@ -1174,7 +1963,7 @@ function callResultImageAction(methodName, ...args) {
   return method(...args);
 }
 
-const resultImageActionsReady = import('./js/features/resultImageActions.mjs?v=20260829-resize')
+const resultImageActionsReady = import('./js/features/resultImageActions.mjs?v=20261123-loadgate')
   .then(({createResultImageActions}) => {
     resultImageActions = createResultImageActions({
       document,
@@ -1200,6 +1989,13 @@ const resultImageActionsReady = import('./js/features/resultImageActions.mjs?v=2
       openImg2ImgSessionSurface,
       onCanvasSession: () => inpaintCanvasControl?.revealForSession?.(),
       onCanvasSessionPending: () => armImg2ImgSurface(),
+      // ⚠️ 같은 세션을 WS 로 이미 받았으면 넣지 않는다. 순번은 열기 · 닫기에만 오르므로, 그 뒤에 받은 마스크 ·
+      //    프롬프트 편집이 늦게 온 이 첫 응답에 덮여 되돌아간다(Codex 리뷰 2026-11-14).
+      applyModuleState: state => {
+        const cached = moduleStateCache.get('img2img');
+        if (cached && Number(cached.session_revision) >= Number(state?.session_revision)) return;
+        onModuleState(state);
+      },
       onLoadPrompt,
       applyMetadataSettings,
       switchRightTab,
@@ -1209,7 +2005,7 @@ const resultImageActionsReady = import('./js/features/resultImageActions.mjs?v=2
   .catch(error => {
     console.error('Failed to initialize result image actions module', error);
   });
-const metadataViewerReady = import('./js/features/metadataViewer.mjs?v=20260825-notip1')
+const metadataViewerReady = import('./js/features/metadataViewer.mjs?v=20261123-loadgate')
   .then(({createMetadataViewer}) => {
     metadataViewer = createMetadataViewer({
       document,
@@ -1223,6 +2019,8 @@ const metadataViewerReady = import('./js/features/metadataViewer.mjs?v=20260825-
       onSendImg2Img: payload => callResultImageAction('requestMetadataImageAction', payload, 'img2img'),
       onRestoreVibeTransfer: applyMetadataVibeTransfer,
       canUseDesktopImg2Img,
+      // 다른 모드 · 모드 불명 그림의 불러오기 단추를 막는다(11-23).
+      getGenerationMode: currentGenerationMode,
       getCurrentImageUrl: () => (
         preview && preview.classList.contains('show') ? (preview.getAttribute('src') || '') : ''
       ),
@@ -1306,7 +2104,8 @@ const imageTaggerPanelReady = import('./js/features/imageTaggerPanel.mjs?v=20260
         const current = String(list[index] && list[index].prompt || '');
         const merged = current.trim() ? `${current.replace(/,\s*$/, '')}, ${text}` : text;
         // 사용자가 그 칸에 직접 친 것과 **같은 경로**로 보낸다.
-        onModTextEdit('character', `char_prompt_${index}`, merged);
+        onModTextEdit('character', `char_prompt_${index}`, merged, undefined,
+          String(list[index] && list[index].slot_uuid || ''));
         return true;
       },
       // ⚠️ `characterPanel` 은 그 모듈을 **한 번도 열지 않으면 비어 있다** - 그래서
@@ -1434,7 +2233,7 @@ const imageActionPopupReady = import('./js/features/imageActionPopup.mjs?v=20260
   .catch(error => {
     console.error('Failed to initialize image action popup module', error);
   });
-const resultImageInputReady = import('./js/features/resultImageInput.mjs?v=20260829-mark0')
+const resultImageInputReady = import('./js/features/resultImageInput.mjs?v=20261003-paste-layer')
   .then(({createResultImageInput}) => {
     resultImageInput = createResultImageInput({
       document,
@@ -1446,13 +2245,18 @@ const resultImageInputReady = import('./js/features/resultImageInput.mjs?v=20260
       },
       showToast,
       onInternalDrop: info => callResultImageAction('handleInternalImageDrop', info) || false,
+      // 인페인트 캔버스가 열려 있으면 붙여넣은 이미지는 새 레이어로 간다(사용자 지정 2026-10-03).
+      // 세션이 없으면 false 가 돌아와 예전처럼 이미지 동작 팝업이 뜬다.
+      // ⚠️ 레퍼런스 인셋 창은 여기에 물리지 않는다 - 창이 떠 있는 동안 Ctrl+V 를 가로채던 것은 회수했다
+      //    (사용자 결정 2026-10-10). 그 창은 자기 [붙여넣기] 단추로만 받는다.
+      onPasteImageBlob: (blob, label) => inpaintCanvasControl?.acceptPastedImage?.(blob, label) === true,
     });
     resultImageInput.bind();
   })
   .catch(error => {
     console.error('Failed to initialize result image input module', error);
   });
-const queuePanelReady = import('./js/features/queuePanel.mjs?v=20260520-random-latency1')
+const queuePanelReady = import('./js/features/queuePanel.mjs?v=20261110-qstop')
   .then(({createQueuePanelController}) => {
     queuePanel = createQueuePanelController({
       document,
@@ -1466,7 +2270,51 @@ const queuePanelReady = import('./js/features/queuePanel.mjs?v=20260520-random-l
   .catch(error => {
     console.error('Failed to initialize queue panel module', error);
   });
-const resultContextMenuReady = import('./js/features/resultContextMenu.mjs?v=20260823-ctxclose')
+// 공용 다운로드 띠(사용자 지시 2026-10-22) - 이 띠는 보이기와 [재시도]만. 캐릭터 확장 팩은 화면이 뜬 뒤 아래에서 한 번 요청한다.
+let downloadDock = null;
+import('./js/features/downloadDock.mjs?v=20261022-dock1')
+  .then(({createDownloadDock}) => {
+    downloadDock = createDownloadDock({
+      document, fetch, escHtml, showToast,
+      // 캐릭터 확장 팩을 다 받았다 - 열려 있는 Characters 목록이 이니셜 타일 대신 그림을 청하게 다시 읽는다.
+      // 캐릭터 확장 팩을 다 받았다 - 열려 있는 Characters 탭 · Find · Characters 창이 이니셜 타일 대신 그림을 청하게 다시 읽는다
+      // (사용자 제보 2026-10-22: 받기 전에 읽어 둔 Find 목록이 그대로였다).
+      onDone: key => {
+        if (key !== 'character_pack') return;
+        characterViewerControl?.reload?.();
+        try {
+          window.dispatchEvent(new CustomEvent('naia:character-pack-ready'));
+          window.dispatchEvent(new CustomEvent('naia:character-thumb-changed', {detail: {pack: true}}));
+        } catch (_) {}
+      },
+    });
+    // 캐릭터 확장 팩은 앱이 다 뜬 **뒤에** 받는다(사용자 지시 2026-10-22 - 시작 경로에서 받으면 initialize 가 막혔다).
+    // 한 번만 부른다 - 서버도 프로세스당 한 번만 시작하고, 이미 있으면 아무것도 안 한다.
+    setTimeout(() => {
+      fetch('/api/install-manager/character-pack/auto-start', {method: 'POST'})
+        .then(() => downloadDock?.refresh?.())
+        .catch(() => {});
+    }, 15000);
+  })
+  .catch(error => console.error('Failed to initialize download dock module', error));
+// 모바일 전체화면(사용자 지시 2026-10-30) - 히스토리 머리줄의 ⛶. 랜덤 · 생성 · 자동은 진짜 단추의 거울이다.
+import('./js/features/mobileFullscreen.mjs?v=20261030-mfs4')
+  .then(({createMobileFullscreen}) => createMobileFullscreen({document, window}))
+  .catch(error => console.error('Failed to initialize mobile fullscreen module', error));
+// 히스토리 '레퍼런스 정보' 창 - 처음 열 때 읽는다(우클릭 메뉴가 부른다 · 사용자 2026-11-25)
+let refHistoryWindowReady = null;
+function openRefHistoryWindow(generationParams) {
+  refHistoryWindowReady ||= import('./js/features/refHistoryWindow.mjs?v=20261125-refhist')
+    .then(({createRefHistoryWindow}) => createRefHistoryWindow({
+      document, window, escHtml,
+      loadDraggablePanel: () => import('./js/features/draggablePanel.mjs?v=20260926-childalign'),
+      // [Reference] = REFERENCE 창(Char Ref 탭) · 줄의 [보관함] = 그 그림을 찾아서
+      openReference: find => refVibeWindowReady.then(() => refVibeWindow?.show({tab: 'cr', find})),
+    }));
+  refHistoryWindowReady.then(win => win.open(generationParams))
+    .catch(error => { console.error('Failed to open reference info', error); showToast('레퍼런스 정보를 열지 못했습니다', 'error'); });
+}
+const resultContextMenuReady = import('./js/features/resultContextMenu.mjs?v=20261125-refhist')
   .then(({createResultContextMenu}) => {
     resultContextMenu = createResultContextMenu({
       document,
@@ -1484,10 +2332,14 @@ const resultContextMenuReady = import('./js/features/resultContextMenu.mjs?v=202
       },
       onShowMetadata: context => callResultImageAction('showMetadataInTab', context) || false,
       onShowMetadataDetached: openMetadataDetachedFromContext,
+      onShowReferences: openRefHistoryWindow,
       onImageAction: (context, action) => callResultImageAction('requestContextImageAction', context, action),
       onLoadPrompt: context => callResultImageAction('loadPromptFromContext', context),
       onRerollPrompt: context => callResultImageAction('rerollPromptFromContext', context),
       onRestoreSettings: context => callResultImageAction('restoreSettingsFromContext', context),
+      // '불러오기' 묶음(11-23) - 메뉴를 열 때 모드 문을 미리 보고, 누를 때 한 번 더 본다.
+      onLoadFromImage: (context, kind) => loadFromImage(imageRefFromContext(context), kind, {authored: true}),
+      getLoadState: context => imageLoadState(imageRefFromContext(context)),
       onOpenLocation: context => callResultImageAction('openLocationFromContext', context),
       onSaveImage: context => callResultImageAction('saveImageFromContext', context),
       onCopyImage: (context, format) => callResultImageAction('copyImageFromContext', context, format),
@@ -1499,6 +2351,8 @@ const resultContextMenuReady = import('./js/features/resultContextMenu.mjs?v=202
       onDirector: context => openNaiDirector(context),
       onSetCharacterReference: context => callResultImageAction('requestContextImageAction', context, 'character_reference'),
       onSetVibeTransfer: context => callResultImageAction('requestContextImageAction', context, 'vibe'),
+      onSaveSnapshot: context => openSnapshotSaveWindow(context),
+      onSetPresetThumbnail: context => setResultAsPresetThumbnail(context),
       onSaveCharacterAsset: context => {
         if (!characterAssetControl) {
           showToast('Character Asset tab is not ready', 'error');
@@ -1574,7 +2428,7 @@ const interactiveReferenceReady = import('./js/features/interactiveReferencePane
     return interactiveReferencePanel.refresh();
   })
   .catch(error => console.error('Failed to init interactive reference panel', error));
-const interactivePanelReady = import('./js/features/interactivePanel.mjs?v=20260826-fix2')
+const interactivePanelReady = import('./js/features/interactivePanel.mjs?v=20261106-leftcol1')
   .then(async ({createInteractivePanel}) => {
     const {
       requestEventCorpusQuery, requestEventCorpusStatus,
@@ -1611,6 +2465,14 @@ const interactivePanelReady = import('./js/features/interactivePanel.mjs?v=20260
       panelMount: $('iaPanel'),
       toggleButton: $('iaModeToggle'),
       canEnter: () => {
+        // 모바일 차단(사용자 지정 2026-09-03). Interactive 는 블록 캔버스 + 슬롯 패널을
+        // 가로로 나란히 펴는 화면이라 767px 아래에서는 쓸 수 없다.
+        // ⚠️ **진입만 막는다.** 이미 켜 놓고 창을 좁힌 사람은 끌 수 있어야 한다 —
+        //    인페인트 잠금에서 한 번 밟은 함정이다(위 setLock 주석).
+        if (isNarrowViewport()) {
+          showToast('모바일에서는 Interactive 를 쓸 수 없습니다 (화면이 좁습니다)', 'error');
+          return false;
+        }
         if (!virtualCharacterSession()) return true;
         showToast('인페인트 세션 중에는 Interactive 로 들어갈 수 없습니다 (세션 닫기 후)', 'error');
         return false;
@@ -1628,7 +2490,8 @@ const interactivePanelReady = import('./js/features/interactivePanel.mjs?v=20260
       // PE 패널을 연 적이 없어도 최신 값을 읽는다.
       getPromptEngineering: () => moduleStateCache.get('prompt_engineering') || null,
       // 반응형 생성. 생성 중이면 패널이 변화를 모았다가 끝난 뒤 한 번만 낸다.
-      isGenerating: () => generating,
+      // 큐에 기다리는 장이 있어도 모은다 - 큐가 빈 뒤 한 번 낸다.
+      isGenerating: () => busyForLoops(),
       // **정식 경로로 보낸다.** `requestGenerate()` 를 직접 부르면 빈 페이로드가 나가
       // 프롬프트도 Interactive 캐릭터 오버라이드도 실리지 않는다(실측: 요청은 가는데
       // 아무 일도 안 일어났다). `send('generate')` 가 프롬프트·네거티브·오버라이드·
@@ -1686,7 +2549,8 @@ const interactivePanelReady = import('./js/features/interactivePanel.mjs?v=20260
           onPromptEdit();
         }
       },
-      onActiveChange: applyInteractiveModeGate,
+      // Interactive 를 켜고 끄면 Generate 가 나가는 길이 바뀐다(인셋이 주입되는가) - 금액 칩도 다시 맞춘다.
+      onActiveChange: isActive => { applyInteractiveModeGate(isActive); updateAnlasPaidIndicator(); },
       // 캐릭터 스택(Assets 바)이 현재 슬롯 목록을 따라간다.
       onRosterChange: rosterRows => {
         if (interactiveAssetsPanel) interactiveAssetsPanel.setRoster(rosterRows);
@@ -1795,7 +2659,7 @@ function applyVirtualMainPrompt() {
             type: 'set_prompt',
             prompt: pending,
             negative_prompt: negEdit.value,
-            ...(_negativeUserDirty ? {origin: 'edit'} : {}),
+            ...(_negativeUserDirty ? {origin: 'edit', negative_preset: _negativeDirtyPreset} : {}),
             ...(_promptUserDirty ? {prompt_origin: 'edit', prompt_preset: _promptDirtyPreset} : {}),
           }));
           _lastSentPromptValue = pending;
@@ -1806,9 +2670,14 @@ function applyVirtualMainPrompt() {
       }
       // Interactive 가 이미 입력창을 가져갔다면 화면의 것은 **조립값**이다. 그것을
       // 맡아 두면 세션을 닫은 뒤 조립값이 '사용자 원본' 행세를 한다(Codex MED 3).
-      promptBeforeInpaint = promptBeforeInteractive !== null
-        ? String(promptBeforeInteractive)
-        : String(box.value || '');
+      // Draft 가 켜져 있었으면 입력창은 Draft 조립 글이다 - 원본은 Draft 가 보관한 글이고, Draft 는 끈다(D24).
+      const draftWasOn = !!window.draftMode?.isActive?.();
+      promptBeforeInpaint = draftWasOn
+        ? window.draftMode.savedPrompt()
+        : (promptBeforeInteractive !== null
+          ? String(promptBeforeInteractive)
+          : String(box.value || ''));
+      if (draftWasOn) void window.draftMode.exit({toast: '인페인트 세션을 열어 Draft 를 껐습니다'});
       syncingPrompt = true;
       box.value = String(session.main_prompt || '');
       syncingPrompt = false;
@@ -1847,12 +2716,70 @@ function applyVirtualMainPrompt() {
   // ⚠️ `hidden` 은 CSS 에 진다 - 이 배지는 `display:inline-block` 이라 짝이 되는
   //    `[hidden]{display:none}` 규칙을 스타일에 함께 뒀다.
   if (badge) badge.hidden = !session;
+  applyVirtualNegative(session);
+}
+
+let sessionNegDeferred = false;   // 칸에 초점이 있어 건너뛴 서버 값이 있다
+// 이 탭이 친 세션 네거티브 중 **서버가 아직 되돌려 주지 않은 글**. 그 전에 오는 상태는 보내기 전의 옛 값일 수 있다 -
+// 그것으로 칸을 덮으면 친 글이 사라지고, 이어 치면 옛 글 + 새 글자가 나간다(Codex 4차). 4초가 지나면 놓아 준다.
+let sessionNegSent = null;
+let sessionNegSentAt = 0;
+let sessionNegRecheck = 0;
+// 스왑이 꺼내 쥔(아직 안 보낸) 네거티브 편집. 스왑이 도는 동안 오는 옛 상태로 칸을 덮으면 실패했을 때 되살릴
+// 글이 사라진다 - 스왑이 끝날 때(releasePendingEdit) 내린다(Codex 재리뷰 11-06 NEW-3).
+let sessionNegHeld = null;
+// 스왑이 꺼내 쥔 편집의 칸과 '그 뒤 사용자가 그 칸을 쳤는가'. 칸의 값은 옛 상태 렌더로도 바뀌므로 친 것은
+// 입력 이벤트(onModTextEdit)로만 센다 - 실패 때 되살릴지 가르는 기준이다(Codex 3차 재리뷰 R1).
+let swapHeldEdit = null;
+/** 세션 네거티브 칸(사용자 지정 2026-11-05). 세션 중에는 NEGATIVE 탭이 **세션 네거티브**를 보여 주고 고친다.
+ *
+ *  메인 칸과 달리 `negEdit` 을 빌리지 않고 **같은 자리에 세션 전용 칸을 겹쳐 띄운다.** `negEdit.value` 는 사용자의
+ *  진짜 네거티브로 서른 곳 넘게 보내지는데(프리셋 저장 · Random · Auto Gen …), 빌리면 그 자리마다 '세션 중이면
+ *  맡긴 값' 을 끼워야 하고 하나만 빠져도 인페인트 문장이 진짜 네거티브로 저장된다. 진짜 칸은 숨긴 채 그대로 둔다.
+ *  ⚠️ 예전에는 V5 캔버스에 세션 네거티브를 고칠 칸이 아예 없었다 - NEGATIVE 탭을 고쳐도 생성에 안 들어갔다. */
+function applyVirtualNegative(session) {
+  const box = document.getElementById('sessionNegEdit');
+  if (!box || !negEdit) return;
+  const on = !!session;
+  box.hidden = !on;
+  negEdit.style.display = on ? 'none' : '';
+  const wrap = box.closest('.prompt-highlight-wrap');
+  if (wrap) wrap.classList.toggle('is-inpaint-owned', on);
+  const badge = document.getElementById('negativeInpaintBadge');
+  if (badge) badge.hidden = !on;
+  // 서버 값이 바뀌면(스왑 · 원본 · 다른 탭) 따라간다 - 단 치는 중이거나 아직 안 보낸 글이 있으면 덮지 않는다.
+  if (on) {
+    const next = String(session.negative_prompt || '');
+    if (sessionNegSent !== null && (next === sessionNegSent || Date.now() - sessionNegSentAt > 4000)) sessionNegSent = null;
+    if (document.activeElement === box || sessionNegSent !== null || sessionNegHeld !== null
+        || (pendingModuleEdit?.moduleId === 'img2img' && pendingModuleEdit.key === 'negative_prompt')) {
+      // 건너뛴 새 값은 칸을 떠날 때 맞춘다 - 안 그러면 다른 탭이 바꾼 글 대신 옛 글이 남고 생성은 새 글로 나간다(Codex 3차).
+      sessionNegDeferred = box.value !== next;
+      // 칸을 떠나지 않은 채 '안 돌려받은 글' 표식만 남았으면 4초 판정이 다음 호출 때까지 미뤄진다 - 그때 다시 본다(M2).
+      clearTimeout(sessionNegRecheck);
+      if (sessionNegDeferred && sessionNegSent !== null && document.activeElement !== box) {
+        sessionNegRecheck = setTimeout(() => applyVirtualNegative(virtualCharacterSession()),
+          Math.max(0, 4000 - (Date.now() - sessionNegSentAt)) + 50);
+      }
+    } else {
+      sessionNegDeferred = false;
+      if (box.value !== next) box.value = next;
+    }
+  } else {
+    sessionNegDeferred = false;
+    sessionNegSent = null;
+    sessionNegHeld = null;
+  }
+  // 토큰 수는 보이는 칸을 센다(`tokenDisplay` 가 세션 칸을 먼저 본다) - 켜고 끌 때 · 서버 값이 바뀔 때 다시 센다.
+  // ⚠️ 값을 넣은 **뒤에** 센다 - 앞에서 세면 다른 탭이 바꾼 새 글을 보여 주면서 수는 옛 글의 것이다(Codex 재리뷰).
+  try { updateNegativeTokenEstimate(); } catch (_) {}
 }
 let interactiveStateRestored = false;
 
 /** 빠른 캐릭터 패널을 보일지. NAI 모드이면서 Interactive 가 꺼져 있을 때만 쓴다.
  *  캐릭터 프롬프트는 NAID4+ 전용이라 WEBUI/ComfyUI 에서는 자리만 차지한다. */
 function syncCharacterQuickPanelVisibility(interactiveActive) {
+  syncRefVibePillVisibility();
   if (!characterQuickPanel) return;
   const active = interactiveActive === undefined
     ? !!interactivePanel?.isActive?.()
@@ -1871,9 +2798,23 @@ function syncCharacterQuickPanelVisibility(interactiveActive) {
   renderCharacterQuickPanel();
 }
 
+/** REF & VIBE 알약 - NAI 모드 · Result 탭 · 분리 창이 아닐 때. 모델이 못 쓰면 알약이 흐리게 '지원 안 함' 을 보인다. */
+function syncRefVibePillVisibility() {
+  if (!refVibeWindow) return;
+  const mode = String(currentMode || modeSelect?.value || 'NAI').toUpperCase();
+  const rightTab = document.querySelector('.right-tab-btn.active')?.dataset.rightTab || 'result';
+  // 내장 ANIMA 도(Char Ref 만 - Ref Adapter v2 · 사용자 지정 2026-11-05)
+  refVibeWindow.setVisible((mode === 'NAI' || isAnimaManagedMode()) && !isDetachedShell && rightTab === 'result');
+}
+
 function applyInteractiveModeGate(isActive) {
   // Interactive 에서는 최종 프롬프트를 상시 노출하지 않는다(사용자 결정). 전체 문자열은
   // 나중에 별도 미리보기 팝업으로만 확인한다.
+  if (isActive && window.draftMode?.isActive?.()) {
+    // Draft 가 켜져 있었다(D24) - 입력창의 글은 Draft 조립 글이다. 사용자 원본은 Draft 가 보관한 글이다.
+    if (promptBeforeInteractive === null) promptBeforeInteractive = window.draftMode.savedPrompt();
+    void window.draftMode.exit({toast: 'Interactive 를 켜서 Draft 를 껐습니다'});
+  }
   if (isActive) {
     // **원본을 먼저 잡는다.** `restoreInteractiveState()` 는 살아 있는 패널에
     // emitChange 를 일으켜 입력창을 조립값으로 덮는다 — 복원을 먼저 하면 그 조립값을
@@ -1951,8 +2892,9 @@ function updateInteractiveNaiToolBlock() {
   }
 }
 
-const promptHighlighterReady = import('./js/features/promptHighlighter.mjs?v=20260831-tagfilter')
+const promptHighlighterReady = import('./js/features/promptHighlighter.mjs?v=20261125-refhover')
   .then(({createPromptHighlighter}) => {
+    createPromptHighlighterFn = createPromptHighlighter;
     promptHighlighter = createPromptHighlighter({
       document,
       promptEdit,
@@ -1965,7 +2907,7 @@ const promptHighlighterReady = import('./js/features/promptHighlighter.mjs?v=202
   .catch(error => {
     console.error('Failed to initialize prompt highlighter module', error);
   });
-const tokenDisplayReady = import('./js/features/tokenDisplay.mjs?v=20260829-mark0')
+const tokenDisplayReady = import('./js/features/tokenDisplay.mjs?v=20261105-ipm2')
   .then(({createTokenDisplay}) => {
     tokenDisplayControl = createTokenDisplay({
       promptEdit,
@@ -1974,12 +2916,13 @@ const tokenDisplayReady = import('./js/features/tokenDisplay.mjs?v=20260829-mark
       negativeTokenLabel,
       modeSelect,
       getCurrentMode: () => currentMode,
+      isNaiV5: () => naiModelIsV5(),
     });
   })
   .catch(error => {
     console.error('Failed to initialize token display module', error);
   });
-const moduleBadgesReady = import('./js/features/moduleBadges.mjs?v=20260823-slotmute1')
+const moduleBadgesReady = import('./js/features/moduleBadges.mjs?v=20261125-crblk')
   .then(({createModuleBadges}) => {
     moduleBadges = createModuleBadges({
       document,
@@ -1992,6 +2935,7 @@ const moduleBadgesReady = import('./js/features/moduleBadges.mjs?v=20260823-slot
       openParamsTab: () => switchTab('params'),
       setAnimaWeight: setAnimaWeightFromBadge,
       openComfyUiTools,
+      getComfyEngine: () => (isAnimaManagedMode() ? 'managed' : 'external'),
     });
   })
   .catch(error => {
@@ -2012,7 +2956,7 @@ const cloudflaredControlsReady = import('./js/features/cloudflaredControls.mjs?v
   .catch(error => {
     console.error('Failed to initialize cloudflared controls module', error);
   });
-const setupControllerReady = import('./js/features/setupController.mjs?v=20260716-sleepwake-reprobe1')
+const setupControllerReady = import('./js/features/setupController.mjs?v=20260927-anima3')
   .then(({createSetupController}) => {
     setupController = createSetupController({
       document,
@@ -2027,7 +2971,7 @@ const setupControllerReady = import('./js/features/setupController.mjs?v=2026071
     });
     window.__naiaSetupControllerReady = true;
     // 계정 패널은 설정 대화상자를 열 수 있어야 해서 setupController 뒤에 만든다.
-    return import('./js/features/naiAccountPanel.mjs?v=20260829-anlas')
+    return import('./js/features/naiAccountPanel.mjs?v=20261022-extra3')
       .then(({createNaiAccountPanel}) => {
         naiAccountPanel = createNaiAccountPanel({
           document,
@@ -2078,64 +3022,26 @@ const grokI2vModalReady = import('./js/features/grokI2vModal.mjs?v=20260602-grok
   });
 // --- NAI Director Tools 모달 (제거 가능): GENERATION INFO [Director] → 현재 결과 변형 ---
 let naiDirectorModal = null;
-const naiDirectorModalReady = import('./js/features/naiDirectorModal.mjs?v=20260602-director5')
+const naiDirectorModalReady = import('./js/features/naiDirectorModal.mjs?v=20261018-removebg1')
   .then(({createNaiDirectorModal}) => {
     naiDirectorModal = createNaiDirectorModal({document, getWs: () => ws, WebSocket, showToast, escHtml, bindTagAssist});
   })
   .catch(error => {
     console.error('Failed to initialize nai director modal module', error);
   });
-// --- Ollama Local Assistant popup: Tools & Assistants 헤더 버튼 → 로컬 LLM 슬롯(초기 hold) ---
-let ollamaAssistantPopup = null;
-const ollamaAssistantPopupReady = import('./js/features/ollamaAssistantPopup.mjs?v=20260824-ollama-merge1')
-  .then(({createOllamaAssistantPopup}) => {
-    ollamaAssistantPopup = createOllamaAssistantPopup({
-      document,
-      showToast,
-      escHtml,
-      // Electron 셸에서 설치 페이지(ollama.com)를 내부 팝업 대신 시스템 브라우저로.
-      openUrlInSystemBrowser,
-      // 어시스트 결과 태그를 메인 프롬프트 끝에 덧붙인다.
-      onInsertTags: text => {
-        const tags = String(text || '').trim();
-        if (!tags || !promptEdit) return;
-        const current = promptEdit.value.replace(/[,\s]+$/, '');
-        promptEdit.value = current ? `${current}, ${tags}` : tags;
-        onPromptAuthoredEdit();
-        showToast('프롬프트에 추가했습니다.', 'success');
-      },
-    });
+// --- Remote 컨트롤러(사용자 지정 2026-09-14): 탭의 조각을 잠시 빌려 오는 떠 있는 조작판.
+//     Web-Remote(폰으로 여는 원격 화면)와는 다른 것 - 같은 화면 안에서 쓰는 리모컨이다.
+//     ⚠️ **여는 길은 온보딩뿐이다**(사용자 지정) - 올라온 모듈이 하나라도 있으면 뜨고
+//        마지막 하나가 빠지면 닫힌다. 표시/숨김 설정을 따로 두지 않는다(규칙이 둘이면
+//        어긋난다). 지금 온보딩하는 곳은 Artists 탭 하나뿐이다. ---
+let remoteController = null;
+const remoteControllerReady = import('./js/features/remoteController.mjs?v=20261111-wide')
+  .then(({createRemoteController}) => {
+    remoteController = createRemoteController({document, window, showToast, escHtml});
   })
   .catch(error => {
-    console.error('Failed to initialize ollama assistant popup module', error);
+    console.error('Failed to initialize remote controller module', error);
   });
-let ollamaChatPopup = null;
-const ollamaChatPopupReady = import('./js/features/ollamaChatPopup.mjs?v=20260824-ollama-merge1')
-  .then(({createOllamaChatPopup}) => {
-    ollamaChatPopup = createOllamaChatPopup({
-      document, window, showToast, escHtml,
-      getContext: () => ({
-        prompt: promptEdit?.value || '',
-        tags: Array.from(new Set([
-          ...Array.from(resultInfoContent?.querySelectorAll?.('.generation-info-tag[data-tag]') || [])
-            .map(el => el?.dataset?.tag || ''),
-          ...String(promptEdit?.value || '').split(','),
-        ].map(tag => String(tag || '').trim()).filter(Boolean))).slice(0, 200),
-        negative: negEdit?.value || '',
-        resultInfo: resultInfoContent?.innerText || '',
-      }),
-      lookupTagInfo: lookupPromptInfoTag,
-      hideTagInfo: () => tagAssist?.hidePromptInfoTooltip?.(),
-    });
-  })
-  .catch(error => {
-    console.error('Failed to initialize ollama chat popup module', error);
-  });
-// --- Translation History: Ollama 팝업이 소유하는 우측 도킹 2단 패널(translationHistoryPanel).
-// 팝업의 작은 [🕘 기록] 버튼이 토글하며, 첫 클릭 때 지연 로드된다(ollamaAssistantPopup.mjs).
-// app.js는 더 이상 직접 인스턴스화하지 않는다. ---
-let translationHistoryPanel = null;
-const translationHistoryPanelReady = Promise.resolve();
 // --- Grok 로그인 상태 추적 (제거 가능): progrok proxy 가 'ready'(OAuth 로그인 완료)일 때만 결과
 // 우클릭의 'Grok 변형/영상' 항목을 노출한다. Electron 전용(naiaShell 없으면 false=숨김 → 순수 브라우저도 숨김). ---
 (function trackGrokReady() {
@@ -2184,6 +3090,108 @@ import('./js/features/memoryPill.mjs?v=20261120-mem')
   .catch(error => {
     console.error('Failed to initialize memory pill module', error);
   });
+// API 설정 > 04 ANIMA 탭 — NAIA 가 설치 · 관리하는 전용 ComfyUI(설치 · 라이선스 동의 · 엔진 상태, 09-27).
+// 백엔드는 /api/anima-engine/*(docs/ANIMA_MANAGED_ENGINE_CONTRACT_2026_09_27.md §8). 엔진을 고르거나 설치가 끝나면
+// 기존 연결 확인(probe_api)을 다시 태운다 — 새 연결 경로를 만들지 않는다.
+let animaSetupPanel = null;
+import('./js/features/animaSetupPanel.mjs?v=20261001-gpu-probe')
+  .then(({createAnimaSetupPanel}) => {
+    // 엔진을 골랐거나 설치가 끝났다 — 메인 모드 표시(ANIMA) · 연결 · 옵션을 새 엔진으로(onComfyEngineChanged)
+    animaSetupPanel = createAnimaSetupPanel({document, showToast, onEngineChanged: engine => onComfyEngineChanged(engine),
+      // ANIMA 모델 폴더가 바뀌었다 — Model 칸 목록을 새로 받는다(sync = 활성 모드 옵션 새로 고침 + 스키마 재전송)
+      onModelsChanged: () => { if (ws && ws.readyState === WebSocket.OPEN) ws.send('sync'); }});
+    animaSetupPanel.init();
+  })
+  .catch(error => {
+    console.error('Failed to initialize ANIMA setup panel', error);
+  });
+// ANIMA 전용 도구 > LoRA 창(09-27, 사용자 지정: COMFYUI 전용 도구 자리에 [해상도 프리셋 · LoRA]).
+// 관리형 여부도 이 패널이 상태를 물어 안다 — 런처는 isManaged() 로 COMFYUI 도구 대신 ANIMA 도구를 보인다.
+// 모드는 params 적용부가 setMode 로 알려 준다.
+let webuiLoraPanel = null;
+import('./js/features/webuiLoraPanel.mjs?v=20261121-review')
+  .then(({createWebuiLoraPanel}) => {
+    webuiLoraPanel = createWebuiLoraPanel({
+      document, window, promptEdit, showToast,
+      onStateChange: () => moduleLauncherControl?.updateState(),
+      zoom: {
+        show: (target, info, rect) => remoteController?.showZoomBeside?.(target, info, rect),
+        hide: () => remoteController?.hideZoom?.(),
+      },
+    });
+    webuiLoraPanel.setMode(currentMode || modeSelect?.value || '');
+  })
+  .catch(error => console.error('Failed to initialize WEBUI LoRA panel', error));
+let animaLoraPanel = null;
+// 카드 -> 적용 순서 끌어다 놓기(09-30)는 리모컨 · 그룹 창과 **같은** 끌기 중개자다 - 주소(쿼리까지)가 같아야 한 인스턴스다.
+Promise.all([import('./js/features/animaLoraPanel.mjs?v=20261121-win'),
+  import('./js/features/dragBroker.mjs?v=20260919-strip')])
+  .then(([{createAnimaLoraPanel}, {dragBrokerFor}]) => {
+    animaLoraPanel = createAnimaLoraPanel({
+      document, window, broker: dragBrokerFor(document, window),
+      onOpenSetup: () => { openApiPopup(); switchSetupTab('anima'); },
+      onStateChange: () => { moduleLauncherControl?.updateState(); syncAnimaModelManageButton(); },
+      // PNG 칸 · [히스토리] 후보에 올리면 크게 - Artist Thumbnail(리모컨)의 확대 보기 그대로(창 옆, 같은 자리 규칙)
+      zoom: {
+        show: (target, info, anchorRect) => remoteController?.showZoomBeside?.(target, info, anchorRect),
+        hide: () => remoteController?.hideZoom?.(),
+      },
+    });
+    animaLoraPanel.init();
+    animaLoraPanel.setMode(currentMode || modeSelect?.value || '');
+  })
+  .catch(error => {
+    console.error('Failed to initialize ANIMA LoRA panel', error);
+  });
+// ANIMA 모드 PARAMS › Model 줄의 [Manage](사용자 지정 09-30) — 모델 폴더 열기 · 내장 ComfyUI 새로고침으로 모델 갱신.
+// 단추는 관리형 ANIMA 일 때만 보인다(syncAnimaModelManageButton — params 적용부 · LoRA 창의 상태 변화가 부른다).
+let animaModelManage = null;
+import('./js/features/animaModelManage.mjs?v=20260930-model1')
+  .then(({createAnimaModelManage}) => {
+    animaModelManage = createAnimaModelManage({document, window, showToast,
+      // 새로 찾음 · 사라짐의 기준 = 지금 Model 칸에 보이는 목록
+      getModelOptions: () => Array.from(paramEls.model?.options || []).map(option => option.value),
+      // 새로고침 뒤 Model 칸 목록을 새로 받는다(sync = 활성 모드 옵션 새로 고침 + 스키마 재전송) — ANIMA 설정의 모델 폴더와 같은 길
+      onModelsChanged: () => { if (ws && ws.readyState === WebSocket.OPEN) ws.send('sync'); }});
+  })
+  .catch(error => {
+    console.error('Failed to initialize ANIMA model manage', error);
+  });
+// 관리형 ANIMA — 엔진이 켜지는 동안 결과 칸 아래쪽에 ComfyUI 출력을 보이는 임시 콘솔(사용자 지정 09-29). 켜지면 스스로
+// 닫힌다. 여는 것은 생성 쪽 감시(watchAnimaEngineStart)가 '엔진 켜는 중' 을 알아챌 때.
+let animaEngineConsole = null;
+import('./js/features/animaEngineConsole.mjs?v=20260930-reviewfix2')
+  .then(({createAnimaEngineConsole}) => {
+    animaEngineConsole = createAnimaEngineConsole({document, window});
+  })
+  .catch(error => {
+    console.error('Failed to initialize ANIMA engine console', error);
+  });
+// 외부 ComfyUI(API 모드) — Generate 가 도는 동안 결과 칸 아래쪽에 ComfyUI 서버 출력(사용자 지정 10-01). 관리형 ANIMA 는 위의
+// 기동 콘솔(엔진이 켜지는 동안만)을 쓴다. 여닫는 것은 setGen — 성공이면 '완료' 뒤 스스로 닫히고, 실패면 출력을 남긴다.
+let comfyServerConsole = null;
+import('./js/features/comfyServerConsole.mjs?v=20261001-comfy-log')
+  .then(({createComfyServerConsole}) => {
+    comfyServerConsole = createComfyServerConsole({document, window, isActive: () => isExternalComfyMode()});
+  })
+  .catch(error => {
+    console.error('Failed to initialize ComfyUI server console', error);
+  });
+// API 설정 > 05 AI ASSIST 탭 — Assist · Boost 가 함께 쓰는 앱 llama-server 의 엔진 · 모델 · [CPU 모드 | GPU 모드](09-26).
+// 다른 곳의 [AI 모델] 단추(Assist 띠 · Boost 설정)는 window.openAiModelSetup() 으로 이 탭을 연다.
+let llmSetupPanel = null;
+import('./js/features/llmSetupPanel.mjs?v=20260930-install-repair')
+  .then(({createLlmSetupPanel}) => {
+    llmSetupPanel = createLlmSetupPanel({document, showToast, setModuleParam});
+    llmSetupPanel.init();
+  })
+  .catch(error => {
+    console.error('Failed to initialize AI model setup panel', error);
+  });
+window.openAiModelSetup = () => {
+  openApiPopup();
+  switchSetupTab('ai');   // API 설정 > 05 AI ASSIST 탭
+};
 let updateBanner = null;
 const updateBannerReady = import('./js/features/updateBannerControls.mjs?v=20260607-srcupd2')
   .then(({createUpdateBanner}) => {
@@ -2193,7 +3201,7 @@ const updateBannerReady = import('./js/features/updateBannerControls.mjs?v=20260
   .catch(error => {
     console.error('Failed to initialize update banner module', error);
   });
-const generationProgressReady = import('./js/features/generationProgress.mjs?v=20260617-gpufix')
+const generationProgressReady = import('./js/features/generationProgress.mjs?v=20260927-hold')
   .then(({createGenerationProgress}) => {
     generationProgress = createGenerationProgress({
       document,
@@ -2235,10 +3243,15 @@ const eventPresetReady = import('./js/features/eventPresetPanel.mjs?v=20260609-s
   .catch(error => {
     console.error('Failed to initialize Event Preset panel module', error);
   });
-const autoSavePanelReady = import('./js/features/autoSavePanel.mjs?v=20260831-saveorder')
+const autoSavePanelReady = import('./js/features/autoSavePanel.mjs?v=20261118-savewin4')
   .then(({createAutoSavePanel}) => {
     autoSavePanel = createAutoSavePanel({
       document,
+      window,
+      useWindow: saveUsesWindow,
+      requestState: () => requestModuleState('auto_save'),
+      onDetach: () => detachSaveWindow('auto_save'),
+      onClose: () => flushPendingModuleEdit('auto_save'),
       getWs: () => ws,
       WebSocket,
       getCurrentModuleId: () => currentModuleId,
@@ -2253,10 +3266,15 @@ const autoSavePanelReady = import('./js/features/autoSavePanel.mjs?v=20260831-sa
   .catch(error => {
     console.error('Failed to initialize auto save panel module', error);
   });
-const saveDirectoryPanelReady = import('./js/features/saveDirectoryPanel.mjs?v=20260818-counterreset1')
+const saveDirectoryPanelReady = import('./js/features/saveDirectoryPanel.mjs?v=20261118-savewin4')
   .then(({createSaveDirectoryPanel}) => {
     saveDirectoryPanel = createSaveDirectoryPanel({
       document,
+      window,
+      useWindow: saveUsesWindow,
+      requestState: () => requestModuleState('save_directory'),
+      onDetach: () => detachSaveWindow('save_directory'),
+      onClose: () => flushPendingModuleEdit('save_directory'),
       escHtml,
       openModule,
       setModuleParam,
@@ -2266,7 +3284,7 @@ const saveDirectoryPanelReady = import('./js/features/saveDirectoryPanel.mjs?v=2
   .catch(error => {
     console.error('Failed to initialize save directory panel module', error);
   });
-const sessionGenerationStatsReady = import('./js/features/sessionGenerationStats.mjs?v=20260829-mark0')
+const sessionGenerationStatsReady = import('./js/features/sessionGenerationStats.mjs?v=20261106-norate1')
   .then(({createSessionGenerationStats}) => {
     sessionGenerationStats = createSessionGenerationStats({
       statsGenCount,
@@ -2285,7 +3303,7 @@ const automationPanelReady = import('./js/features/automationPanel.mjs?v=2026053
   .catch(error => {
     console.error('Failed to initialize automation panel module', error);
   });
-const characterPanelReady = import('./js/features/characterPanel.mjs?v=20260831-tagger')
+const characterPanelReady = import('./js/features/characterPanel.mjs?v=20261021-head1')
   .then(({createCharacterPanel}) => {
     characterPanel = createCharacterPanel({
       document,
@@ -2294,6 +3312,7 @@ const characterPanelReady = import('./js/features/characterPanel.mjs?v=20260831-
       flushCharacterEdits,
       setModuleParam,
       showPromptDialog,
+
     });
   })
   .catch(error => {
@@ -2302,7 +3321,7 @@ const characterPanelReady = import('./js/features/characterPanel.mjs?v=20260831-
 // ⚠️ `?v=` 는 이 파일을 고칠 때마다 **함께 바꾼다.** 안 바꾸면 브라우저가 옛
 //    모듈을 계속 쓴다 - 서버가 새 코드를 줘도 import 는 URL 로 캐시된다(실측:
 //    ResizeObserver 를 넣었는데 새로고침해도 안 붙었다).
-const characterQuickPanelReady = import('./js/features/characterQuickPanel.mjs?v=20260830-posmode2')
+const characterQuickPanelReady = import('./js/features/characterQuickPanel.mjs?v=20261125-refhover')
   .then(({createCharacterQuickPanel}) => {
     characterQuickPanel = createCharacterQuickPanel({
       document, escHtml,
@@ -2322,6 +3341,13 @@ const characterQuickPanelReady = import('./js/features/characterQuickPanel.mjs?v
       //    기본값이 빈 함수라 아무 일도 안 일어났다 - 오류도 안 난다.
       bindTagAssist,
       showToast,
+      // Find 의 [생성 설정] - Characters 탭의 그 캐릭터 상세(Prefix · Postfix)를 연다(사용자 지시 2026-10-19).
+      openCharacterPage: (group, character) => {
+        switchRightTab('characters');
+        void characterViewerReady.then(() => characterViewerControl?.openCharacter?.(group, character));
+      },
+      // Find ⚙ = 떠 있는 Character 생성 설정 창(사용자 지시 2026-10-21 · PE 창처럼 따로 뺀다).
+      openGenSettings: () => openCharacterGenSettings(),
     });
     syncCharacterQuickPanelVisibility();
     // ⚠️ 여기서 메인 캐시를 바로 그리면 안 된다 - 이 import 는 늦게 끝나서, 이미 열려
@@ -2331,7 +3357,151 @@ const characterQuickPanelReady = import('./js/features/characterQuickPanel.mjs?v
   .catch(error => {
     console.error('Failed to initialize character quick panel module', error);
   });
-const conditionalPromptPanelReady = import('./js/features/conditionalPromptPanel.mjs?v=20260823-cond-permode4')
+// REF & VIBE - Character Reference · Vibe Transfer 를 한 창에서(사용자 지시 2026-10-23). 런처 단추 · 결과 우클릭 ·
+// 메타데이터 복원 · 요약 칩은 전부 openModule 을 지나고, openModule 이 이 창으로 돌린다.
+const refVibeWindowReady = import('./js/features/refVibeWindow.mjs?v=20261125-refgroup')
+  .then(({createRefVibeWindow}) => {
+    refVibeWindow = createRefVibeWindow({
+      document, window, escHtml, setModuleParam,
+      getModuleState: moduleId => moduleStateCache.get(moduleId),
+      requestModuleState,
+      loadDraggablePanel: () => import('./js/features/draggablePanel.mjs?v=20260926-childalign')
+        .then(module => module.createDraggablePanel),
+      uploadImage: (moduleId, file, options) => imageModulePanelsReady
+        .then(() => imageModulePanels?.uploadImage(moduleId, file, options)),
+      pasteImage: (moduleId, options) => imageModulePanelsReady
+        .then(() => imageModulePanels?.pasteImage(moduleId, options)),
+      importVibeFile,
+      // 모델 판단은 능력값 한 곳(`naiModelToolUnsupported`)으로 - V5 를 켤 때 화면은 그대로 둔다.
+      // 내장 ANIMA 에서는 Char Ref 만(Ref Adapter v2 · 사용자 지정 2026-11-05 - Vibe 는 창에서 아예 뺀다)
+      isToolUnsupported: moduleId => (isAnimaManagedMode() ? moduleId !== 'character_reference'
+        : String(currentMode || modeSelect?.value || 'NAI').toUpperCase() !== 'NAI'
+          || naiModelBlocksReference() || naiModelToolUnsupported(moduleId)),
+      isAnima: () => isAnimaManagedMode(),
+      usesRefCalls: () => promptUsesRefCalls(),
+      installRefAdapter: () => fetch('/api/anima-engine/ref-adapter/install', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+      }).then(response => response.json().catch(() => ({})).then(data => {
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        return data;
+      })),
+      // 선행 고정(PE pre_prompt) - 11-05 판 [불러오기] 가 남긴 (character at center: …) 덩어리를 찾고 걷는다
+      // (11-06 부터 캐릭터 프롬프트는 생성할 때 백엔드가 싣는다).
+      // ⚠️ PE 상태를 아직 못 받았으면 null - 빈 글로 보고 쓰면 사용자의 선행 고정이 통째로 지워진다.
+      readPrefix: () => {
+        if (typeof slashPeState().pre_prompt !== 'string') {
+          try { requestModuleState('prompt_engineering'); } catch (_) {}
+          return null;
+        }
+        return peFieldText('pre_prompt');
+      },
+      writePrefix: text => slashPeSetField('pre_prompt', text),
+      getSampler: () => String(paramEls.sampler?.value || ''),
+      isInteractive: () => !!interactivePanel?.isActive?.(),
+      showToast,
+      confirmDialog: showConfirmDialog,
+      promptDialog: showPromptDialog,
+      fetchFn: window.fetch.bind(window),
+      onLayout: () => positionReferenceInsetBadge(),
+    });
+    syncRefVibePillVisibility();
+  })
+  .catch(error => {
+    console.error('Failed to initialize REF & VIBE window', error);
+  });
+// REFERENCE bypass 체크박스는 프롬프트에 `ref:` 호출이 있을 때만 보인다(사용자 2026-11-25) - 메인 · 앞뒤 고정 · 캐릭터.
+// 호출 판정은 서버(is_ref_token)와 같게 - 쉼표 조각의 맨 앞 4글자 · 조각 안 줄바꿈은 서버가 지운다(리뷰 #9).
+function textHasRefCall(text) {
+  return String(text || '').split(',').some(piece => piece.replace(/[\r\n]/g, '').trim().slice(0, 4).toLowerCase() === 'ref:');
+}
+function promptUsesRefCalls() {
+  const texts = [promptEdit?.value, peFieldText('pre_prompt'), peFieldText('post_prompt')];
+  // 캐릭터는 퀵 패널이 그리는 것(인페인트 세션 · 인셋의 가상 캐릭터 포함 - 리뷰 #7)
+  const characters = quickPanelCharacterState()?.characters;
+  if (Array.isArray(characters)) characters.forEach(c => texts.push(c?.prompt));
+  return texts.some(textHasRefCall);
+}
+// 칸을 고칠 때마다(메인 · 앞뒤 고정 · 퀵 패널 · 캐릭터 창 모두 input 이 올라온다) 알약을 다시 칠한다 - 바뀔 때만.
+let refCallsShown = null;
+function syncRefBypassVisibility(event) {
+  // ⚠️ 체크박스 자신의 input 은 건너뛴다 - 다시 칠하면 change 전에 서버 값으로 되돌아가 반대 값이 갔다(리뷰 #1)
+  if (event && event.target instanceof Element && event.target.closest('[data-rvp-bypass]')) return;
+  const uses = promptUsesRefCalls();
+  if (uses === refCallsShown) return;
+  refCallsShown = uses;
+  refVibeWindow?.paintPill();
+}
+document.addEventListener('input', syncRefBypassVisibility, true);
+// Character 생성 설정 창 - Find ⚙ 가 연다. 값은 Characters 탭의 Prefix · Postfix 와 같다(서로 맞춘다).
+let characterGenSettings = null;
+let characterGenSettingsReady = null;
+function openCharacterGenSettings() {
+  return ensureCharacterGenSettings().then(control => control?.toggle());
+}
+// 고른 캐릭터 = 생성 설정 창의 가상 슬롯(사용자 결정 2026-10-22). 창이 닫혀 있어도 담아 둔다 - 열면 보인다.
+window.addEventListener('naia:character-picked', event => {
+  const {group, character, variant = ''} = event.detail || {};
+  if (group && character) void ensureCharacterGenSettings().then(control => control?.setCharacter(group, character, variant));
+});
+function ensureCharacterGenSettings() {
+  if (!characterGenSettingsReady) {
+    characterGenSettingsReady = import('./js/features/characterGenSettingsWindow.mjs?v=20261022-r3')
+      .then(({createCharacterGenSettingsWindow}) => {
+        characterGenSettings = createCharacterGenSettingsWindow({
+          document, window, escHtml, showToast,
+          loadPeQuickEdit: () => import('./js/features/peQuickEdit.mjs?v=20261010-escsave')
+            .then(module => module.createPeQuickEdit),
+          loadDraggablePanel: () => import('./js/features/draggablePanel.mjs?v=20260926-childalign')
+            .then(module => module.createDraggablePanel),
+          // PE 창과 같은 색 규칙 · 같은 자동완성.
+          attachHighlight: (textarea, overlay) => attachPromptHighlight(textarea, overlay, {palette: 'pe'}),
+          bindAssist: (textarea, options) => bindTagAssist(textarea, options),
+          onSaved: options => characterViewerControl?.syncOptions?.(options),
+          openCharacterPage: () => {
+            switchRightTab('characters');
+            void characterViewerReady.then(() => characterViewerControl?.openCharacter?.('vocaloid', 'hatsune miku'));
+          },
+          getActions: () => characterQuickPanel?.characterActions || characterActionsWhenReady,
+          // 조각이 떠 있는 창으로 갔다 - Characters 창의 서랍은 비었으니 닫는다.
+          onMoved: where => { if (where === 'window') characterWindow?.closeDrawer?.(); },
+        });
+        return characterGenSettings;
+      })
+      .catch(error => {
+        characterGenSettingsReady = null;
+        console.error('Failed to initialize character generation settings window', error);
+        showToast('생성 설정 창을 열지 못했습니다.', 'error');
+        return null;
+      });
+  }
+  return characterGenSettingsReady;
+}
+// 조건부 프롬프트 창(사용자 지정 2026-09-26: 새 플로팅 스타일 + 컴팩트). Search 창과 같은 방식으로
+// 두 모듈에 **같은 요소**를 넘긴다 - 창은 품고, 패널은 그 안에 그린다. 프리셋은 동반 창 요소.
+const conditionalHost = document.createElement('div');
+const conditionalPresetHost = document.createElement('div');
+// Test Rules / Simulation 결과 창의 본문(창 옆 동반 창).
+const conditionalSimHost = document.createElement('div');
+const conditionalPromptWindowReady = import('./js/features/conditionalPromptWindow.mjs?v=20260926-childalign')
+  .then(({createConditionalPromptWindow}) => {
+    conditionalPromptWindow = createConditionalPromptWindow({
+      document,
+      window,
+      host: conditionalHost,
+      presetHost: conditionalPresetHost,
+      simHost: conditionalSimHost,
+      escHtml,
+      onShow: () => requestConditionalWindowState(),
+      // 닫을 때 0.5초 대기 중인 Legacy 편집을 보낸다(예전 closeModule 이 하던 일).
+      onHide: () => flushPendingModuleEdit('conditional_prompt'),
+      onVisibilityChange: () => updateModuleBtnState(),
+      onPresetsVisibility: open => conditionalPromptPanel?.syncPresetsToggle?.(open),
+    });
+  })
+  .catch(error => {
+    console.error('Failed to initialize conditional prompt window', error);
+  });
+const conditionalPromptPanelReady = import('./js/features/conditionalPromptPanel.mjs?v=20261004-snapshot')
   .then(({createConditionalPromptPanel}) => {
     conditionalPromptPanel = createConditionalPromptPanel({
       document,
@@ -2339,12 +3509,19 @@ const conditionalPromptPanelReady = import('./js/features/conditionalPromptPanel
       onModTextEdit,
       setModuleParam,
       bindTagAssist,
+      confirmDialog: showConfirmDialog,
+      moduleBody: conditionalHost,
+      presetHost: conditionalPresetHost,
+      simHost: conditionalSimHost,
+      showSimulation: () => Boolean(conditionalPromptWindow && conditionalPromptWindow.showSimulation()),
+      togglePresets: () => Boolean(conditionalPromptWindow && conditionalPromptWindow.togglePresets()),
+      isPresetsOpen: () => Boolean(conditionalPromptWindow && conditionalPromptWindow.isPresetsOpen()),
     });
   })
   .catch(error => {
     console.error('Failed to initialize conditional prompt panel module', error);
   });
-const eventStreamPanelReady = import('./js/features/eventStreamPanel.mjs?v=20260607-stvibe-halve1')
+const eventStreamPanelReady = import('./js/features/eventStreamPanel.mjs?v=20261107-acsearch1')
   .then(({createEventStreamPanel}) => {
     eventStreamPanel = createEventStreamPanel({
       document,
@@ -2379,9 +3556,24 @@ function setExtensionLauncherItems(items, onClick) {
     // 도구"/Automation 카테고리 버튼은 비활성으로 보였다(Bug 1). 캐시 상태를 replay해 복원.
     replayLauncherModuleStates();
     moduleLauncherControl.updateState();
+    refillLauncherSettingControls();
     return;
   }
   pendingExtLauncherItems = {items, onClick}; // 런처 모듈 초기화 후 flush
+}
+
+// 런처를 다시 그리면(첫 그리기 · 확장 항목 갱신) 런처 안의 설정 칸이 **빈 채로 새로** 생긴다 -
+// 들고 있는 상태로 다시 채운다. 다시 그리는 길이 둘이라 여기 한 곳에 모은다.
+// (2026-11-07: 확장 갱신 길이 이 일을 안 해서, 켜 둔 NAI 해상도 프리셋이 '꺼짐 · 빈 목록'으로 보였다.)
+// WEBUI/COMFYUI 해상도 프리셋의 상태는 index.html 의 p*ResolutionPreset* 칸이 들고 있다(런처 칸은 사본).
+function refillLauncherSettingControls() {
+  ensureResolutionPresetOptions();
+  for (const mode of ['WEBUI', 'COMFYUI']) {
+    const state = activeResolutionPresetState(mode);
+    if (state) syncResolutionPresetControls(mode, state.enabled, state.preset);
+  }
+  syncNaiResolutionBandControls();
+  updateWebUiHiresfixAssistControls();
 }
 const extensionsPanelReady = import('./js/features/extensionsPanel.mjs?v=20260831-extupdate')
   .then(({createExtensionsUi}) => {
@@ -2417,6 +3609,31 @@ const fontSettingsPanelReady = import('./js/features/fontSettingsPanel.mjs?v=202
   .catch(error => {
     console.error('Failed to initialize font settings panel module', error);
   });
+
+// Settings > Global > 생성 > 로컬 생성 시간 제한(ComfyUI · WEBUI · 초 · 0 = Off). 값은 서버가 쥔다 -
+// options 메시지로 받아 그리고(syncOptions), 바꾸면 같은 set_option 명령으로 보낸다.
+var localTimeoutSetting = null;
+var lastLocalTimeoutSeconds = null;
+import('./js/features/localTimeoutSetting.mjs?v=20261124-localtimeout')
+  .then(({createLocalTimeoutSetting}) => {
+    localTimeoutSetting = createLocalTimeoutSetting({
+      root: $('localTimeoutSetting'),
+      send: (key, value) => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'set_option', key, value}));
+        else showToast('서버와 연결되지 않아 저장하지 못했습니다', 'error');
+      },
+    });
+    if (lastLocalTimeoutSeconds !== null) localTimeoutSetting.sync(lastLocalTimeoutSeconds);
+  })
+  .catch(error => console.error('Failed to initialize local timeout setting', error));
+
+// Settings > Global > UI 확대 · 축소. 배율의 주인은 앱 껍데기다(Ctrl+± · Ctrl+휠과 같은 값) -
+// 이 화면은 그 값을 비추고, 고르면 껍데기에 청한다. 브라우저 탭 · 옛 껍데기에서는 슬라이더가 꺼진다.
+import('./js/features/uiZoomSetting.mjs?v=20261010-uizoom')
+  .then(({createUiZoomSetting}) => {
+    createUiZoomSetting({document, root: $('uiZoomSetting'), shell: window.naiaShell || null, showToast});
+  })
+  .catch(error => console.error('Failed to initialize UI zoom setting', error));
 const wildcardManagerPanelReady = import('./js/features/wildcardManagerPanel.mjs?v=20260704-wc-folder2')
   .then(({createWildcardManagerPanel}) => {
     wildcardManagerPanel = createWildcardManagerPanel({
@@ -2451,20 +3668,48 @@ const instantWildcardPanelReady = import('./js/features/instantWildcardPanel.mjs
   .catch(error => {
     console.error('Failed to initialize instant wildcard panel module', error);
   });
-const e621EventPanelReady = import('./js/features/e621EventPanel.mjs?v=20260603-e621-focus1')
-  .then(({createE621EventPanel}) => {
+const e621Host = document.createElement('div');
+const e621WindowReady = e621UsesWindow
+  ? import('./js/features/e621Window.mjs?v=20261005-e621compact')
+    .then(({createE621Window}) => {
+      e621Window = createE621Window({
+        document,
+        window,
+        host: e621Host,
+        escHtml,
+        onShow: () => requestModuleState('e621_event'),
+        onHide: () => flushPendingModuleEdit('e621_event'),
+        onVisibilityChange: () => updateModuleBtnState(),
+        // 머리줄의 [작게 보기] - 창은 폭을 바꾸고, 배치는 패널이 바꾼다.
+        onCompactChange: compact => { if (e621EventPanel) e621EventPanel.setCompact(compact); },
+      });
+    })
+    .catch(error => {
+      console.error('Failed to initialize E621 research window', error);
+    })
+  : Promise.resolve();
+// 패널은 창이 만들어진 뒤에 만든다 - 작게 보기에서 설명이 나가는 옆 창(e621Window.detail)을 받아야 한다.
+const e621EventPanelReady = Promise.all([import('./js/features/e621EventPanel.mjs?v=20261007-benchstar'), e621WindowReady])
+  .then(([{createE621EventPanel}]) => {
     e621EventPanel = createE621EventPanel({
       document,
       escHtml,
       setModuleParam,
-      bindTagAssist,
       showToast,
+      bindTagAssist,
+      // 검색칸의 자동완성은 E621 사전에서만 찾는다 - 답은 autocomplete_result(source: 'e621')로 온다.
+      requestSuggest: (query, requestId, limit) => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'autocomplete', query, source: 'e621', requestId, limit}));
+      },
+      moduleBody: e621UsesWindow ? e621Host : null,
+      floatDetail: e621Window ? e621Window.detail : null,
     });
+    if (e621Window) e621EventPanel.setCompact(e621Window.isCompact());
   })
   .catch(error => {
     console.error('Failed to initialize E621 event panel module', error);
   });
-const imageModulePanelsReady = import('./js/features/imageModulePanels.mjs?v=20260805-cra5')
+const imageModulePanelsReady = import('./js/features/imageModulePanels.mjs?v=20261125-v5pr2')
   .then(({createImageModulePanels}) => {
     imageModulePanels = createImageModulePanels({
       document,
@@ -2488,7 +3733,73 @@ const imageModulePanelsReady = import('./js/features/imageModulePanels.mjs?v=202
   .catch(error => {
     console.error('Failed to initialize image module panels', error);
   });
-const img2imgPanelReady = import('./js/features/img2imgPanel.mjs?v=20260830-clearneck')
+// 인페인트 프롬프트 스왑(사용자 지정 2026-11-03) - 칩 줄 + 설정 창. 상태는 img2img 모듈 상태를 그대로 읽는다.
+let inpaintPromptSwap = null;
+const inpaintPromptSwapReady = import('./js/features/inpaintPromptSwap.mjs?v=20261106-rv68b')
+  .then(({createInpaintPromptSwap}) => {
+    inpaintPromptSwap = createInpaintPromptSwap({
+      document, window, escHtml, showToast,
+      loadDraggablePanel: () => import('./js/features/draggablePanel.mjs?v=20260926-childalign')
+        .then(module => module.createDraggablePanel),
+      getSession: () => {
+        const state = moduleStateCache.get('img2img');
+        return state && state.active ? state : null;
+      },
+      getPresets: () => lastPromptEngineeringState?.preset_summaries || [],
+      // 스왑이 덮는 것은 메인 · 네거티브뿐이다 - 그 대기분만 꺼내고, 캐릭터 칸 대기분은 지금 보낸다.
+      takePendingEdit: () => {
+        const pending = pendingModuleEdit;
+        if (!pending || pending.moduleId !== 'img2img') return null;
+        if (pending.key !== 'main_prompt' && pending.key !== 'negative_prompt') {
+          flushPendingModuleEdit('img2img');
+          return null;
+        }
+        discardPendingModuleEdit('img2img');
+        // 버린 네거티브 편집은 '서버가 아직 안 돌려준 글' 표식도 함께 내린다 - 남겨 두면 스왑 결과가 와도
+        // 칸이 그 글을 지키느라 옛 글을 보여 주고, 생성은 새 서버 값으로 나간다(Codex 리뷰 11-06 M2).
+        // 대신 스왑이 끝날 때까지는 꺼낸 글을 칸이 지킨다(sessionNegHeld · NEW-3).
+        if (pending.key === 'negative_prompt') {
+          sessionNegSent = null;
+          sessionNegHeld = String(pending.value ?? '');
+        }
+        swapHeldEdit = {key: pending.key, typed: false};
+        return pending;
+      },
+      // 스왑이 끝났다(성공 · 실패 모두, 실패면 restorePendingEdit 뒤) - 지키던 표식을 내리고 지금 서버 값에 맞춘다.
+      releasePendingEdit: () => {
+        swapHeldEdit = null;
+        if (sessionNegHeld === null) return;
+        sessionNegHeld = null;
+        applyVirtualNegative(virtualCharacterSession());
+      },
+      restorePendingEdit: pending => {
+        if (!pending) return;
+        // 적용을 기다리는 사이 같은 칸을 **사용자가** 더 쳤으면 그 글이 지금의 의사다 - 꺼내 둔 옛 글로 덮지 않는다.
+        // ⚠️ 칸의 값으로 견주지 않는다 - 그사이 온 옛 상태로 팝업이 다시 그려지면 값만 바뀌고 친 것은 없다(R1).
+        if (swapHeldEdit?.typed) return;
+        const value = String(pending.value ?? '');
+        const popupField = document.getElementById(pending.key === 'main_prompt' ? 'img2imgMainPrompt' : 'img2imgNegativePrompt');
+        if (popupField && popupField.value !== value) popupField.value = value;
+        const sessionBox = pending.key === 'negative_prompt' ? document.getElementById('sessionNegEdit') : null;
+        if (sessionBox && sessionBox.value !== value) sessionBox.value = value;
+        if (pending.key === 'negative_prompt') {
+          sessionNegSent = String(pending.value ?? '');
+          sessionNegSentAt = Date.now();
+        }
+        sendPendingModuleEdit(pending);
+      },
+    });
+    // 최근 칩이 바뀌면 지금 떠 있는 두 자리를 다시 그린다.
+    inpaintPromptSwap.setOnRecentChange(() => {
+      inpaintPromptSwap.renderInto($('inpaintSwapRow'), virtualCharacterSession());
+      const state = moduleStateCache.get('img2img');
+      if (state && currentModuleId === 'img2img') img2imgPanel?.render?.(state);
+    });
+  })
+  .catch(error => {
+    console.error('Failed to initialize inpaint prompt swap', error);
+  });
+const img2imgPanelReady = import('./js/features/img2imgPanel.mjs?v=20261114-i2iclose')
   .then(({createImg2ImgPanel}) => {
     img2imgPanel = createImg2ImgPanel({
       document,
@@ -2502,12 +3813,13 @@ const img2imgPanelReady = import('./js/features/img2imgPanel.mjs?v=20260830-clea
       // V3 인페인트는 디노이징 미지원 → 강도 슬라이더 숨김(백엔드 img2img.strength 게이트와 동일 기준).
       hideInpaintStrength: () => naiModelBlocksReference(),
       isOpen: () => currentModuleId === 'img2img',
+      renderPromptSwap: state => inpaintPromptSwap?.rowHtml(state) || '',
     });
   })
   .catch(error => {
     console.error('Failed to initialize Img2Img panel', error);
   });
-const refinePanelReady = import('./js/features/refinePanel.mjs?v=20260530-refine-tab6')
+const refinePanelReady = import('./js/features/refinePanel.mjs?v=20261107-acsearch1')
   .then(({createRefinePanel}) => {
     refinePanelControl = createRefinePanel({
       document,
@@ -2518,6 +3830,7 @@ const refinePanelReady = import('./js/features/refinePanel.mjs?v=20260530-refine
       enterMode: refineEnterMode,
       exitMode: refineExitMode,
       bindTagAssist,
+      showToast,
     });
   })
   .catch(error => {
@@ -2539,7 +3852,7 @@ const tagSearchReady = import('./js/features/tagSearch.mjs?v=20260609-scrollfix1
   .catch(error => {
     console.error('Failed to initialize tag search module', error);
   });
-const mobileViewportReady = import('./js/features/mobileViewport.mjs?v=20260606-mobile-ui3')
+const mobileViewportReady = import('./js/features/mobileViewport.mjs?v=20261106-rv1')
   .then(({createMobileViewportController}) => {
     mobileViewportControl = createMobileViewportController({
       window,
@@ -2553,12 +3866,116 @@ const mobileViewportReady = import('./js/features/mobileViewport.mjs?v=20260606-
   .catch(error => {
     console.error('Failed to initialize mobile viewport module', error);
   });
-const searchPanelReady = import('./js/features/searchPanel.mjs?v=20260823-tagupd6')
+// Search | Tag Filter 리모컨 창. 검색 화면은 이제 공용 모듈 팝업(#modulePopupBody)이 아니라 이
+// 창의 위층(searchHost)에 그린다 - 요소는 여기서 **동기로** 만들어 두 모듈에 같은 것을 넘긴다.
+const searchHost = document.createElement('div');
+searchHost.className = 'search-host';
+// Custom Parquets 카드 그리드 - 검색 창 옆 동반 창에 붙는다(searchQuickWindow). 두 모듈에 같은 요소를 넘긴다.
+const parquetLibraryHost = document.createElement('div');
+let searchQuickWindow = null;
+// 이벤트 압축 창(사용자 지시 2026-10-23) - Tag Filter [⇊ 이벤트] 가 연다. 처음 열 때 만든다.
+let eventCompressWindow = null;
+function paintEventCompressButton(state) {
+  const button = document.getElementById('tagFilterEventCompressBtn');
+  if (button) button.classList.toggle('is-on', !!(state && state.enabled));
+}
+function openEventCompressWindow() {
+  import('./js/features/eventCompressWindow.mjs?v=20261025-evcsync3').then(({createEventCompressWindow}) => {
+    if (!eventCompressWindow) {
+      eventCompressWindow = createEventCompressWindow({
+        document, window, escHtml, showToast,
+        setPeOption: (key, checked) => setPromptEngineeringOption(key, checked),
+        toggleRating: r => toggleRating(r),
+        activeRatings: () => [...document.querySelectorAll('.tag-filter-rating-row .rating-btn.active')]
+          .map(button => button.dataset.r).filter(Boolean),
+        onStateChange: paintEventCompressButton,
+        // 처음 뜰 자리 = Search 창 오른쪽(사용자 지정 2026-10-23 - Search 창 안에는 자리가 없다).
+        anchorRect: () => document.getElementById('tagFilterEventCompressBtn')?.closest('.dragpanel')?.getBoundingClientRect() || null,
+        // 커밋 되돌리기 = Tag Filter [재적용] 그대로(사용자 지시 2026-10-23 - Quick Filter 의 재적용과 같게).
+        canReapply: () => !!document.getElementById('tagFilterReapplyBtn') && !document.getElementById('tagFilterReapplyBtn').hidden,
+        reapplyTagFilter: () => {
+          const button = document.getElementById('tagFilterReapplyBtn');
+          if (!button || button.hidden) return false;
+          button.click();
+          return true;
+        },
+        // [랜덤] [생성] 이 메인 Random · Generate 와 같은 파라미터를 싣게(해상도 · Rnd Res · Auto Res 포함).
+        generationParams: () => _collectCurrentParams(),
+        // [↑↑풀링] = 파켓 불러오기와 같은 WS 명령 - 답(search_state · loaded)이 Tag Filter 칩을 새 풀에 다시 건다.
+        poolToSearch: (commitToken) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+          ws.send(JSON.stringify({type: 'event_compress_pool', commit_token: commitToken || ''}));
+          return true;
+        },
+      });
+    }
+    eventCompressWindow.toggleOpen();
+  }).catch(error => showToast(`이벤트 압축 창을 열지 못했습니다: ${error.message || error}`, 'error'));
+}
+let temporarySearchPreview = null;
+let temporarySearchLoading = false;
+let temporarySearchWorkspace = 'normal';
+let temporarySearchState = null;
+async function openTemporarySearchPreview() {
+  if (temporarySearchLoading) return;
+  temporarySearchLoading = true;
+  try {
+    await Promise.all([searchPanelReady, quickFilterReady, refinePanelReady]);
+    if (!temporarySearchPreview) {
+      const {createTemporarySearchPreview} = await import('./js/features/temporarySearchPreview.mjs?v=20260926-temp-live2');
+      temporarySearchPreview = createTemporarySearchPreview({
+        document, showToast, getWs: () => ws,
+        getSource: () => searchQuickWindow,
+        getSearch: () => searchPanelControl,
+        getQuickFilter: () => quickFilter,
+        getRefine: () => refinePanelControl,
+      });
+      if (temporarySearchState) temporarySearchPreview.onState(temporarySearchState);
+    }
+    await temporarySearchPreview.toggle();
+  } catch (error) {
+    console.error('Failed to open temporary search preview', error);
+    temporarySearchPreview?.disconnected();
+    showToast('임시 검색 창을 열지 못했습니다.', 'error');
+  } finally { temporarySearchLoading = false; }
+}
+const searchQuickWindowReady = import('./js/features/searchQuickWindow.mjs?v=20261023-evc4')
+  .then(({createSearchQuickWindow}) => {
+    searchQuickWindow = createSearchQuickWindow({
+      document,
+      window,
+      searchHost,
+      libraryHost: parquetLibraryHost,
+      onLibraryVisibility: open => { if (searchPanelControl) searchPanelControl.syncLibraryButton(open); },
+      requestSearchState: () => requestModuleState('search'),
+      onVisibilityChange: () => updateModuleBtnState(),
+      // 심층 검색 = 이 창의 세 번째 층(사용자 결정 2026-09-25). 층이 보이면 준비하고, 창이 닫히면 함께 닫는다.
+      onLayerShown: layer => { if (layer === 'refine' && refinePanelControl) refinePanelControl.ensureOpen(); },
+      onWindowClose: () => { if (refinePanelControl && refinePanelControl.isOpen()) refinePanelControl.close(); },
+      onTemporarySearch: () => { void openTemporarySearchPreview(); },
+      confirmDialog: showConfirmDialog,
+      // [Filters (N)] 단추의 눌림 표시 = 저장된 필터 창이 열려 있다.
+      onPresetsVisibility: open => {
+        const button = document.getElementById('tagFilterPresetsBtn');
+        if (button) { button.classList.toggle('is-open', open); button.setAttribute('aria-pressed', open ? 'true' : 'false'); }
+      },
+      escHtml,
+    });
+  })
+  .catch(error => {
+    console.error('Failed to initialize search window module', error);
+  });
+const searchPanelReady = import('./js/features/searchPanel.mjs?v=20261107-acsearch1')
   .then(({createSearchPanel}) => {
     searchPanelControl = createSearchPanel({
       document,
-      moduleBody,
+      moduleBody: searchHost,
       searchCountEl,
+      isSearchVisible: () => Boolean(searchQuickWindow && searchQuickWindow.isOpen()),
+      libraryHost: parquetLibraryHost,
+      toggleLibrary: () => { if (searchQuickWindow) searchQuickWindow.toggleLibrary(); },
+      showLibrary: () => { if (searchQuickWindow) searchQuickWindow.showLibrary(); },
+      isLibraryOpen: () => Boolean(searchQuickWindow && searchQuickWindow.isLibraryOpen()),
       escHtml,
       getWs: () => ws,
       WebSocket,
@@ -2573,9 +3990,16 @@ const searchPanelReady = import('./js/features/searchPanel.mjs?v=20260823-tagupd
   .catch(error => {
     console.error('Failed to initialize search panel module', error);
   });
-const chunkPanelReady = import('./js/features/chunkPanel.mjs?v=20260831-autohide2')
+const chunkPanelReady = import('./js/features/chunkPanel.mjs?v=20260903-tochunkwin')
   .then(({createChunkPanel}) => {
     chunkPanelControl = createChunkPanel({
+      // 우클릭 [Add to Chunk] 를 **새 청크 창**으로 보낸다(2026-09-03) - 팝업을 또
+      // 만들지 않고 이미 있는 창을 쓴다. 이 줄이 옛 패널의 마지막 일감을 걷어 간다.
+      onAddToChunkWindow: async value => {
+        await wildcardChunkPopupReady;
+        if (!wildcardChunkPopup) { showToast('청크 창을 불러오지 못했습니다.', 'error'); return; }
+        void wildcardChunkPopup.addFromSelection(value);
+      },
       document,
       panel: chunkPanel,
       moduleBody,
@@ -2605,7 +4029,7 @@ const danbooruFeedbackReady = import('./js/features/danbooruFeedback.mjs?v=20260
   .catch(error => {
     console.error('Failed to initialize Danbooru feedback module', error);
   });
-const sequencePresetReady = import('./js/features/sequencePresetPanel.mjs?v=20260607-seqvibe6')
+const sequencePresetReady = import('./js/features/sequencePresetPanel.mjs?v=20261107-acsearch1')
   .then(({createSequencePresetPanel}) => {
     sequencePresetControl = createSequencePresetPanel({
       panel: $('sequencePresetPanel'),
@@ -2613,7 +4037,15 @@ const sequencePresetReady = import('./js/features/sequencePresetPanel.mjs?v=2026
       showToast,
       bindTagAssist,
       getApiMode: () => currentMode || modeSelect?.value || '',
+      // 항목을 고르면 메인 Generate 글자가 `#id Generate` 가 된다(사용자 2026-10-18).
+      onSelectionChange: () => updateGenerateButtonMode(),
+      beforeGenerate: () => settleInsetCharacterEdits(),
+      // [라지 (유료)] 를 고르면 Generate 칩 · 상단 알약이 유료를 말한다.
+      onSizeChange: () => { updateGenerateButtonMode(); updateAnlasPaidIndicator(); },
     });
+    // 패널이 늦게 떴으면 그 전에 온 런 상태(마지막 그룹)를 넘긴다 - '방금 생성' 칸.
+    const run = moduleStateCache.get('sequence_run');
+    if (run) sequencePresetControl.onRunState?.(run);
   })
   .catch(error => {
     console.error('Failed to initialize Sequence Preset panel', error);
@@ -2655,7 +4087,7 @@ function watchInpaintDockLift() {
   syncInpaintDockLift();
 }
 
-const inpaintCanvasReady = import('./js/features/inpaintCanvasPanel.mjs?v=20260831-assetbar')
+const inpaintCanvasReady = import('./js/features/inpaintCanvasPanel.mjs?v=20261105-ipm2')
   .then(({createInpaintCanvasPanel}) => {
     inpaintCanvasControl = createInpaintCanvasPanel({
       panel: $('inpaintCanvasPanel'),
@@ -2664,6 +4096,8 @@ const inpaintCanvasReady = import('./js/features/inpaintCanvasPanel.mjs?v=202608
       plane: $('inpaintCanvasPlane'),
       viewer: $('resultViewer'),
       escHtml, setModuleParam, showToast,
+      // 프롬프트 복원이 이미지를 고른 뒤 무엇을 되살릴지 묻는다(사용자 지정 2026-09-10).
+      showConfirmDialog,
       // V5 는 팝업을 안 여니 조작도 이쪽에 있어야 한다. 다만 **로직은 옮기지 않는다** -
       // 마스크 디코드/슬라이더 디바운스/생성 규약은 img2img 패널이 계속 SSOT 다.
       openMaskEditor: () => img2imgPanel?.openMaskEditor?.(),
@@ -2694,15 +4128,27 @@ const inpaintCanvasReady = import('./js/features/inpaintCanvasPanel.mjs?v=202608
       // 빠져 있었다 - 인페인트 도중 유료 해상도로 갈 길이 아예 없었다.
       getResolutionBands: () => naiResolutionBands,
       getFreePixels: () => naiFreeLimits.pixels,
+      // 우클릭 메뉴의 [이미지 붙여넣기] - 클립보드를 읽어 붙여넣기 훅(위 onPasteImageBlob)으로 보낸다.
+      onRequestPaste: () => {
+        if (resultImageInput) resultImageInput.pasteFromClipboard();
+        else showToast('Image input is not ready', 'error');
+      },
       // Result 패널은 사용자가 손잡이로 높이를 정한다. 캔버스가 열려 있는 동안만
       // 최소 높이를 보장하고, 닫히면 원래 높이로 돌려준다.
     });
     watchInpaintDockLift();
+    // ⚠️ 접속 전에 이 모듈을 기다리지 않는다. 새로고침 · 재접속 때 세션 상태가 먼저 오면 위 상태 처리가
+    //    `inpaintCanvasControl?.` 에서 조용히 넘어가, 세션은 잠금을 걸었는데 캔버스는 안 그려졌다
+    //    (Codex 조사 2026-11-14 F1). 받아 둔 상태를 한 번 더 넣는다.
+    const cachedImg2Img = moduleStateCache.get('img2img');
+    if (cachedImg2Img) inpaintCanvasControl.handleModuleState?.(cachedImg2Img);
   })
   .catch(error => {
     console.error('Failed to initialize inpaint canvas panel', error);
+    inpaintCanvasFailed = true;
+    refreshImg2ImgResumeDock();
   });
-const inpaintSequenceReady = import('./js/features/inpaintSequencePanel.mjs?v=20260825-isequence1')
+const inpaintSequenceReady = import('./js/features/inpaintSequencePanel.mjs?v=20261107-acsearch1')
   .then(({createInpaintSequencePanel}) => {
     inpaintSequenceControl = createInpaintSequencePanel({
       panel: $('inpaintSequencePanel'),
@@ -2715,7 +4161,7 @@ const inpaintSequenceReady = import('./js/features/inpaintSequencePanel.mjs?v=20
   .catch(error => {
     console.error('Failed to initialize I.Sequence panel', error);
   });
-const v5SceneReady = import('./js/features/v5ScenePanel.mjs?v=20260825-maint1')
+const v5SceneReady = import('./js/features/v5ScenePanel.mjs?v=20261102-aichoice')
   .then(({createV5ScenePanel}) => {
     v5SceneControl = createV5ScenePanel({
       panel: $('v5ScenePanel'),
@@ -2734,6 +4180,53 @@ const v5SceneReady = import('./js/features/v5ScenePanel.mjs?v=20260825-maint1')
   })
   .catch(error => {
     console.error('Failed to initialize V5 Scene panel', error);
+  });
+const snapshotReady = import('./js/features/snapshotPanel.mjs?v=20261005-snapreview3')
+  .then(({createSnapshotPanel}) => {
+    snapshotControl = createSnapshotPanel({
+      document,
+      escHtml,
+      showToast,
+      setModuleParam,
+      // ⚠️ `window.prompt` 은 **Electron 에서 동작하지 않는다** - 앱 자체 대화상자를 쓴다.
+      showPromptDialog,
+      showConfirmDialog,
+      // 저장 · 불러오기 직전에 밀린 편집을 먼저 보낸다 - 프리셋 전환과 같은 길목이다.
+      // ⚠️ 프리셋 쪽(프롬프트 · Prefix · 생성 설정)만 밀면 모자라다. 캐릭터 퀵 패널 · 조건부 규칙도 0.5초 묵혀
+      //    보내는데(대기 자리 하나 - `pendingModuleEdit`), 그 안에 [저장] 을 누르면 옛 값이 담겼다
+      //    (Codex 리뷰 2026-10-05). 어느 모듈의 것이든 먼저 내보낸다.
+      flushEdits: () => {
+        flushPendingModuleEdit();
+        flushPromptPresetSaveState();
+      },
+      onSaveAbandoned: request => snapshotSaveControl?.saveAbandoned(request),
+    });
+    const cached = moduleStateCache.get('snapshot');
+    if (cached) snapshotControl.render(cached);
+  })
+  .catch(error => {
+    console.error('Failed to initialize Snapshot panel', error);
+  });
+// 스냅샷 저장 창(결과 그림 우클릭 > [NAI] 스냅샷 저장). 저장은 Snapshot 창의 입구를 빌린다 -
+// 밀린 편집 flush 와 '같은 이름이 있다' 되묻기의 재전송이 거기 들어 있다.
+const snapshotSaveReady = snapshotReady
+  .then(() => import('./js/features/snapshotSaveWindow.mjs?v=20261005-snapreview3'))
+  .then(({createSnapshotSaveWindow}) => {
+    snapshotSaveControl = createSnapshotSaveWindow({
+      document,
+      window,
+      escHtml,
+      showToast,
+      setModuleParam,
+      showPromptDialog,
+      showConfirmDialog,
+      saveSnapshot: (request, options) => snapshotControl?.save(request, options),
+    });
+    const cached = moduleStateCache.get('snapshot');
+    if (cached) snapshotSaveControl.render(cached);
+  })
+  .catch(error => {
+    console.error('Failed to initialize Snapshot save window', error);
   });
 const resolutionManagerReady = import('./js/features/resolutionManagerPanel.mjs?v=20260829-mark0')
   .then(({createResolutionManagerPanel}) => {
@@ -2829,7 +4322,12 @@ function _collectCurrentParams() {
   //    주장하지 말고 미고정과 같은 값을 보낸다. 한 장 나오면 그 시드를 잡아
   //    (`captureSeedLockDispatch`) 다음 장부터 실제로 물린다.
   const seedBoxValue = seedFixed ? parseNumber(paramEls.seed.value) : null;
-  if (seedFixed && seedBoxValue !== null && seedBoxValue >= 0) {
+  const seedBoxText = String(paramEls.seed.value ?? '').trim();
+  if (seedFixed && isUnsafeSeedText(seedBoxText)) {
+    // 2^53 을 넘는 시드는 **글자 그대로** 보낸다 — Number 는 끝자리를 바꾼다(ComfyUI 시드는 0~2^64-1).
+    // 관리형 ANIMA 는 이 문자열을 정확히 받는다(계약 §14.2). 다른 모드는 백엔드가 예전처럼 숫자로 바꾼다.
+    p.seed = seedBoxText;
+  } else if (seedFixed && seedBoxValue !== null && seedBoxValue >= 0) {
     p.seed = Math.trunc(seedBoxValue);
   } else {
     p.seed = mode === 'NAI' ? Math.floor(Math.random() * 10000000000) : -1;
@@ -3314,7 +4812,7 @@ function refreshHiresPresetSwapOptions(m) {
   const validValues = new Set(['']);
   for (const raw of presets) {
     const name = String(raw || '');
-    if (!name || name === '*randomized' || name === '(프리셋 없음)') continue;
+    if (!name || isRandomizedPresetName(name) || isSnapshotPresetName(name) || name === '(프리셋 없음)') continue;
     const s = summaryMap.get(name);
     if (s && String(s.api_mode || '').toUpperCase() !== 'WEBUI') continue;
     if (!s && Array.isArray(m?.preset_summaries)) continue;
@@ -3605,6 +5103,7 @@ function _applyHiresOverlayResponse(payload) {
 }
 
 function currentComfyUiSamplingMode() {
+  if (isAnimaManagedMode()) return 'anima';
   return $('flagAnima')?.classList.contains('on')
     ? 'anima'
     : ($('flagVpred')?.classList.contains('on') ? 'v_prediction' : 'eps');
@@ -3761,8 +5260,9 @@ const resultUnsavedActions = $('resultUnsavedActions');
 const resultUnsavedSaveBtn = $('resultUnsavedSaveBtn');
 const resultUnsavedDeleteBtn = $('resultUnsavedDeleteBtn');
 const naiDirectorBtn = $('naiDirectorBtn');
-// [Ollama Assist][Chat] 두 칸을 한 칸으로 합쳤다(사용자 지정) — 누르면 고른다.
-const ollamaBtn = $('ollamaBtn');
+// A 탭(결과 칸 왼쪽 가장자리, E 아래) — Ctrl+O 와 같은 창(앱 내장 모델). 누르면 열고, 열려 있으면 닫는다.
+// 도구 줄의 [Assist] 는 거뒀다(사용자 지정 2026-09-28).
+const assistTab = $('assistTab');
 const tagSearchBtn = $('tagSearchBtn');
 const memoBtn = $('memoBtn');
 const optBoxes = {
@@ -3773,8 +5273,38 @@ const optBoxes = {
   // Tag Filter 패널 안에 있지만 상태 통로는 다른 토글과 완전히 같다 - 여기 없으면
   // 서버가 보낸 값이 화면에 안 붙어 새로고침 때마다 꺼진 것처럼 보인다.
   stop_autogen_on_tag_exhaust: $('optStopAutogenOnExhaust'),
+  hide_event_map_button: $('optHideEventMapTab'),
+  hide_staging_button: $('optHideStagingTab'),
+  hide_assist_button: $('optHideAssistTab'),
+  show_comfyui_server_console: $('optShowComfyServerConsole'),
+  disable_tag_autocomplete: $('optDisableTagAutocomplete'),
+  disable_tag_autocomplete_remote: $('optDisableTagAutocompleteRemote'),
+  // Settings > 생성 - 로컬 생성(ComfyUI · WEBUI) 시간 초과를 Auto Gen 중에 다시 보낸다(처음 포함 3회까지).
+  local_timeout_retry_in_auto_gen: $('optLocalTimeoutRetry'),
 };
+// 하단 옵션 줄의 톱니 > 확장 기능. 체크 줄을 **옵션 통로에 그대로 물린다**(`optBoxes` 에 등록) - 켜고 끄기 ·
+// 서버 동기 · 다른 창과의 맞춤이 세 단추와 같은 길로 간다. 줄은 팝업이 만들어 돌려준다.
+let optionExtras = null;
+import('./js/features/optionExtras.mjs?v=20261010-optextras')
+  .then(({createOptionExtras}) => {
+    optionExtras = createOptionExtras({
+      document, window,
+      button: $('optExtrasBtn'),
+      // 줄이 붙기 전에 서버 값이 먼저 와 있을 수 있다 - 기억해 둔 값으로 맞춘다.
+      // ⚠️ 서버에 `sync` 를 다시 청하지 않는다. 그 답에는 옵션 말고도 모드 · 파라미터 전체가 실려 와서,
+      //    그사이 사용자가 고친 Steps · Seed 나 방금 감지한 해상도를 덮는다(Codex 리뷰 2026-10-10).
+      registerOption: (key, control) => {
+        optBoxes[key] = control;
+        if (key in lastOptionValues) applyOptionState(key, lastOptionValues[key]);
+      },
+      toggleOption: key => toggleOptionButton(key),
+      isChecked: key => getOptionChecked(key),
+    });
+  })
+  .catch(error => console.error('Failed to initialize option extras', error));
 const pendingOptionValues = Object.create(null);
+// 서버가 마지막으로 알려 준 옵션 값. control 이 **나중에** 붙는 옵션(확장 기능 팝업의 줄)이 이것으로 제 모습을 맞춘다.
+const lastOptionValues = Object.create(null);
 let translatorPopupRequestId = '';
 let translatorPopupRequestText = '';
 let translatorPopupTimer = null;
@@ -3858,11 +5388,14 @@ function handleWsBlob(data) {
   if (characterViewerControl && typeof characterViewerControl.handleResultBlob === 'function') {
     characterViewerControl.handleResultBlob(data);
   }
+  // 레퍼런스 인셋 창의 그릴 곳에도 얹는다(사용자 결정 2026-10-18) - 인셋이 켜져 있을 때 온 결과만 쥔다.
+  referenceInsetWindow?.showResult?.(data);
   preview.src = url;
   preview.dataset.source = 'current';
   preview.dataset.path = '';
   preview.classList.add('show');
   emptyMsg.style.display = 'none';
+  noteResultDisplayChanged();
   scheduleResultUnsavedActionRefresh(180);
   const pendingPresetRequestId = String(presetGenerationPending?.requestId || '');
   const imagePresetRequestId = String(
@@ -3964,7 +5497,9 @@ async function loadPromptHighlightIndex() {
       const response = await fetch('/api/prompt-highlight-index', {cache: 'no-store'});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const index = await response.json();
+      promptHighlightIndexData = index;
       promptHighlighter.setTagClassificationIndex(index);
+      extraPromptHighlighters.forEach(extra => extra.setTagClassificationIndex(index));
       if (index?.stats) console.info('Prompt highlight index loaded', index.stats);
     } catch (error) {
       promptHighlightIndexPromise = null;
@@ -3992,8 +5527,58 @@ function onLazyIndicesReady() {
   schedulePromptHighlightIndexLoad();
 }
 
+// 첫 상태 베일(index.html #stateVeil) - 처음 한 번만. 재연결 때 다시 덮지 않는다.
+// 걷는 때 = 첫 상태(init_complete) + 저장된 검색 풀 · 퀵 필터(첫 search_state) + 자동완성 색인(/api/startup-status).
+// 사용자 제보(2026-10-22): 프롬프트만 오면 걷었더니 그 뒤 검색 풀 · 퀵 필터 · 자동완성 준비가 한참 시스템을 잡았다.
+// 검색 풀 소식이 안 오면(검색한 적 없음) 10초 뒤 그 조건은 놓는다. 무엇이 안 돼도 90초 안전망.
+const _veil = {initDone: false, searchDone: false, serverReady: false, polling: false};
+function _veilText(text) {
+  const el = document.getElementById('stateVeilText');
+  if (el && el.textContent !== text) el.textContent = text;
+}
+function _veilStep() {
+  if (!document.getElementById('stateVeil')) return;
+  if (!_veil.initDone) { _veilText('이전 작업 상태를 불러오는 중…'); return; }
+  if (!_veil.searchDone) { _veilText('검색 풀 · 퀵 필터를 적용하는 중…'); return; }
+  if (!_veil.serverReady) { _veilText('자동완성 색인을 준비하는 중…'); return; }
+  liftStateVeil();
+}
+async function _pollStartupStatus() {
+  if (_veil.polling) return;
+  _veil.polling = true;
+  while (!_veil.serverReady && document.getElementById('stateVeil')) {
+    try {
+      const res = await fetch('/api/startup-status', {cache: 'no-store'});
+      if (res.ok && (await res.json()).ready) _veil.serverReady = true;
+    } catch (_) { /* 서버가 아직이면 다음 차례 */ }
+    _veilStep();
+    if (!_veil.serverReady) await new Promise(r => setTimeout(r, 700));
+  }
+  _veil.polling = false;
+}
+function veilInitComplete() {
+  if (_veil.initDone) return;
+  _veil.initDone = true;
+  setTimeout(() => { _veil.searchDone = true; _veilStep(); }, 10000);
+  _veilStep();
+  void _pollStartupStatus();
+}
+function veilSearchState() {
+  if (_veil.searchDone) return;
+  _veil.searchDone = true;
+  _veilStep();
+}
+function liftStateVeil() {
+  const veil = document.getElementById('stateVeil');
+  if (!veil || veil.classList.contains('lifted')) return;
+  veil.classList.add('lifted');
+  setTimeout(() => veil.remove(), 400);
+}
+setTimeout(liftStateVeil, 90000);
+
 function onInitComplete() {
   _initDone = true;
+  veilInitComplete();
   // 캐시 리플레이 도착 — 아직 사용 가능 단계 아님.
   // lazy 인덱스 warmup 완료 broadcast 가 와야 finalize.
   resetBootIndicatorState();
@@ -4004,6 +5589,14 @@ function onInitComplete() {
   if (currentModuleId && !isModuleStateGuarded(currentModuleId)) {
     requestModuleState(currentModuleId);
   }
+  // 떠 있는 창(조건부)은 currentModuleId 가 아니다 - 열려 있으면 따로 다시 받는다.
+  // 없으면 연결 전·재연결 중에 연 창이 영영 빈 채로 남는다.
+  if (conditionalPromptWindow && conditionalPromptWindow.isOpen()) requestModuleState('conditional_prompt');
+  if (e621Window && e621Window.isOpen()) requestModuleState('e621_event');
+  if (promptEngineeringWindow && promptEngineeringWindow.isOpen()) requestModuleState('prompt_engineering');
+  if (autoSavePanel?.isWindowOpen?.()) requestModuleState('auto_save');
+  if (saveDirectoryPanel?.isWindowOpen?.()) requestModuleState('save_directory');
+  window.wireFlow?.reload?.();
   // 재시작/재연결 시 NAI 전용 도구(character/charref/vibe) 배지·Activated 요약 하이드레이션:
   // 모듈을 열지 않아도 복원된 활성 상태가 배지에 즉시 반영되도록 접속 직후 module_state 요청.
   for (const naiToolId of ['character', 'character_reference', 'vibe_transfer']) {
@@ -4014,6 +5607,10 @@ function onInitComplete() {
   if (currentModuleId !== 'wildcard') requestModuleState('wildcard');
   // Extensions 퀵 버튼(Tools/Fn)은 탭을 열지 않아도 부팅 직후 나타나야 한다.
   requestModuleState('extensions');
+  // 메인 [Quick](즐겨찾기 PE)도 PE 창을 안 열어도 떠야 한다 - 목록이 PE 상태에 실려 온다(사용자 지시 2026-10-23).
+  if (currentModuleId !== 'prompt_engineering' && !(promptEngineeringWindow && promptEngineeringWindow.isOpen())) {
+    requestModuleState('prompt_engineering');
+  }
   // 다중 계정 명부. 패널 생성 시점에는 소켓이 아직 안 열려 있을 수 있어(모듈은
   // 비동기 import 라) 여기서 한 번 더 청한다 - 안 그러면 설정 화면의 계정 목록이
   // '불러오는 중' 에서 영영 안 벗어난다.
@@ -4022,12 +5619,35 @@ function onInitComplete() {
   scheduleInitialStateRefresh();
   const cachedPe = moduleStateCache.get('prompt_engineering');
   if (cachedPe) refreshHiresPresetSwapOptions(cachedPe);
+  // 첫 동기 상태 요청들 뒤에서만 무거운 색인 예열을 허용한다. 재연결 때 다시 보내도 무해하다.
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'startup_ui_batch_end'}));
 }
 
 function afterWsJsonMessage(m) {
+  if (m.type === 'event_map_random_link') { window.eventMap?.receiveRandomLink?.(m); window.eventStaging?.paint?.(); }
+  if (m.type === 'event_map_staging') window.eventStaging?.receiveCount?.(m);
+  if (m.type === 'event_map_staging_presets') window.eventStaging?.receivePresets?.();
+  if (m.type === 'event_map_draft') window.draftMode?.receive?.(m);
+  if (m.type === 'wireflow_state') window.wireFlow?.reload?.();
   // Update search count from prompt_generated
   if (m.type === 'prompt_generated' && 'remaining' in m) {
     if (searchPanelControl) searchPanelControl.updatePromptGeneratedCount(m);
+  }
+  // Random 이 굴린 캐릭터 · 조건부 override 는 캐릭터 상태로 오지 않는다 - [적용 상태] · 토큰 칸을 위해 새로 청한다.
+  if (m.type === 'prompt_generated') scheduleCharacterStateRefresh();
+  // [메인 랜덤 버튼 연결] + [생성 버튼 → 랜덤 아티스트] - 서버가 뽑은 작가로 아티스트 창의 격자를 넘겨 고른다.
+  if (m.type === 'prompt_generated' && m.random_artist) void artistThumbControl?.focusRandomArtist?.(m.random_artist);
+  if (m.type === 'prompt_generated') artistThumbControl?.refreshLinkSources?.();
+  // 랜덤 도구가 바뀌었다(작가 패널 [고정] · [숨김] · 다른 탭의 토글) - 패널과 아티스트 창이 같은 값을 보게 한다.
+  if (m.type === 'artist_random_tools') {
+    artistLinkPanel?.receiveTools(m.tools);
+    artistThumbControl?.receiveRandomTools?.(m.tools);
+  }
+  // 삽입 그룹 판 - 어느 탭의 조작이든 같은 목록을 본다.
+  if (m.type === 'artist_insert_tracker') artistInsertTray?.receive(m.tracker);
+  // [이번 세션 중복 스킵] 으로 뽑을 작가가 바닥났다 - 뽑을 때마다 빨간 알림(사용자 지정 2026-11-04 · 서버는 중복 허용으로 뽑았다).
+  if (m.type === 'artist_pool_exhausted') {
+    showToast('아티스트 풀 소진됨 - 이번 세션에 다 뽑아서 중복을 허용해 뽑았습니다', 'error');
   }
 }
 
@@ -4064,9 +5684,13 @@ function applyDispatchedResolutionDisplay(m) {
 }
 
 function onGenerationDispatched(m) {
+  // 고른 모델을 서버가 몰라 요청을 못 만들었다 - 생성 버튼은 러너까지 안 가고 **여기서** 막힌다.
+  // 문장은 바로 뒤 `toast` 가 알리니, 여기서는 고칠 자리로 데려가는 일만 한다(`generation_error` 와 같은 일).
+  if (m && m.ok === false && m.model_unknown) { guideModelReselect(); return; }
   // 실제 디스패치된 시드를 Params 패널 시드 박스에 반영한다 — Seed Fix OFF면 서버가
   // 요청마다 시드를 재추첨하므로(534fa55) 박스의 직전 값과 어긋난다. 구체 시드(>=0)일
-  // 때만 갱신한다(WEBUI/COMFYUI의 -1은 백엔드 랜덤 위임이라 실행 시드를 아직 모름).
+  // 때만 갱신한다(WEBUI/COMFYUI의 -1은 백엔드 랜덤 위임이라 실행 시드를 아직 모름 -
+  // WEBUI 는 결과가 나올 때 `updateMeta` 가 `executed_seed_sync` 로 채운다).
   // 사용자가 시드 박스를 편집 중이거나 COMFYUI Free 잠금 표시 중에는 건드리지 않는다.
   if (!m || m.ok !== true) return;
   // 방금 **실제로 나간** 해상도를 콤보에 비춰 준다. Rnd Res 는 매 생성마다 새로 뽑는데
@@ -4076,8 +5700,18 @@ function onGenerationDispatched(m) {
   // ⚠️ 시드 판정(`seed >= 0`)보다 **앞**이다. WEBUI/COMFYUI 는 백엔드가 시드를 굴려
   //    `-1` 로 오지만 해상도는 알고 있다 - 뒤에 두면 그 두 모드에서 영영 안 비친다.
   applyDispatchedResolutionDisplay(m);
-  const seed = Number(m.params?.seed);
+  applyExecutedSeed(m, Number(m.params?.seed));
+}
+
+/** 실제로 쓰인 시드를 시드 박스 · 좌하단 알약 · 고정 값에 반영한다.
+ *  NAI 는 디스패치 때 시드를 알아 `onGenerationDispatched` 가 부르고,
+ *  WEBUI 는 결과가 나와서야 알아(디스패치 땐 -1) `updateMeta` 가 `executed_seed_sync` 로 부른다.
+ *  `m.params` 에는 seed / width / height / interactive_mode_request 만 있으면 된다. */
+function applyExecutedSeed(m, seed) {
   if (!Number.isFinite(seed) || seed < 0) return;
+  // 2^53 을 넘는 시드는 JSON 에서 이미 끝자리가 바뀌어 왔다 — 되돌려 쓰면 사용자가 친 시드를 망친다.
+  // 이 경우 시드 박스(사용자가 친 그대로)를 믿고 아무것도 덮지 않는다.
+  if (!Number.isSafeInteger(Math.trunc(seed))) return;
   // **Interactive 캡처를 먼저 한다.** 아래 두 가드는 '시드 박스를 건드리지
   // 않는다' 는 뜻이지 '이 생성을 없던 일로 한다' 는 뜻이 아니다. 뒤에 두었더니
   // 시드 입력란에 포커스를 둔 채 Ctrl+Enter 로 생성하면 잠금이 그 생성을 놓쳤다
@@ -4213,17 +5847,37 @@ const wsMessageHandlers = {
   // 인증 오류·크레딧 부족 같은 실패에서 같은 요청을 딜레이마다 무한 재시도한다
   // (Codex 리뷰 2026-08-08).
   status: m => {
-    if (!m.is_generating) lastGenerationOk = (String(m.message || '') === 'completed');
+    // ⚠️ **생성 중에 온 `queued`·`blocked` 는 완료가 아니다.** 서버는 요청을 넣자마자
+    //    보낸 창에만 `{is_generating:false, message:'queued'}` 를 돌려준다(막혔으면
+    //    'blocked'). 생성 중에 더 넣으면 이것이 도는 장의 상태를 꺼 버려 타이머·진행바가
+    //    멈추고, "끝났다" 를 기다리는 루프(Interactive Auto Gen 등)가 다음 장을 예약한다.
+    //    러너가 먼저 다음 장의 true 를 보내고 이 false 가 뒤따라오는 순서 역전도 있다
+    //    (Fable 검토 2026-09-23). 쉬는 중에 온 queued 는 그대로 통과한다.
+    const msg = String(m.message || '');
+    if (!m.is_generating && generating && (msg === 'queued' || msg === 'blocked')) return;
+    if (!m.is_generating) lastGenerationOk = (msg === 'completed');
+    // 멈춘 장(Queue 패널 Stop)이 Find [생성] 이었다 - 결과도 generation_error 도 안 오므로 그 기다림만 여기서 푼다.
+    // 서버가 그 장의 id 를 실어 줄 때만(다른 장을 멈춘 것으로 대기 중인 Find [생성] 을 풀지 않는다).
+    if (!m.is_generating && msg === 'cancelled' && m.character_viewer_request_id) {
+      characterQuickPanel?.noteCharacterError?.({character_viewer_request_id: String(m.character_viewer_request_id)});
+    }
     // V5 Scene 연속 생성의 런 표. 완료가 **누구 것인지** 가르는 유일한 단서다 -
     // 이 알림은 모든 탭에 가므로, 표가 없으면 남의 완료로 자기 컷을 넘긴다.
     lastGenerationRunTag = String(m.v5_scene_run || '');
     // 서버가 "모든 계정의 무료 사용량이 0%" 라고 알려 준다. 프런트가 돌리는 루프는
     // 서버의 Auto Gen 스위치를 안 보므로, 이 신호가 없으면 계속 유료로 낸다(Codex BLOCK).
     lastGenerationQuotaStop = !!m.quota_exhausted;
+    lastGenerationHistoryStop = !!m.history_limit_stopped;
+    if (lastGenerationHistoryStop) {
+      cancelInteractiveAutoGen();
+      v5SceneControl?.stopRun?.();
+    }
     setGen(m.is_generating);
   },
   generation_error: m => {
     lastGenerationOk = false;
+    // Find [생성] 이 기다리던 것이 실패했을 수 있다 - 일반 실패는 요청 id 를 안 싣는다(퀵 패널이 다 푼다).
+    characterQuickPanel?.noteCharacterError?.({});
     cancelInteractiveAutoGen();
     // 연속 생성도 여기서 끊는다 - 실패를 딜레이마다 다시 보내면 크레딧이 탄다.
     // ⚠️ **내 런일 때만** 끊는다. 이 알림도 모든 탭에 가므로 표를 안 보면 남의
@@ -4232,6 +5886,14 @@ const wsMessageHandlers = {
     // ⚠️ 모델 미상은 바로 앞 `toast` 메시지가 이미 알렸다 - 여기서 또 띄우면 같은 말이
     //    두 번 쌓인다. 여기서는 **고칠 자리로 데려가는 일**만 한다.
     if (m && m.model_unknown) { guideModelReselect(); return; }
+    // ANIMA 엔진이 Visual C++ 재배포 패키지가 없어 켜지지 못했다(계약 §15.1) - 받는 단추가 있는 04 ANIMA 로 데려간다
+    // (엔진 오류 밑에 [설치 파일 받기]). 설치하기 전에는 몇 번을 다시 생성해도 같은 실패라 고칠 자리를 바로 연다.
+    if (m && /\bVCREDIST_MISSING\b/.test(String(m.message || ''))) {
+      showToast('Microsoft Visual C++ 재배포 패키지(x64)가 필요합니다 — API 설정 › 04 ANIMA 에서 받을 수 있습니다', 'error');
+      openApiPopup();
+      switchSetupTab('anima');
+      return;
+    }
     if (m && m.message) showToast(m.message, 'error', true);
   },
   prompt_generated: updatePromptOnly,
@@ -4256,18 +5918,28 @@ const wsMessageHandlers = {
     pendingResultEnhanceConfig = m;
     if (resultEnhance) resultEnhance.setConfig(m);
   },
-  queue_state: m => { if (queuePanel) queuePanel.handleState(m); },
+  queue_state: m => {
+    queuePending = Array.isArray(m?.items) ? m.items.length : 0;
+    if (queuePanel) queuePanel.handleState(m);
+    presetBenchControl?.handleQueueState?.(m);   // 큐 패널에서 지운 벤치 요청을 접는다
+    // 대기 수는 Generate 단추에 보인다. 생성 중에는 타이머가 100ms 마다 다시 그린다.
+    if (!generating) updateGenerateButtonMode();
+  },
   character_asset_generation_error: m => {
     if (characterAssetControl) characterAssetControl.handleGenerationError(m);
+    characterBuilderV5Control?.handleGenerationError?.(m);
   },
+  preset_bench_generation_error: m => { presetBenchControl?.handleGenerationError?.(m); },
   comfyui_workflow_state: onComfyUiWorkflowState,
   mode_result: onModeResult,
   api_status: updateApiStatus,
+  no_api_result: m => setupController?.onNoApiResult(m),
   verify_result: onVerifyResult,
   clear_api_result: onClearApiResult,
   setup_blocked: onSetupBlocked,
   probe_result: onProbeResult,
   anlas_update: onAnlasUpdate,
+  nai_preview_result: onNaiPreviewResult,
   nai_usage_update: onNaiUsageUpdate,
   nai_accounts: m => { if (naiAccountPanel) naiAccountPanel.onAccounts(m); },
   nai_account_result: m => { if (naiAccountPanel) naiAccountPanel.onAccountResult(m); },
@@ -4279,17 +5951,35 @@ const wsMessageHandlers = {
   search_progress: onSearchProgress,
   search_loading: onSearchLoading,
   bucket_dates: onBucketDates,
+  search_history: m => { if (searchPanelControl) searchPanelControl.onSearchHistory(m); },
+  temporary_search_state: m => {
+    temporarySearchState = m;
+    temporarySearchWorkspace = m.workspace_id || 'normal';
+    if (ws) {
+      ws._searchWorkspace = temporarySearchWorkspace;
+      ws._searchUploadToken = m.upload_token || '';
+    }
+    quickFilter?.setTemporaryMode(!!m.active);
+    if (temporarySearchPreview) temporarySearchPreview.onState(m);
+    else if (m.active || m.pending) searchQuickWindow?.setTemporaryBusy(true, '다른 창에서 임시 검색 중');
+    else searchQuickWindow?.setTemporaryBusy(false);
+  },
+  search_export_preview: m => { if (searchPanelControl) searchPanelControl.onExportPreview(m); },
   depth_state: onDepthState,
   depth_sample: onDepthSample,
   tag_search_result: onTagSearchResult,
   // 사전 카드(tagAssist)와 Interactive 칩 툴팁이 같은 응답을 나눠 쓴다.
-  tag_lookup_result: m => { onTagLookupResult(m); interactivePanel?.onTagInfo?.(m); },
-  autocomplete_result: onAutocompleteResult,
+  // pending = 태그 사전을 아직 읽는 중이라는 답(첫 기동) - 카드는 tagAssist 가 다시 묻는다, 다른 소비자에겐 안 준다.
+  tag_lookup_result: m => { onTagLookupResult(m); if (!m.pending) interactivePanel?.onTagInfo?.(m); },
+  // source: 'e621' = E621 연구모듈의 검색칸이 청한 답 - 메인 자동완성 창과 섞지 않는다.
+  autocomplete_result: m => (m && m.source === 'e621' ? (e621EventPanel && e621EventPanel.onSuggest(m)) : onAutocompleteResult(m)),
   translation_result: onTranslationResult,
   tag_filter_result: onTagFilterResult,
-  tag_filter_assigned: onTagFilterAssigned,
+  // 할당이 바뀌면(재적용 · 커밋 · 새 칩) 열린 이벤트 압축 창도 다시 묻는다.
+  tag_filter_assigned: m => { onTagFilterAssigned(m); eventCompressWindow?.refresh(); },
   tag_filter_stale: onTagFilterStale,
   tag_filter_update: onTagFilterUpdate,
+  event_compress_state: m => { if (eventCompressWindow) eventCompressWindow.onState(m); else paintEventCompressButton(m); },
   tag_filter_ac_result: onTagFilterAcResult,
   event_corpus_status_result: m => eventCorpusHandlers?.onStatus(m),
   event_corpus_query_result: m => eventCorpusHandlers?.onQuery(m),
@@ -4328,6 +6018,7 @@ const wsMessageHandlers = {
     if (sm === 'eps' || sm === 'v_prediction' || sm === 'anima') setSamplingMode(sm);
   },
   character_viewer_error: m => {
+    characterQuickPanel?.noteCharacterError?.(m);
     if (characterViewerControl && typeof characterViewerControl.handleGenerationError === 'function') {
       characterViewerControl.handleGenerationError(m);
     } else {
@@ -4356,12 +6047,38 @@ const remoteWsClientReady = import('./js/core/remoteWsClient.mjs?v=20260829-mark
       location,
       WebSocket,
       BlobClass: Blob,
-      handlers: wsMessageHandlers,
+      handlers: new Proxy(wsMessageHandlers, {get: (target, type) => {
+        const handler = target[type];
+        if (!handler) return handler;
+        return message => {
+          const scoped = /^(search_|tag_filter_|depth_|bucket_dates$|filter_reset$|rating_update$)/.test(String(type));
+          if (scoped && message._search_workspace && message._search_workspace !== temporarySearchWorkspace) return;
+          handler(message);
+        };
+      }}),
       onBlob: handleWsBlob,
       afterJson: afterWsJsonMessage,
       onMessageError: onWsMessageError,
-      onSocketChange: socket => { ws = socket; },
+      onSocketChange: socket => {
+        ws = socket;
+        if (!socket) return;
+        socket._searchWorkspace = temporarySearchWorkspace;
+        const send = socket.send.bind(socket);
+        socket.send = data => {
+          if (typeof data === 'string' && data.startsWith('{')) {
+            const payload = JSON.parse(data);
+            if (temporarySearchPreview?.isRestoring()) return;
+            payload._search_workspace = temporarySearchWorkspace;
+            data = JSON.stringify(payload);
+          }
+          return send(data);
+        };
+      },
       onOpen: socket => {
+        void window.eventMap?.refreshRandomLink?.();
+        // 스테이징도 다시 받는다 - 서버가 늦게 떴거나 다시 켜졌으면 첫 조회가 실패해 S 단추 · 배지가 비어 있다(재실행 점검 2026-10-15).
+        void window.eventStaging?.reconnected?.();
+        void window.draftMode?.reload?.();
         _initDone = false;
         setBootIndicator('Loading state…', 60, false);
         if (setupController) setupController.resetInitialProbe();
@@ -4373,6 +6090,9 @@ const remoteWsClientReady = import('./js/core/remoteWsClient.mjs?v=20260829-mark
         // probe 는 api_status 첫 수신 시점에 1회 실행 (updateApiStatus 내부에서 트리거).
       },
       onClose: () => {
+        temporarySearchPreview?.disconnected();
+        temporarySearchWorkspace = 'normal';
+        temporarySearchState = null;
         if (initialStateRefreshTimer) {
           clearTimeout(initialStateRefreshTimer);
           initialStateRefreshTimer = null;
@@ -4399,9 +6119,11 @@ const remoteWsClientReady = import('./js/core/remoteWsClient.mjs?v=20260829-mark
         // 영원히 deferral 되고, 늦게 도착한 random 브로드캐스트도 stale id 로 거부된다. 버튼도 재활성화.
         awaitingMyRandom = false;
         pendingRandomRequestId = '';
+        settleRandomWaiter(false);      // 끊긴 Random 을 기다리던 쪽([랜덤+생성])도 놓아 준다
+        try { window.draftMode?.disarmPeek?.(); } catch (_) {}
         if (window._randomTimeout) { clearTimeout(window._randomTimeout); window._randomTimeout = null; }
         if (typeof btnRnd !== 'undefined' && btnRnd) btnRnd.disabled = false;
-        if (typeof stopRndTimer === 'function') stopRndTimer();  // Ollama boost 경과시간 라벨 복원(Codex INFO)
+        if (typeof stopRndTimer === 'function') stopRndTimer();  // Auto Boost 경과시간 라벨 복원(Codex INFO)
       },
     });
   })
@@ -4428,15 +6150,24 @@ function updateMeta(m) {
   // Don't overwrite prompt/negative — preserves user's comments (#) and line breaks
   latestImageMeta = m && typeof m === 'object' ? m : null;
   updateMetaChips(m);
+  // WEBUI 는 Seed Fix OFF 일 때 시드를 WebUI 가 굴려서, 실제 시드를 결과가 나와서야 안다.
+  // 서버가 그런 새 결과에만 `executed_seed_sync` 를 실어 준다(headless_result_service).
+  if (m?.executed_seed_sync) {
+    applyExecutedSeed({params: m.executed_seed_sync}, Number(m.executed_seed_sync.seed));
+  }
   if (artistThumbControl && typeof artistThumbControl.handleResultMeta === 'function') {
     artistThumbControl.handleResultMeta(m);
   }
   if (characterViewerControl && typeof characterViewerControl.handleResultMeta === 'function') {
     characterViewerControl.handleResultMeta(m);
   }
+  // Find 의 [생성] 이 기다리는 결과 - 썸네일이 저장됐으면 그 줄을 새로 그린다.
+  characterQuickPanel?.noteCharacterResult?.(m);
   if (characterAssetControl && typeof characterAssetControl.handleResultMeta === 'function') {
     characterAssetControl.handleResultMeta(m);
   }
+  characterBuilderV5Control?.handleResultMeta?.(m);
+  presetBenchControl?.handleResultMeta?.(m);
   if (resultEnhance) {
     resultEnhanceAssetRequestId += 1;
     resultEnhance.setCurrentMeta({
@@ -4509,8 +6240,39 @@ async function updateResultEnhanceForSavedPath(relPath = '') {
 }
 
 function onResultHistorySelectionChanged(relPath = '') {
+  noteResultDisplayChanged();
   updateResultEnhanceForSavedPath(relPath);
   scheduleResultUnsavedActionRefresh();
+  void syncSequenceFromHistory(relPath);
+}
+
+// 히스토리에서 고른 그림이 Sequence 로 만든 것이면 그 이야기를 Sequence 아래 칸에 띄우고 고른다(사용자 2026-10-18).
+// 히스토리 항목(`__history_item__/<id>`)만 - 그 항목이 생성 요청의 `sequence_preset_group_id` 를 갖고 있다(이번 서버 세션만).
+// 번호는 항목마다 한 번만 묻는다. 빨리 넘기면 마지막에 고른 그림만 반영한다.
+const sequenceGroupByHistoryId = new Map();
+let sequenceHistoryToken = 0;
+async function syncSequenceFromHistory(relPath) {
+  const match = /^__history_item__\/([^/]+)/.exec(String(relPath || '').replace(/\\/g, '/'));
+  const token = ++sequenceHistoryToken;
+  // 앞 그림의 칸을 아직 채우는 중이면 무른다 - 일반 · 디스크 그림을 골랐는데 앞 그림의 이야기가 뒤늦게 뜨지 않게(Codex 재리뷰).
+  sequencePresetControl?.cancelHistoryFill?.();
+  const selectStamp = sequencePresetControl?.selectionStamp?.();
+  if (!match) return;
+  const historyId = match[1];
+  let gid = sequenceGroupByHistoryId.get(historyId);
+  if (gid === undefined) {
+    try {
+      const response = await fetch(`/api/history/meta/${encodeURIComponent(historyId)}`);
+      if (!response.ok) return;
+      const meta = await response.json();
+      gid = Number(meta?.sequence_group_id) || 0;
+    } catch (_) {
+      return;
+    }
+    sequenceGroupByHistoryId.set(historyId, gid);
+  }
+  if (token !== sequenceHistoryToken || !gid) return;
+  sequencePresetControl?.showFromHistory?.(gid, selectStamp);
 }
 
 function activeResultAssetUrl() {
@@ -4539,8 +6301,94 @@ function setResultUnsavedActionBusy(busy) {
   if (resultUnsavedDeleteBtn) resultUnsavedDeleteBtn.disabled = resultUnsavedActionBusy;
 }
 
+// ── 결과 화면 작가 패널의 '다음' 작가(사용자 지정 2026-11-14) ───────────────────────────────────────
+//  사람이 누른 Random 이 붙인 작가를 그림이 나오기 전부터 패널에 보인다 - 보이는 그림이 실제로 바뀌면(새 결과 · 다른 히스토리
+//  그림) 끝난다. **Auto Gen 은 예전대로**(보이는 그림의 작가만): 다음 컷을 미리 만들어 글과 그림이 엇갈린다(사용자 지정).
+function setPendingLinkArtist(linked) {
+  if (!artistLinkPanel) {
+    artistLinkPendingEarly = linked || null;
+    return;
+  }
+  artistLinkPanel.setPending(linked || null);
+}
+
+function noteResultDisplayChanged() {
+  artistLinkPendingEarly = null;
+  artistLinkPanel?.noteDisplayChanged?.();
+}
+
+/** 프롬프트 칸에 서버 글이 실제로 들어갔다(`updatePromptOnly`) - 출처를 보고 '다음' 작가를 세우거나 내린다. */
+function notePromptLinkArtist(source, message) {
+  if (source === 'random' || source === 'bootstrap_random') {
+    // Auto Gen 이 켜져 있으면 이 Random 뒤로 컷이 이어진다 - 예전 사양(보이는 그림의 작가)대로 둔다.
+    setPendingLinkArtist(getOptionChecked('auto_generate') ? null : (message?.linked_artist || null));
+    return;
+  }
+  if (source === 'auto_generate' || source === 'storyteller' || source === 'automation') {
+    setPendingLinkArtist(null);
+    return;
+  }
+  checkPendingLinkArtist();
+}
+
+/** 글이 바뀌었다(손 편집 · 남이 꽂은 글 · 다른 탭) - 그 작가가 글에서 사라졌으면 '다음' 작가를 내린다. */
+function checkPendingLinkArtist() {
+  artistLinkPanel?.checkPrompt?.(promptEdit ? promptEdit.value : '');
+}
+
+/** 작가 태그 껍질 둘(서버 `reweight_artist` 의 wrap · one) - 모드의 서식 함수에 물어 만든다. */
+function artistReweightShells(weight) {
+  const slot = '\uE000';
+  // Anima 의 `@` 는 몸통의 몫이다(원래 글에 이미 있다) - 껍질에서 뗀다.
+  const wrap = artistToolToken(slot, weight, false).replace('@' + slot, slot);
+  // 가중치 1 을 드러내 적어야 할 때(바깥 껍질 안 · 이웃과 붙은 자리)의 껍질 - 모드의 문법으로(Codex 리뷰 2차 #1).
+  // 껍질 모양은 같은 서식 함수에 물어 고른다(SD 계열은 `(x:w)` 꼴이다).
+  const one = artistToolToken(slot, 0.5, false).replace('@' + slot, slot).startsWith('(') ? `(${slot}:1)` : `1::${slot} ::`;
+  return {wrap, one};
+}
+
+/** '다음' 작가의 [× 가중치] - 지금 프롬프트에서 그 작가의 가중치만 바꾼다(서버가 글과 그 Random 의 기록을 함께 고치고 모든 탭에
+ *  알린다 · 생성은 없다). 돌려주는 것 = 안내 글(못 고쳤을 때) · 고쳤거나 할 일이 없으면 ''. */
+async function pendingLinkArtistReweight({artist, weight, isCurrent} = {}) {
+  const name = String(artist || '').trim();
+  if (!name || !promptEdit) return '';
+  if (window.draftMode?.isActive?.()) return 'Draft 중에는 프롬프트 칸을 고치지 않습니다 - 랜덤 가중치만 바꿨습니다';
+  if (inpaintOwnsPromptBox() || (interactivePanel?.isActive?.() && promptBeforeInteractive !== null)) {
+    return '프롬프트 칸을 다른 창이 쓰는 중이라 랜덤 가중치만 바꿨습니다';
+  }
+  const seen = promptEdit.value;
+  let data = null;
+  try {
+    const response = await fetch('/api/artist-thumb/link-pending-weight', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({artist: name, weight, seen, ...artistReweightShells(weight)}),
+    });
+    data = await response.json().catch(() => null);
+    if (!response.ok || !data?.ok) {
+      const code = String(data?.error || `HTTP ${response.status}`);
+      if (code === 'gone') return '';                  // 그사이 다른 Random 이 왔다 - 그 글의 일이 아니다
+      if (code === 'edited') return '그사이 프롬프트가 바뀌어 칸은 고치지 않았습니다 - 랜덤 가중치만 바꿨습니다';
+      if (code === 'draft') return 'Draft 중에는 프롬프트 칸을 고치지 않습니다 - 랜덤 가중치만 바꿨습니다';
+      if (code === 'in_group') return '괄호 묶음 (a, b:1.2) 안에 든 작가라 칸의 가중치는 바꾸지 못했습니다';
+      if (code === 'unparsed') return '프롬프트에서 이 작가의 자리를 짚지 못했습니다';
+      return `프롬프트의 가중치를 바꾸지 못했습니다 - ${code}`;
+    }
+  } catch (error) {
+    return `프롬프트의 가중치를 바꾸지 못했습니다 - ${error?.message || error}`;
+  }
+  // 이 탭은 바로 보인다(같은 글이 모든 탭에 prompt_sync 로도 온다). 그사이 사람이 쳤으면 그 글을 지킨다.
+  if (data.changed && (typeof isCurrent !== 'function' || isCurrent()) && promptEdit.value === seen) {
+    _applyPromptSync({prompt: String(data.prompt || '')});
+    if (!artistTagRefreshHold) artistTagWindow?.refresh?.();
+  }
+  return '';
+}
+
 function renderResultUnsavedActions(asset = null) {
   resultUnsavedActionAsset = asset;
+  // 보이는 그림이 바뀌었다 - 작가 패널은 **이 그림에 붙은** 작가를 다룬다(`linked_artist`).
+  artistLinkPanel?.setAsset(asset);
   // current 프리뷰에 안정적 history 식별자(rel_path)를 각인 → 삭제 시 "표시 중 이미지" 여부를
   // source가 아닌 동일성으로 정확히 판정 (오클리어 방지). source는 'current' 그대로 유지하므로
   // activeResultAssetUrl / buildImagePlaneContext 등 기존 흐름은 영향받지 않는다.
@@ -4580,13 +6428,18 @@ async function refreshResultUnsavedActions() {
       renderResultUnsavedActions(null);
       return;
     }
-    renderResultUnsavedActions(await response.json());
+    const asset = await response.json();
+    if (requestId !== resultUnsavedActionRequestId) return;
+    renderResultUnsavedActions(asset);
   } catch (error) {
     if (requestId === resultUnsavedActionRequestId) renderResultUnsavedActions(null);
   }
 }
 
 function scheduleResultUnsavedActionRefresh(delay = 120) {
+  // 보이는 그림이 바뀌었다 - 새 그림의 작가가 올 때까지 작가 패널 단추를 막는다(옛 그림의 작가를 숨기지 않게 · Codex 리뷰).
+  artistLinkPanel?.markStale?.();
+  resultUnsavedActionRequestId += 1;                   // 도는 옛 조회는 버린다 - 옛 그림의 응답이 막을 먼저 풀지 않게
   if (resultUnsavedActionTimer) clearTimeout(resultUnsavedActionTimer);
   resultUnsavedActionTimer = setTimeout(() => {
     resultUnsavedActionTimer = null;
@@ -4780,12 +6633,14 @@ function unlockRandomButton({clearRequest = true} = {}) {
   stopRndTimer();  // boost 경과 타이머 정지 + 'Random' 라벨 복원
   // Interactive 는 블록이 프롬프트를 조립한다 — Random 이 넣을 자리가 없다.
   // Prompt Fixed 와 같은 취급으로 잠근다(사용자 지시).
-  const locked = getOptionChecked('prompt_fixed') || !!interactivePanel?.isActive?.();
+  const locked = promptFixedHoldsRandom() || !!interactivePanel?.isActive?.();
   btnRnd.disabled = locked;
   btnRnd.style.opacity = locked ? '0.4' : '';
 }
 
 function onRandomFailed(m) {
+  try { window.draftMode?.disarmPeek?.(); } catch (_) {}
+  settleRandomWaiter(false);
   unlockRandomButton();
   if (m && m.message) showToast(m.message, m.level || 'error', true);
 }
@@ -4879,6 +6734,10 @@ function updatePromptOnly(messageOrPrompt, sourceArg) {
   // (isExpectedRandomPrompt)가 게이트라, 브로드캐스트/재연결로 도착한 '적용된' random 프롬프트가
   // 좌측 패널에 안 떴다(RC-1). 버튼 unlock 만 아래에서 request-id 로 게이트한다(isMyRandom).
   const isMyRandom = source === 'random' && isExpectedRandomPrompt(message);
+  // Draft 가 확정한 글의 WS 메아리(prompt_generated · source event_map_draft)는 칸에 글을 쓰지 않는다. 글은 draftMode 가
+  // fresh()(gen · rev)로 거른 스냅숏(applyServerPrompt -> draftSnapshot)으로만 쓴다 - 늦게 도착한 칩 편집 메아리가
+  // Draft 를 끈 뒤의 원문을 조립 글로 덮었다(Codex 리뷰 11-07 HIGH). 해상도 · 토큰 · PE 디버그는 그대로 받는다.
+  const draftEcho = source === 'event_map_draft' && !message.draftSnapshot;
   // 빈 프롬프트로는 패널을 비우지 않는다(Codex LOW): 내 random 응답(isMyRandom)이 아닌 한 prompt 가
   // 있을 때만 수용 — 남/stale random 의 빈 prompt 가 좌측 패널을 지우는 일 방지. (성공 random 은 항상
   // prompt 보유, 실패는 random_failed 로 분기되므로 실질 빈-수용은 발생하지 않음.)
@@ -4889,6 +6748,10 @@ function updatePromptOnly(messageOrPrompt, sourceArg) {
     || isPresetSource
     || source === 'auto_generate'
     || source === 'result_reroll'
+    || source === 'event_map'     // Ctrl+E 실제 조합 [적용] - Random 과 같은 파이프라인 산출물
+    || source === 'event_map_draft' // Draft Mode 가 확정한 메인 글(칩 · Extra 재조립 · 끌 때 복원) - 재검수 C3
+    || source === 'event_compress' // 이벤트 압축 창 [랜덤](/api/event-compress/random) - 같은 파이프라인 산출물
+    || source === 'assist'        // Assist [프롬프트에 넣기] · [부스트 넣기](/api/assist/apply) - 같은 파이프라인 산출물
     || source === 'storyteller'   // RC-3: 스토리텔러 자동생성 프롬프트도 좌측 패널에 반영
     || source === 'automation'    // RC-3: 자동화 프롬프트도 좌측 패널에 반영
   );
@@ -4911,6 +6774,14 @@ function updatePromptOnly(messageOrPrompt, sourceArg) {
   // 명시적인 prompt 생성 이벤트는 서버의 generation state가 authoritative하다.
   if (acceptsGeneratedPrompt) {
     if (isMyRandom) unlockRandomButton();   // 내가 요청한 random 응답일 때만 버튼 unlock(브로드캐스트로 온 남/재연결분은 패널만 갱신)
+    // 내 Random 을 기다리는 쪽(아티스트 태그 관리의 [랜덤+생성])에게 알린다. 약속의 뒷일은 이 핸들러가 끝난 뒤에 돈다 -
+    // 그때는 프롬프트 칸에 새 글이 들어가 있다.
+    // ⚠️ **그 요청의** 응답일 때만 성공이다. 기다리던 Random 이 실패한 뒤 사람이 누른 다른 Random 의 응답이 오면 실패로 닫는다 -
+    //    안 그러면 남의 프롬프트로 앞의 단독 생성이 나간다(Codex 리뷰 2026-11-12 #2).
+    if (isMyRandom && randomArrivalWaiter) {
+      const arrivedId = randomRequestIdFromMessage(message);
+      settleRandomWaiter(!arrivedId || arrivedId === randomArrivalWaiter.id);
+    }
     if (promptSendTimer) {
       clearTimeout(promptSendTimer);
       promptSendTimer = null;
@@ -4927,8 +6798,13 @@ function updatePromptOnly(messageOrPrompt, sourceArg) {
     // Interactive 가 켜져 있으면 입력창의 주인은 블록이다. 서버 에코를 그대로 쓰면
     // 우리가 저장용으로 보낸 **원본**이 표시값을 덮어써 조립 결과가 사라진다.
     // 저장은 원본으로, 표시는 블록 조립값으로 — 둘을 갈라 둔다.
-    if (!(interactivePanel?.isActive?.() && promptBeforeInteractive !== null)) {
+    if (!draftEcho && !(interactivePanel?.isActive?.() && promptBeforeInteractive !== null)) {
       promptEdit.value = prompt;
+      // 아티스트 태그 관리 창이 열려 있으면 새 글로 한 번 다시 읽는다(사용자 지시 2026-11-13). 창이 제 [랜덤+생성] 을 돌리는
+      // 중이면 미룬다 - 그 길이 칸을 다시 바꾼 뒤에 읽는다(안 그러면 곧 사라질 글의 작가가 잠깐 뜬다).
+      if (!artistTagRefreshHold) artistTagWindow?.refresh?.();
+      // 결과 화면 작가 패널의 '다음' 작가 - 칸에 실제로 들어간 글로만 세운다(Draft 메아리 · Interactive 소유 칸은 아니다).
+      notePromptLinkArtist(source, message);
     }
     syncingPrompt = false;
     applyGeneratedResolutionUpdate(message);
@@ -4936,6 +6812,13 @@ function updatePromptOnly(messageOrPrompt, sourceArg) {
     applyPromptHighlightState();
     applyPromptTokenPayload(message);
     applyPromptEngineeringDebugSnapshot(message.debug_snapshot);
+    // PE 디버그 오버레이 1차 - 그림이 없어도 이 Random 의 기록을 보인다. 그 프롬프트로 생성한 그림이 오면 prompt_run_id 로
+    // 다시 붙는다(2차 - 와일드카드 · 단계가 더해진다).
+    if (message.debug_snapshot) {
+      forwardPeDebugSnapshot(message.debug_snapshot, message.prompt_run_id || message.promptRunId || '');
+    }
+    // 랜덤 캐릭터 디버그 줄 - Random 이 굴린 캐릭터(마지막으로 뽑힌 것)를 보인다(세션 와일드카드 슬롯이 있을 때만 묻는다).
+    characterQuickPanel?.noteRandom?.();
     // Show new-content dot if drawer is closed
     if (promptDrawerControl) promptDrawerControl.showNewContentDot();
   }
@@ -5100,6 +6983,7 @@ function isComfyUiBypassWorkflowType(value) {
 
 function isComfyUiFreeWorkflowActive(mode = currentMode || modeSelect?.value || '') {
   return String(mode || '').toUpperCase() === 'COMFYUI'
+    && !isAnimaManagedMode()
     && isComfyUiBypassWorkflowType(comfyuiWorkflowState?.workflow_type);
 }
 
@@ -5117,6 +7001,8 @@ function setSelectToBypass(el) {
 
 function applyComfyUiFreeParamLock(mode = currentMode || modeSelect?.value || '') {
   const locked = isComfyUiFreeWorkflowActive(mode);
+  // 관리형 ANIMA 엔진도 모델 · 샘플러 · 스케줄러를 고른다(모델 09-28 · 샘플러 · 스케줄러 10-01 핫픽스 "사용자가 자유롭게
+  // 선택"). SPD 는 늘 꺼져 있어(11-05, Spectrum 만) 샘플러에 조건이 없다.
   [paramEls.model, paramEls.sampler, paramEls.scheduler].forEach(el => {
     if (!el) return;
     if (locked) setSelectToBypass(el);
@@ -5154,6 +7040,7 @@ function applyComfyUiFreeParamLock(mode = currentMode || modeSelect?.value || ''
   if (samplingBypass) {
     samplingBypass.style.display = locked ? '' : 'none';
   }
+  syncAnimaEngineFlags();   // 관리형이면 ANIMA 하나로 · 막 외부로 돌아왔으면 서버 값으로(아래 Rescale 줄이 그 결과를 읽는다)
 
   const rescaleRow = $('comfyuiRescaleRow');
   const rescaleInput = $('pRescaleCfg');
@@ -5177,6 +7064,9 @@ function applyComfyUiFreeParamLock(mode = currentMode || modeSelect?.value || ''
     rescaleInput.title = locked ? 'Controlled by the Bypass custom workflow' : '';
   }
 
+  // 위에서 Sampler · Scheduler · Steps 의 `disabled` 를 통째로 다시 썼다 - NAI Medium 의 잠금이
+  // 걸려 있었다면 여기서 풀렸으므로 다시 건다(이 함수는 NAI 모드에서도 불린다: syncMode).
+  applyNaiFixedParamLock();
   if (typeof customSelectsControl?.scan === 'function') customSelectsControl.scan();
 }
 
@@ -5207,8 +7097,16 @@ function updateParams(m) {
       !!m.nai_resolution_preset_enabled,
       String(m.nai_resolution_preset || 'normal'));
   }
-  if ('nai_anlas_cost' in m) naiAnlasCost = Number(m.nai_anlas_cost) || 0;
-  if ('nai_anlas_cost_if_paid' in m) naiAnlasCostIfPaid = Number(m.nai_anlas_cost_if_paid) || 0;
+  // 금액은 레퍼런스 인셋의 상태(HTTP)로도 온다 - 서버의 차례 번호로 옛 금액을 버린다(`applyNaiCost`).
+  applyNaiCost(m);
+  // 모델 · 스텝이 바뀌면 인셋 창과 띠 메뉴의 **크기별 금액**(`canvas_costs`)도 옛것이 된다 - 인셋이 꽂혀 있고 그 상태가
+  // 이 메시지보다 앞선 차례의 것이면 다시 받는다(받은 상태는 같은 차례라 한 번으로 끝난다).
+  const costRev = m.nai_cost_rev;
+  const insetRev = referenceInsetFull?.nai_cost_rev;
+  if (referenceInsetFull?.configured && costRev && insetRev
+      && String(costRev.session || '') === String(insetRev.session || '') && costRev.rev > insetRev.rev) {
+    refreshReferenceInsetState();
+  }
   if (m.nai_free_limits) {
     const steps = Number(m.nai_free_limits.steps);
     const pixels = Number(m.nai_free_limits.pixels);
@@ -5229,6 +7127,7 @@ function updateParams(m) {
   //   - 사용자 등록 모델: 등록할 때 준 이름
   //   - V5: `NAID5F (Opus Limit)` — Anlas 가 아니라 **별도 사용량 풀**을 쓴다는
   //     것을 고르는 자리에서 바로 알려 준다(사용자 지정 2026-08-19).
+  //     계약이 표시 이름을 주면 키 대신 그것을 쓴다(`NAID5FM` -> `NAID5F-medium`).
   const modelLabels = mode === 'NAI'
     ? new Map(
       Array.from(naiModelMetaByKey.entries())
@@ -5237,14 +7136,15 @@ function updateParams(m) {
           key,
           item?.source === 'user'
             ? String(item?.label || key)
-            : `${key} (Opus Limit)`,
+            : `${String(item?.option_label || key)} (Opus Limit)`,
         ])
     )
     : null;
   populateSelect(paramEls.model, m.options_model, m.model, modelLabels);
   // 백엔드가 들고 있는 모델. 모델 변경을 취소했을 때 콤보를 여기로 되돌린다.
   if (m.model !== undefined) lastBackendModel = String(m.model || '');
-  populateSelect(paramEls.sampler, m.options_sampler, m.sampler);
+  // 관리형 ANIMA 의 euler_spd = Euler + SPD(참조를 켜면 그 생성만 SPD 를 끈다 · 2026-11-06)
+  populateSelect(paramEls.sampler, m.options_sampler, m.sampler, {euler_spd: 'euler + SPD'});
   populateSelect(paramEls.scheduler, m.options_scheduler, m.scheduler);
   if (Array.isArray(m.options_resolution) && m.options_resolution.length) {
     baseResolutionOptions = m.options_resolution.slice();
@@ -5271,6 +7171,9 @@ function updateParams(m) {
   if (mode) applyRightTabAvailability({charAssets: mode === 'NAI'});
   $('webuiParams').style.display = mode === 'WEBUI' ? '' : 'none';
   $('comfyuiParams').style.display = mode === 'COMFYUI' ? '' : 'none';
+  if (animaLoraPanel) animaLoraPanel.setMode(mode);   // 관리형 ANIMA 인지 확인 — 런처가 ANIMA 전용 도구를 보일지 정한다
+  syncAnimaModelManageButton();                        // Model 줄 [Manage] — 관리형 ANIMA 일 때만
+  webuiLoraPanel?.setMode(mode);
   if (
     (mode === 'WEBUI' || mode === 'COMFYUI')
     && ('resolution_preset_enabled' in m || 'resolution_preset' in m)
@@ -5383,16 +7286,22 @@ function updateParams(m) {
     if ('webui_custom_payload' in m) {
       _webuiCustomPayloadApplied = m.webui_custom_payload || '';
       const customPayloadEl = $('pWebuiCustomPayload');
-      const cpPopup = $('webuiCustomPayloadPopup');
-      const cpOpen = cpPopup && cpPopup.classList.contains('open');
+      const cpOpen = !!webuiPayloadEditor?.isOpen();
       if (customPayloadEl && !cpOpen) customPayloadEl.value = _webuiCustomPayloadApplied;
+    }
+    if ('webui_custom_payload_disabled' in m) {
+      const value = m.webui_custom_payload_disabled;
+      try {
+        const names = typeof value === 'string' ? JSON.parse(value) : value;
+        _webuiCustomDisabled = Array.isArray(names) ? names : [];
+      } catch { _webuiCustomDisabled = []; }
     }
     const customPayloadCb = $('pWebuiCustomEnable');
     if (customPayloadCb && 'webui_custom_payload_enabled' in m) {
       customPayloadCb.checked = (m.webui_custom_payload_enabled === true || String(m.webui_custom_payload_enabled).toLowerCase() === 'true');
     }
     updateWebuiCustomPayloadIndicator();
-    validateWebuiCustomPayload();
+
     if ('hires_preset_swap' in m) {
       _hiresPresetSwapValue = String(m.hires_preset_swap || '').trim();
       _hiresPresetSwapValueKnown = true;
@@ -5405,20 +7314,16 @@ function updateParams(m) {
       }
     }
     if ('anima_weight' in m) $('pAnimaWeight').value = m.anima_weight;
-    updateWebUiHiresfixAssistControls();
+    // 저장된 Assist 상태를 바로 반영한다. 모듈 상태 응답을 기다리는 동안 하드코딩 기본값(켜짐)으로
+    // "HR WxH" 가 잠깐 보이지 않게 한다.
+    updateWebUiHiresfixAssistControls('webui_hiresfix_assist' in m
+      ? {enabled: Boolean(m.webui_hiresfix_assist), target: m.webui_hiresfix_assist_target ?? webUiHiresfixAssistState.target}
+      : null);
     updateWebUiHrScaleHint();
   }
 
   // ComfyUI sampling mode — 서버가 명시적으로 보낸 경우에만 적용 (EPS 기본값 리셋 방지)
-  if (mode === 'COMFYUI' && 'sampling_mode' in m) {
-    const sm = m.sampling_mode;
-    $('flagEps').classList.toggle('on', sm === 'eps');
-    $('flagVpred').classList.toggle('on', sm === 'v_prediction');
-    $('flagAnima').classList.toggle('on', sm === 'anima');
-    $('comfyuiRescaleRow').style.display = sm === 'anima' ? '' : 'none';
-    if ('rescale_cfg' in m) $('pRescaleCfg').value = m.rescale_cfg;
-    if ('anima_weight' in m) $('pAnimaWeight').value = m.anima_weight;
-  }
+  if (mode === 'COMFYUI' && 'sampling_mode' in m) applyComfySamplingParams(m);
   updateRandomPromptWeightRow(mode, mode === 'COMFYUI' && 'sampling_mode' in m ? m.sampling_mode : null);
   if (artistThumbControl && typeof artistThumbControl.syncPromptFormat === 'function') {
     artistThumbControl.syncPromptFormat();
@@ -5429,6 +7334,15 @@ function updateParams(m) {
   updateModuleHeaderAction(currentModuleId);
   syncingParams = false;
   if (resultEnhance) resultEnhance.update();
+  // 모델이 고정하는 칸(Medium)을 잠근다. 서버 값은 따로 적어 둔다 - 잠금이 풀릴 때 되돌릴 값이다.
+  // ⚠️ 아래 유료 경고보다 **앞**이어야 한다 - 경고가 Steps 칸을 읽는데, 저장된 40 이 남아 있으면
+  //    14스텝으로 나갈 모델에 유료 경고가 뜬다.
+  if (mode === 'NAI') {
+    NAI_FIXED_FIELD_KEYS.forEach(key => {
+      if (m[key] !== undefined) naiServerParamValues[key] = m[key];
+    });
+  }
+  refreshNaiModelLimits();
   // 모드 전환·프리셋 적용·재접속으로 값이 통째로 바뀌었다 - 유료 경고를 다시 본다.
   updateAnlasPaidIndicator();
   // 투명 BG: 서버가 들고 있는 값이 진실이다. 모델도 여기서 바뀌므로 보임을 함께 갱신한다.
@@ -5436,7 +7350,7 @@ function updateParams(m) {
     transparentBgEnabled = (m.transparent_background === true
       || String(m.transparent_background).toLowerCase() === 'true');
   }
-  refreshTransparentBgPill();
+  refreshV5DependentChrome();
 }
 
 function setParam(key, value) {
@@ -5445,7 +7359,7 @@ function setParam(key, value) {
   //    셀렉트만 막았더니 나머지 둘로 그대로 새어, 세션 중에 바뀐 모델로 다음 유료
   //    인페인트가 나갈 수 있었다(Codex 리뷰 2026-08-26). 값이 실리는 목에서 막는다.
   if (key === 'model' && virtualCharacterSession()) {
-    showToast('V5 인페인트 세션 중에는 모델을 바꿀 수 없습니다 (세션 닫기 후 변경)', 'error');
+    showToast('인페인트 세션 중에는 모델을 바꿀 수 없습니다 (세션 닫기 후 변경)', 'error');
     return;
   }
   if (isComfyUiFreeWorkflowActive() && COMFYUI_FREE_LOCKED_PARAM_KEYS.has(key)) return;
@@ -5515,7 +7429,7 @@ function setParam(key, value) {
   // 열려 있으면 닫기)하고, 인페인트 강도 슬라이더 표시 여부도 갱신한다(V3=디노이징 미지원).
   if (key === 'model') {
     // 투명 BG 알약은 V5 에서만 보인다. 에코를 기다리면 한 박자 늦게 사라진다.
-    refreshTransparentBgPill();
+    refreshV5DependentChrome();
     if (moduleLauncherControl) moduleLauncherControl.updateState();
     if (['character', 'character_reference', 'vibe_transfer'].includes(currentModuleId)
         && naiModelBlocksReference()
@@ -5523,10 +7437,21 @@ function setParam(key, value) {
       closeModule();
       showToast('NAID3에서는 Character / Character Reference / Vibe Transfer를 지원하지 않습니다 (다른 사양)', 'info');
     }
+    // 못 쓰는 도구가 열려 있으면 먼저 닫는다(순수 프런트 판단이라 왕복이 필요 없다).
+    naiCloseUnsupportedTool();
     if (img2imgPanel) img2imgPanel.refresh();
   }
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({type: 'set_param', key, value}));
+  }
+  if (key === 'model') {
+    // ⚠️ **반드시 위 ws.send 뒤다.** 모델이 못 쓰는 CR/VT 는 백엔드가 set_param 의
+    //    목에서 꺼 주는데(headless_remote_state_service._disable_unsupported_reference_frames),
+    //    그 사실은 저절로 오지 않는다 - publish 는 WS 가 아니다. 그래서 module_state 를
+    //    다시 청해야 배지가 꺼진 것을 본다.
+    //    앞에서 부르면 **백엔드가 새 모델을 알기도 전에** 묻게 되어 옛 모델의 답
+    //    (is_naid45=true, 프레임 켜짐)이 캐시에 앉는다 - 실측으로 확인한 경합이다.
+    naiRefreshReferenceToolBadges();
   }
   if (moduleBadges && ['enable_hr', 'hr_scale', 'anima_weight'].includes(key)) {
     moduleBadges.updateComfyUiParams(_collectCurrentParams());
@@ -5715,8 +7640,15 @@ function seedResLockEffective() {
 
 /** 지금 화면의 시드. 생성이 끝나면 시드 박스에 실제 디스패치 값이 들어온다. */
 function seedLockPillSeed() {
-  const n = Number(String(paramEls?.seed?.value ?? '').trim());
+  const text = String(paramEls?.seed?.value ?? '').trim();
+  if (isUnsafeSeedText(text)) return text;   // 2^53 을 넘는 시드는 글자 그대로 보인다
+  const n = Number(text);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+}
+
+/** 0 이상 정수를 적은 글자인데 Number 로 바꾸면 끝자리가 바뀌는가(2^53 초과) — 그런 시드는 문자열로 다룬다. */
+function isUnsafeSeedText(text) {
+  return /^\d{1,20}$/.test(text) && !Number.isSafeInteger(Number(text));
 }
 
 function renderSeedLockPill() {
@@ -5781,6 +7713,120 @@ function applySeedResLockResSideEffect(on) {
   return true;
 }
 
+// 모바일 리모트(사용자 지정 2026-11-06) - 휴대폰 폭에서 숨은 오른쪽 탭 화면들로 가는 문. 단추는 CSS 가 휴대폰에서만 보인다.
+function openMobileRemote() {
+  const sheet = $('mobileRemoteSheet');
+  if (!sheet) return;
+  sheet.hidden = false;
+  $('mobileRemoteBackdrop').hidden = false;
+  $('mobileRemoteBtn')?.setAttribute('aria-expanded', 'true');
+  placeMobileRemoteMenu();
+}
+// 리모트 단추 왼쪽에 드롭다운으로(사용자 지정 2026-11-06). 단추는 인페인트 도크 · 확대보기에 따라 오르내리므로
+// 열 때마다 잰다. 아래 끝 = 단추 아래 끝, 오른쪽 끝 = 단추 왼쪽 6px.
+function placeMobileRemoteMenu() {
+  const sheet = $('mobileRemoteSheet');
+  const btn = $('mobileRemoteBtn');
+  if (!sheet || sheet.hidden || !btn) return;
+  const rect = btn.getBoundingClientRect();
+  if (!rect.width) return;
+  sheet.style.right = `${Math.max(4, Math.round(window.innerWidth - rect.left + 6))}px`;
+  sheet.style.bottom = `${Math.max(4, Math.round(window.innerHeight - rect.bottom))}px`;
+}
+window.addEventListener('resize', () => placeMobileRemoteMenu());
+function closeMobileRemote() {
+  const sheet = $('mobileRemoteSheet');
+  if (!sheet) return;
+  sheet.hidden = true;
+  $('mobileRemoteBackdrop').hidden = true;
+  $('mobileRemoteBtn')?.setAttribute('aria-expanded', 'false');
+}
+let mobileArtistListReady = null;
+function ensureMobileArtistList() {
+  if (!mobileArtistListReady) {
+    mobileArtistListReady = import('./js/features/mobileArtistList.mjs?v=20261106-rv1')
+      .then(({createMobileArtistList}) => createMobileArtistList({
+        document, window, escHtml, showToast, storage: localStorage,
+        // 태그 복사 서식(PC 탭과 같다) - NAI = artist: · ANIMA = @ · 그 밖 = 이름
+        getGenerationMode: () => currentMode || modeSelect.value || 'NAI',
+        isAnimaArtistMode,
+        // [이 작가로 생성] - PC 아티스트 탭 [with random] 과 같은 연결(해상도 · 프롬프트 칸 · 네거티브)
+        getCurrentGenerationParams: () => _collectCurrentParams(),
+        setPromptFields: applyPromptFields,
+        getNegativePrompt: () => negEdit?.value || '',
+      }))
+      .catch(error => {
+        mobileArtistListReady = null;
+        console.error('Failed to initialize mobile artist list', error);
+        showToast('Artists 화면을 못 열었습니다', 'error');
+        return null;
+      });
+  }
+  return mobileArtistListReady;
+}
+function toggleMobileRemote() {
+  if ($('mobileRemoteSheet')?.hidden === false) closeMobileRemote();
+  else openMobileRemote();
+}
+
+// 확대보기(사용자 지정 2026-11-06) - 리모트 단추 위 [⤢]. 켜면 결과 아래 줄들(Inpaint 줄 · Prompt/Params 띠 ·
+// Prompt Fixed 줄 · 해상도 줄)을 걷고 Random · Generate 만 남긴다. 걷는 것은 CSS(휴대폰 폭에서만) - 여기는 표식만.
+const MOBILE_ZOOM_KEY = 'naia.mobileZoom';
+function setMobileZoom(on) {
+  document.body.classList.toggle('mobile-zoom', Boolean(on));
+  $('mobileZoomBtn')?.setAttribute('aria-pressed', on ? 'true' : 'false');
+  // 결과 무대 높이가 바뀐다 - 그 높이로 자리를 재는 것들(캐릭터 목록 높이 · 무대)이 다시 재게 한다. 창은 그대로라
+  // 진짜 resize 는 오지 않는다(2026-11-06 - 켜도 캐릭터 목록이 옛 높이에 남았다).
+  window.dispatchEvent(new Event('resize'));
+  try { localStorage.setItem(MOBILE_ZOOM_KEY, on ? '1' : ''); } catch (_) { /* 기억 못 해도 지금 화면은 바뀐다 */ }
+}
+function toggleMobileZoom() {
+  setMobileZoom(!document.body.classList.contains('mobile-zoom'));
+}
+try {
+  if (localStorage.getItem(MOBILE_ZOOM_KEY) === '1') setMobileZoom(true);
+} catch (_) { /* 저장소를 못 읽으면 꺼진 채로 */ }
+
+// Generation Info 단추 줄 - 자리가 모자라 잘리면 I · D · U · E 한 글자씩(사용자 지정 2026-11-06).
+// ⚠️ 표식을 뗀 상태에서 재고 그 자리에서 다시 붙인다(그리기 전이라 깜빡이지 않는다). 지켜보는 쪽은 크기 ·
+//    글자 변화뿐이고 이 표식(속성)은 안 본다 - 서로 부르며 돌지 않는다.
+function fitResultEnhanceLabels() {
+  const box = document.querySelector('.result-enhance-controls');
+  if (!box || !box.getClientRects().length) return;
+  box.classList.remove('is-initials');
+  box.parentElement?.classList.remove('enhance-initials');
+  const cut = box.scrollWidth > box.clientWidth + 1
+    || [...box.querySelectorAll('.result-enhance-btn')]
+      .some(btn => btn.getClientRects().length && btn.scrollWidth > btn.clientWidth + 1);
+  if (!cut) return;
+  box.classList.add('is-initials');
+  box.parentElement?.classList.add('enhance-initials');     // 제목을 비킨다(CSS)
+}
+(() => {
+  const box = document.querySelector('.result-enhance-controls');
+  if (!box) return;
+  let timer = 0;
+  const later = () => {
+    if (timer) return;
+    timer = window.setTimeout(() => { timer = 0; fitResultEnhanceLabels(); }, 30);
+  };
+  window.addEventListener('resize', later);
+  if (typeof ResizeObserver === 'function' && box.parentElement) new ResizeObserver(later).observe(box.parentElement);
+  new MutationObserver(later).observe(box, {subtree: true, childList: true, characterData: true});
+  later();
+})();
+$('mobileRemoteSheet')?.addEventListener('click', event => {
+  const item = event.target.closest('[data-mobile-remote]');
+  if (!item) return;
+  closeMobileRemote();
+  const target = item.dataset.mobileRemote;
+  // Characters 는 기존 창이 휴대폰 폭에서도 맞는다 - 탭으로 가지 않고 창만 띄운다.
+  if (target === 'characters') { void ensureCharacterWindow().then(win => win?.open()); return; }
+  // Artists = 휴대폰용 간소판(보기 전용 목록). PC 탭과 같은 라우트를 읽기만 한다.
+  if (target === 'artists') { void ensureMobileArtistList().then(list => list?.open()); return; }
+  showToast(`${item.dataset.label || target} 휴대폰 화면은 준비 중입니다`, 'info');
+});
+
 function toggleSeedResLock() {
   const next = !seedResLockEffective();
   let resPinned = false;
@@ -5838,8 +7884,60 @@ function toggleQuickFlag(el, key) {
   if (key === 'random_resolution' || key === 'auto_fit_resolution') renderSeedLockPill();
 }
 
+// 서버가 보낸 COMFYUI 플래그를 화면에 싣는다. 관리형 ANIMA 엔진이면 화면은 ANIMA 로 고정하고(EPS · V-Pred 미지원)
+// 서버 값은 외부 ComfyUI 로 돌아갈 때를 위해 기억만 한다. Rescale CFG 는 ANIMA 면 열린다(비우면 ANIMA 스펙 0.5).
+function applyComfySamplingParams(m) {
+  comfySamplingModeStored = String(m.sampling_mode || '');
+  const sm = isAnimaManagedMode() ? 'anima' : m.sampling_mode;
+  $('flagEps').classList.toggle('on', sm === 'eps');
+  $('flagVpred').classList.toggle('on', sm === 'v_prediction');
+  $('flagAnima').classList.toggle('on', sm === 'anima');
+  $('comfyuiRescaleRow').style.display = sm === 'anima' ? '' : 'none';
+  if ('rescale_cfg' in m) $('pRescaleCfg').value = m.rescale_cfg;
+  if ('anima_weight' in m) $('pAnimaWeight').value = m.anima_weight;
+  syncAnimaEngineFlags();
+}
+
+// 관리형 ANIMA 엔진은 ANIMA 전용이다 — 플래그 줄은 ANIMA 하나(눌러도 안 바뀐다)로 고정한다.
+// 외부 ComfyUI 로 돌아오면 서버가 들고 있는 플래그로 되돌린다(보이기 · 숨기기는 applyComfyUiFreeParamLock 이 정한다).
+function syncAnimaEngineFlags() {
+  const eps = $('flagEps');
+  const vpred = $('flagVpred');
+  const anima = $('flagAnima');
+  if (!eps || !vpred || !anima) return;
+  const bypassText = $('comfyuiSamplingBypass');
+  if (isAnimaManagedMode()) {
+    eps.style.display = 'none';
+    vpred.style.display = 'none';
+    anima.style.display = '';
+    if (bypassText) bypassText.style.display = 'none';
+    eps.classList.remove('on');
+    vpred.classList.remove('on');
+    anima.classList.remove('disabled', 'param-bypass-lock');
+    anima.classList.add('on');
+    anima.style.cursor = 'default';
+    anima.title = '관리형 ANIMA 엔진 — ANIMA 스펙 고정(EPS · V-Pred 없음)';
+    animaFlagsLocked = true;
+    return;
+  }
+  if (!animaFlagsLocked) return;
+  animaFlagsLocked = false;
+  anima.style.cursor = '';
+  anima.title = '';
+  const stored = comfySamplingModeStored || 'eps';
+  eps.classList.toggle('on', stored === 'eps');
+  vpred.classList.toggle('on', stored === 'v_prediction');
+  anima.classList.toggle('on', stored === 'anima');
+  // 어느 길로 불렸든 보이기는 바이패스 기준으로 맞춘다(applyComfyUiFreeParamLock 과 같은 규칙)
+  const bypass = isComfyUiFreeWorkflowActive();
+  [eps, vpred, anima].forEach(el => { el.style.display = bypass ? 'none' : ''; });
+  if (bypassText) bypassText.style.display = bypass ? '' : 'none';
+}
+
 function setSamplingMode(mode) {
   if (isComfyUiFreeWorkflowActive()) return;
+  if (isAnimaManagedMode()) return;   // 관리형 ANIMA 엔진은 ANIMA 고정(EPS · V-Pred 미지원)
+  comfySamplingModeStored = mode;
   $('flagEps').classList.toggle('on', mode === 'eps');
   $('flagVpred').classList.toggle('on', mode === 'v_prediction');
   $('flagAnima').classList.toggle('on', mode === 'anima');
@@ -5865,125 +7963,68 @@ function setSamplingMode(mode) {
 // _webuiCustomPayloadApplied mirrors the last applied/known value (from the schema) so the
 // editor can load it on open and the Edit button can show an applied indicator.
 let _webuiCustomPayloadApplied = '';
+let _webuiCustomDisabled = [];
+let webuiPayloadEditor;
 
 function setWebuiCustomPayloadEnabled(on) {
   setParam('webui_custom_payload_enabled', String(!!on));
   updateWebuiCustomPayloadIndicator();
 }
 
-function openWebuiCustomPayloadEditor() {
-  const popup = $('webuiCustomPayloadPopup');
-  const el = $('pWebuiCustomPayload');
-  if (!popup || !el) return;
-  el.value = _webuiCustomPayloadApplied;   // load the applied value; discard any stale draft
-  popup.classList.add('open');
-  validateWebuiCustomPayload();
-  try { el.focus(); } catch (e) {}
+async function openWebuiCustomPayloadEditor() {
+  // 떠 있는 창(draggablePanel) - 생성하는 동안 옆에 열어 두고 고칠 수 있다(사용자 지시 2026-11-21).
+  const {createPayloadEditor} = await import('./js/features/webuiCustomPayload.mjs?v=20261121-win');
+  webuiPayloadEditor ??= createPayloadEditor({
+    onClose: () => $('pWebuiCustomEditBtn')?.focus(),
+    save(canonical, disabled, count) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast('WS 연결이 끊겨 적용할 수 없습니다.', 'error');
+      return;
+    }
+    // 두 키는 WS 두 번으로 나간다 - 그 사이에 Auto Gen 이 설정을 읽어도 옛 설정 · 새 설정 어느 쪽에서든 꺼 둔
+    // 스크립트는 나가지 않도록 꺼짐 목록을 옛것∪새것으로 먼저 넓히고, payload 를 바꾼 뒤 새 목록으로 좁힌다(Codex 리뷰 11-21).
+    const widened = [...new Map([..._webuiCustomDisabled, ...disabled].map(n => [String(n).toLowerCase(), n])).values()];
+    setParam('webui_custom_payload_disabled', JSON.stringify(widened));
+    setParam('webui_custom_payload', canonical);
+    setParam('webui_custom_payload_disabled', JSON.stringify(disabled));
+    _webuiCustomPayloadApplied = canonical;
+    _webuiCustomDisabled = disabled;
+    updateWebuiCustomPayloadIndicator();
+    showToast(canonical ? `적용됨 · 스크립트 ${count}개(꺼짐 ${disabled.length})` : 'Custom Payload를 비웠습니다.', 'success');
+  }});
+  return webuiPayloadEditor.open(_webuiCustomPayloadApplied, _webuiCustomDisabled);
 }
 
 function closeWebuiCustomPayloadEditor() {
-  const popup = $('webuiCustomPayloadPopup');
-  if (popup) popup.classList.remove('open');
-  const btn = $('pWebuiCustomEditBtn');
-  if (btn) { try { btn.focus(); } catch (e) {} }
-}
-
-// If the user pasted a FULL WEBUI generation payload (top-level "alwayson_scripts"), return just
-// the alwayson_scripts object pretty-printed; otherwise null (already a fragment, or unparseable).
-// Mirrors Dev0714's converter — keep only the extension block, drop prompt/seed/width/etc.
-function reduceToAlwaysonScripts(text) {
-  const txt = (text || '').trim();
-  if (!txt) return null;
-  try {
-    const obj = JSON.parse(txt);
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)
-        && obj.alwayson_scripts && typeof obj.alwayson_scripts === 'object'
-        && !Array.isArray(obj.alwayson_scripts)) {
-      return JSON.stringify(obj.alwayson_scripts, null, 2);
-    }
-  } catch (e) {}
-  return null;
-}
-
-function applyWebuiCustomPayload() {
-  const el = $('pWebuiCustomPayload');
-  if (!el) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    showToast('WS 연결이 끊겨 적용할 수 없습니다.', 'error');
-    return;
-  }
-  // Paste-a-full-payload convenience: reduce the editor to just its alwayson_scripts block so the
-  // stored remote_param (and the next view) is the clean fragment, not the whole payload.
-  const original = el.value.trim();
-  const reduced = reduceToAlwaysonScripts(el.value);
-  const wasReduced = reduced !== null && reduced !== original;
-  if (reduced !== null) el.value = reduced;
-  const info = validateWebuiCustomPayload();
-  setParam('webui_custom_payload', el.value);
-  _webuiCustomPayloadApplied = el.value;
-  updateWebuiCustomPayloadIndicator();
-  const txt = (el.value || '').trim();
-  if (!txt) {
-    showToast('Custom Payload를 비웠습니다.', 'success');
-  } else if (info.valid) {
-    showToast(wasReduced
-      ? `전체 payload에서 alwayson_scripts ${info.count}개 추출·적용됨`
-      : `Custom Payload 적용됨 · alwayson 스크립트 ${info.count}개`, 'success');
-  } else {
-    // Backend _apply_custom_api_params runs _intelligent_json_corrector at generation time, so
-    // an imperfect paste is still usable — commit it, but don't call it valid.
-    showToast('적용됨 — JSON 형식 오류라 생성 시 자동 교정을 시도합니다.', 'warning');
-  }
+  webuiPayloadEditor?.close();   // 창의 onClose 가 Edit 단추로 초점을 돌린다
 }
 
 function onWebuiCustomPayloadInput() {
-  validateWebuiCustomPayload();
+  webuiPayloadEditor?.input();
 }
 
-function validateWebuiCustomPayload() {
-  const hint = $('webuiCustomPayloadHint');
-  const el = $('pWebuiCustomPayload');
-  if (!el) return { valid: true, count: 0 };
-  const txt = (el.value || '').trim();
-  if (!txt) {
-    if (hint) { hint.textContent = ''; hint.className = 'webui-custom-payload-hint'; }
-    return { valid: true, count: 0 };
-  }
-  try {
-    const obj = JSON.parse(txt);
-    const block = (obj && typeof obj === 'object' && obj.alwayson_scripts && typeof obj.alwayson_scripts === 'object')
-      ? obj.alwayson_scripts : obj;
-    const n = (block && typeof block === 'object' && !Array.isArray(block)) ? Object.keys(block).length : 0;
-    if (hint) { hint.textContent = `유효한 JSON · alwayson 스크립트 ${n}개`; hint.className = 'webui-custom-payload-hint ok'; }
-    return { valid: true, count: n };
-  } catch (e) {
-    if (hint) { hint.textContent = 'JSON 형식 오류 — 생성 시 자동 교정을 시도합니다'; hint.className = 'webui-custom-payload-hint warn'; }
-    return { valid: false, count: 0 };
-  }
+function applyWebuiCustomPayload(previewOnly = false) {
+  return webuiPayloadEditor?.apply(previewOnly);
 }
 
 function updateWebuiCustomPayloadIndicator() {
   const btn = $('pWebuiCustomEditBtn');
   if (!btn) return;
-  const txt = (_webuiCustomPayloadApplied || '').trim();
-  if (!txt) {
-    btn.textContent = 'Edit';
-    btn.classList.remove('has-payload');
-    btn.removeAttribute('title');
-    return;
+  const enabled = $('pWebuiCustomEnable').checked;
+  let label = 'off';
+  if (enabled) {
+    try {
+      // 옛 빌드가 저장한 바깥 괄호 없는 조각("ADetailer": {...})도 서버는 받아 보낸다 - 같은 식으로 세어 본다.
+      const raw = (_webuiCustomPayloadApplied || '').trim() || '{}';
+      let data;
+      try { data = JSON.parse(raw); } catch (err) { if (raw.startsWith('"')) data = JSON.parse(`{${raw}}`); else throw err; }
+      // 실제로 나가는 개수 - 검사 표에서 끈 스크립트는 세지 않는다
+      const off = new Set((_webuiCustomDisabled || []).map(name => String(name).toLowerCase()));
+      label = Object.keys(data.alwayson_scripts ?? data).filter(name => !off.has(name.toLowerCase())).length;
+    } catch { label = 'on'; }   // 셀 수 없을 뿐 - 맞는지는 Apply 검사 · 생성이 말한다
   }
-  try {
-    const obj = JSON.parse(txt);
-    const block = (obj && typeof obj === 'object' && obj.alwayson_scripts && typeof obj.alwayson_scripts === 'object')
-      ? obj.alwayson_scripts : obj;
-    const n = (block && typeof block === 'object' && !Array.isArray(block)) ? Object.keys(block).length : 0;
-    btn.textContent = `Edit · ${n}`;
-    btn.title = `적용된 alwayson 스크립트 ${n}개`;
-  } catch (e) {
-    btn.textContent = 'Edit · !';
-    btn.title = '적용된 payload가 JSON 형식 오류 — 생성 시 자동 교정을 시도합니다';
-  }
-  btn.classList.add('has-payload');
+  btn.textContent = `Edit · ${label}`;
+  btn.classList.toggle('has-payload', enabled && !!_webuiCustomPayloadApplied);
 }
 
 
@@ -6121,7 +8162,8 @@ function openComfyUiWeb() {
 
 function openComfyUiTools() {
   if (moduleLauncherControl && typeof moduleLauncherControl.openCategory === 'function') {
-    moduleLauncherControl.openCategory('comfyui_tools');
+    // 런처와 같은 기준 — ANIMA 전용 도구가 보이는 동안(관리형)은 그쪽을 연다
+    moduleLauncherControl.openCategory(animaLoraPanel?.isManaged?.() ? 'anima_tools' : 'comfyui_tools');
   }
 }
 
@@ -6147,12 +8189,19 @@ function _applyPromptSync(m) {
   const interactiveOwnsPrompt = interactivePanel?.isActive?.() && promptBeforeInteractive !== null;
   if (!interactiveOwnsPrompt && 'prompt' in m && m.prompt !== promptEdit.value) {
     promptEdit.value = m.prompt;
+    syncRefBypassVisibility();        // 서버가 칸을 덮었다(Random · 프리셋) - input 이 안 온다(리뷰 #8)
     // 서버 값(Random·프리셋 적용·파이프라인)이 칸을 덮었다 - 사용자 편집 표식을
     // 내린다. 안 내리면 남이 만든 프롬프트가 다음 flush 때 프리셋에 굳는다.
     _promptUserDirty = false;
   }
-  if ('negative_prompt' in m && m.negative_prompt !== negEdit.value) negEdit.value = m.negative_prompt;
+  const negativeReplaced = 'negative_prompt' in m && m.negative_prompt !== negEdit.value;
+  // 서버 값이 네거티브를 덮는다 - 사용자가 치던 글은 화면에서 사라진다. 표식을 내린다(메인 프롬프트와 같은 규칙).
+  // 안 내리면 걸려 있던 송신이 이 **서버 값**을 사용자 편집인 척 프리셋에 써 넣는다.
+  if (negativeReplaced) _negativeUserDirty = false;
+  if (negativeReplaced) negEdit.value = m.negative_prompt;
+  syncNegativeMirror();
   syncingPrompt = false;
+  checkPendingLinkArtist();
   updateMetaChips(m);
   applyPromptTokenPayload(m);
   updatePromptHighlight();
@@ -6176,6 +8225,7 @@ function syncPrompts(m) {
         && negEdit.value !== m.negative_prompt) {
       syncingPrompt = true;
       negEdit.value = m.negative_prompt;
+      syncNegativeMirror();
       syncingPrompt = false;
     }
     updateMetaChips(m);
@@ -6196,6 +8246,10 @@ function syncPrompts(m) {
   if (forceSync && m.stale_correction && promptEdit.value !== _lastSentPromptValue) {
     forceSync = false;
   }
+  // 이 창이 쥔 프리셋 이름이 낡았다는 뜻이기도 하다 - 새 이름을 받아 온다(`refreshPresetStamp`).
+  // ⚠️ 네거티브는 보낸 뒤에 더 친 글이 있어도 **덮는다**(메인 칸과 다르다). 그 칸의 글은 통째로 앞 프리셋의
+  //    네거티브라, 남겨 두면 다음 송신이 그것을 지금 프리셋에 써 넣는다 - 표식으로 막으려던 바로 그 일이다.
+  if (m.stale_correction) refreshPresetStamp();
 
   if (!forceSync && _isPromptEditingActive() && (promptChanged || negativeChanged)) {
     // 편집 중: 서버 값 버림. blur해도 자동 flush 안 함 (사용자 편집 보호).
@@ -6242,6 +8296,9 @@ function promptTextForSave() {
   // ⚠️ 인페인트 세션이 입력창을 가졌으면 화면의 것은 **세션 문장**이다. 그것을
   //    저장하면 사용자의 진짜 프롬프트가 사라진다 - 맡아 둔 원본을 돌려준다.
   if (inpaintOwnsPromptBox()) return promptBeforeInpaint;
+  // Draft 가 켜져 있으면 칸에 든 것은 **조립한 Draft 글**이다 - 원문(saved_prompt)을 보낸다.
+  //    서버는 원문과 같은 set_prompt 를 조용히 받는다(네거티브만 고친 경우 · DRAFT_MODE_API late set_prompt).
+  if (window.draftMode?.isActive?.()) return window.draftMode.savedPrompt();
   return promptBeforeInteractive !== null ? promptBeforeInteractive : promptEdit.value;
 }
 
@@ -6262,6 +8319,7 @@ function routePromptToOwner(text) {
 
 function onPromptEdit() {
   if (syncingPrompt) return;
+  syncRefBypassVisibility();          // 자동완성 · 삽입은 input 을 안 쏜다(리뷰 #8)
   _localPromptDirty = true;
   if (tokenDisplayControl) tokenDisplayControl.invalidatePromptCounts();
   updatePromptHighlight();
@@ -6275,7 +8333,9 @@ function onPromptEdit() {
     return;
   }
   if (promptSendTimer) clearTimeout(promptSendTimer);
-  promptSendTimer = setTimeout(() => {
+  // 보낼 일을 이름 붙여 쥐어 둔다 - 기다릴 이유가 없는 편집(칸을 벗어날 때 한 번 오는 저장)이
+  // `firePendingPromptSend` 로 **같은 일을 지금** 시킨다. 보내는 규칙을 두 벌로 만들지 않는다.
+  promptSendFire = () => {
     // 세션이 입력창을 가졌으면 **세션으로** 보낸다. 안 그러면 (a) 가상 문장이
     // 사용자의 진짜 프롬프트로 저장되거나 (b) 화면만 바뀌어 **유료 생성이 화면과
     // 달라진다**(Codex 리뷰 2026-08-29 HIGH 2).
@@ -6294,7 +8354,7 @@ function onPromptEdit() {
         // 네거티브를 선택된 프리셋에 반영한다. 이 함수는 메인 프롬프트 편집과
         // Interactive 블록 변경에서도 불리므로, 무조건 달면 화면에 떠 있던 남의
         // 네거티브가 프리셋에 굳는다(Codex 리뷰 2026-08-21).
-        ...(_negativeUserDirty ? {origin: 'edit'} : {}),
+        ...(_negativeUserDirty ? {origin: 'edit', negative_preset: _negativeDirtyPreset} : {}),
         // 메인 프롬프트의 표식은 **따로** 단다. `origin` 은 네거티브 전용이라
         // 겸용하면 한쪽 칸의 값이 다른 칸의 이름으로 프리셋에 들어간다.
         ...(_promptUserDirty ? {prompt_origin: 'edit', prompt_preset: _promptDirtyPreset} : {}),
@@ -6305,7 +8365,16 @@ function onPromptEdit() {
     }
     promptSendTimer = null;
     _localPromptDirty = false;
-  }, 500);
+  };
+  promptSendTimer = setTimeout(promptSendFire, 500);
+}
+
+/** 걸려 있는 프롬프트 · 네거티브 디바운스를 **지금** 보낸다(걸린 것이 없으면 아무 일도 없다). */
+function firePendingPromptSend() {
+  if (!promptSendTimer || typeof promptSendFire !== 'function') return;
+  clearTimeout(promptSendTimer);
+  promptSendTimer = null;
+  promptSendFire();
 }
 
 function applyPromptText(prompt) {
@@ -6316,6 +8385,7 @@ function applyPromptText(prompt) {
   syncingPrompt = true;
   promptEdit.value = String(prompt || '');
   syncingPrompt = false;
+  checkPendingLinkArtist();
   _localPromptDirty = false;
   // 남이 정해 준 프롬프트를 그대로 꽂는 자리다 - 사용자 편집 표식을 내린다.
   // 안 내리면 치던 중에 이 함수가 불렸을 때, 다음 프리셋 전환이 **이 값**을
@@ -6351,6 +8421,7 @@ function applyPromptFields(prompt, negative, {authored = false} = {}) {
   syncingPrompt = true;
   promptEdit.value = String(prompt || '');
   negEdit.value = String(negative || '');
+  syncNegativeMirror();
   syncingPrompt = false;
   _localPromptDirty = false;
   // 서버 값이 네거티브를 덮었다 - 사용자가 치던 것은 더 이상 화면에 없으므로
@@ -6378,15 +8449,55 @@ function applyPromptFields(prompt, negative, {authored = false} = {}) {
 
 // ---- Prompt syntax highlight (main prompt only) ----
 let currentMode = '';
-function updatePromptHighlight() { if (promptHighlighter) promptHighlighter.update(); }
+let viewpointControl = null;   // 구도 / 시점 제어 창(openViewpointControlTool) - 모드가 바뀌면 다시 그린다
+function updatePromptHighlight() {
+  if (promptHighlighter) promptHighlighter.update();
+}
 function syncPromptHighlight() { if (promptHighlighter) promptHighlighter.syncScroll(); }
 function applyPromptHighlightState() { if (promptHighlighter) promptHighlighter.applyState(); }
 
 function setNaiHighlightMode(mode) {
   currentMode = mode;
   if (promptHighlighter) promptHighlighter.setMode(mode);
+  // 구도 / 시점 제어 창의 글 칸은 모드마다 가중치 문법이 다르다(NAI `w::tag ::` · 그 밖 `(tag:w)`).
+  if (viewpointControl) viewpointControl.refresh();
+  extraPromptHighlighters.forEach(extra => extra.setMode(mode));
   // 캐릭터 프롬프트는 NAID4+ 전용 - 모드가 바뀌면 빠른 패널도 따라 사라진다.
   syncCharacterQuickPanelVisibility();
+}
+
+/** 메인 프롬프트가 아닌 칸에 **같은** 강조를 붙인다(리모컨의 PE 빠른 수정).
+ *
+ *  같은 코드·같은 색이라야 '메인과 동일' 이 시간이 지나도 참으로 남는다(사용자 지정).
+ *  ⚠️ `namePrefix` 를 인스턴스마다 달리 준다 - `CSS.highlights` 의 이름은 문서 전역이라
+ *     겹치면 나중 것이 앞의 색을 통째로 덮는다.
+ *  @returns {Promise<object|null>} 강조 손잡이 + `detach()`
+ */
+// `palette` = 'main'(메인 프롬프트 색 규칙) | 'pe'(PE 의 Prefix · Postfix - promptHighlighter.mjs 의 palette 참조).
+async function attachPromptHighlight(textarea, overlay, {palette = 'main'} = {}) {
+  await promptHighlighterReady;
+  if (!createPromptHighlighterFn || !textarea || !overlay) return null;
+  extraPromptHighlightSeq += 1;
+  const instance = createPromptHighlighterFn({
+    document,
+    promptEdit: textarea,
+    highlight: overlay,
+    escHtml,
+    namePrefix: `naia-phx${extraPromptHighlightSeq}-`,
+    getTagFilterState: tag => (quickFilter ? quickFilter.findTag(tag) : null),
+    palette,
+  });
+  extraPromptHighlighters.add(instance);
+  instance.setMode(currentMode || modeSelect.value || 'NAI');
+  if (promptHighlightIndexData) instance.setTagClassificationIndex(promptHighlightIndexData);
+  else schedulePromptHighlightIndexLoad();
+  return {
+    ...instance,
+    detach() {
+      extraPromptHighlighters.delete(instance);
+      instance.destroy();
+    },
+  };
 }
 
 // ---- Right panel top-level tabs ----
@@ -6419,6 +8530,100 @@ function getDetachedModuleGeometry(moduleId) {
   return DETACHED_MODULE_GEOMETRY[moduleId] || DEFAULT_DETACHED_MODULE_GEOMETRY;
 }
 
+/** [Artists] 탭 단추 전용 문(사용자 지정 2026-09-19).
+ *
+ *  리모컨이 없거나 접혀 있으면 **리모컨부터** 세우고 탭으로는 가지 않는다 - 조각이
+ *  전부 리모컨으로 옮겨 간 뒤로, 탭은 데이터를 관리하는 화면이지 작가를 보는 곳이
+ *  아니다. 판단은 탭 쪽이 한다(리모컨 상태를 아는 쪽이 거기다).
+ */
+/** [Characters] 탭 단추 전용 문(사용자 결정 2026-10-22: Artist 탭처럼).
+ *  창이 없거나 접혀 있으면 **떠 있는 Characters 창부터** 세우고 탭으로는 가지 않는다. 창이 펴져 있을 때 다시 누르면 탭으로
+ *  (옛 화면 - 상세 · 연속 생성). Find(퀵 패널)는 따로다 - 다만 슬롯 · 풀 · 생성은 Find 의 손잡이를 같이 쓴다. */
+let characterWindow = null;
+let characterWindowReady = null;
+// 퀵 패널 모듈이 아직 안 왔을 때 Characters 창의 단추가 조용히 사라지지 않게 - 도착을 기다렸다가 같은 손잡이를 부른다.
+const characterActionsWhenReady = new Proxy({}, {
+  get: (_target, name) => async (...args) => {
+    await characterQuickPanelReady;
+    const fn = characterQuickPanel?.characterActions?.[name];
+    if (typeof fn !== 'function') { showToast('캐릭터 패널을 아직 불러오지 못했습니다.', 'error'); return null; }
+    return fn(...args);
+  },
+});
+// Characters 창의 손잡이 = 퀵 패널 손잡이 + 가상 슬롯 [생성](생성 설정 창).
+const characterWindowActions = new Proxy({}, {
+  get: (_target, name) => {
+    if (name === 'generateVirtual') {
+      return async (group, character, variant = '') => (await ensureCharacterGenSettings())?.generateFor(group, character, variant);
+    }
+    if (name === 'mountGenOptions') {
+      return async container => (await ensureCharacterGenSettings())?.mountInto(container);
+    }
+    if (name === 'cancelGenOptions') return () => characterGenSettings?.cancelMount?.();
+    return (characterQuickPanel?.characterActions || characterActionsWhenReady)[name];
+  },
+});
+function ensureCharacterWindow() {
+  if (!characterWindowReady) {
+    characterWindowReady = import('./js/features/characterWindow.mjs?v=20261023-hid1')
+      .then(({createCharacterWindow}) => {
+        characterWindow = createCharacterWindow({
+          document, window, escHtml, showToast,
+          storage: localStorage,
+          getActions: () => characterWindowActions,
+          openExternalUrl: openUrlInSystemBrowser,
+          openCharacterPage: (group, character) => {
+            switchRightTab('characters');
+            void characterViewerReady.then(() => characterViewerControl?.openCharacter?.(group, character));
+          },
+        });
+        return characterWindow;
+      })
+      .catch(error => {
+        characterWindowReady = null;
+        console.error('Failed to initialize character window module', error);
+        return null;
+      });
+  }
+  return characterWindowReady;
+}
+function requestCharactersTab() {
+  // 모듈이 아직이면 불러서 창을 세운다(탭으로는 가지 않는다 - 첫 누름).
+  if (!characterWindow) { void ensureCharacterWindow().then(win => win?.open()); return; }
+  if (!characterWindow.requestTab()) return;
+  switchRightTab('characters');
+}
+
+// Thumb 창(사용자 결정 2026-10-26) - [Thumb] 탭은 창을 띄우거나 앞으로 가져오기만 한다. 옛 Thumb 탭 화면으로는 가지 않는다
+// (Bench 모드는 만들지 않기로 했다 - 옛 탭의 마크업 · thumbTab.mjs 는 지우지 않고 둔다).
+let thumbWindow = null;
+let thumbWindowReady = null;
+function ensureThumbWindow() {
+  if (!thumbWindowReady) {
+    thumbWindowReady = import('./js/features/thumbWindow.mjs?v=20261121-rv1')
+      .then(({createThumbWindow}) => {
+        thumbWindow = createThumbWindow({document, window, escHtml, showToast});
+        return thumbWindow;
+      })
+      .catch(error => {
+        thumbWindowReady = null;
+        console.error('Failed to initialize thumb window module', error);
+        return null;
+      });
+  }
+  return thumbWindowReady;
+}
+function requestThumbTab() {
+  void ensureThumbWindow().then(win => win?.open());
+}
+
+function requestArtistsTab() {
+  if (artistThumbControl && typeof artistThumbControl.requestArtistsTab === 'function') {
+    if (!artistThumbControl.requestArtistsTab()) return;
+  }
+  switchRightTab('artists');
+}
+
 function switchRightTab(tabName, options = {}) {
   // 모바일(<768px): 우측 탭 스트립을 숨기고 항상 Result 고정 — 다른 탭으로
   // 전환되면 되돌아올 UI가 없다. (탭 기능은 리모트 패널로 대체 예정)
@@ -6447,6 +8652,10 @@ function switchRightTab(tabName, options = {}) {
   }
   // 캐릭터 퀵 패널은 Result 위에만 얹힌다 - 탭이 바뀌면 즉시 물러나야 한다.
   syncCharacterQuickPanelVisibility();
+  // Assets 신 사양(V5)의 덮개도 탭을 따라 오르내린다 - Assets 를 떠나면 걷힌다.
+  syncAssetsV5Mode(activeTab);
+  // Presets 벤치 덮개도 같다 - Presets 탭에서만 왼쪽 프롬프트 열을 덮는다.
+  syncPresetBenchMode(activeTab);
   return activeTab;
 }
 
@@ -6598,11 +8807,6 @@ function collectModuleSnapshotState(moduleId) {
         stop_on_match: stopOnMatch ? !!stopOnMatch.checked : !!currentOptions.stop_on_match,
       };
     }
-  } else if (moduleId === 'e621_event') {
-    const search = document.getElementById('e621SearchInput');
-    const testbench = document.getElementById('e621Testbench');
-    if (search) state.search_text = search.value;
-    if (testbench) state.testbench = testbench.value;
   } else if (moduleId === 'img2img') {
     const mainPrompt = document.getElementById('img2imgMainPrompt');
     const negativePrompt = document.getElementById('img2imgNegativePrompt');
@@ -6734,7 +8938,7 @@ function guardTransferredModuleState(moduleId, delayMs = 900) {
   transferredModuleStateGuard.moduleId = moduleId;
   transferredModuleStateGuard.until = Date.now() + delayMs;
   transferredModuleStateGuard.timer = setTimeout(() => {
-    if (currentModuleId === moduleId) requestModuleState(moduleId);
+    if (currentModuleId === moduleId || isWindowModuleOpen(moduleId)) requestModuleState(moduleId);
     if (transferredModuleStateGuard.moduleId === moduleId) {
       transferredModuleStateGuard = {moduleId: '', until: 0, timer: null};
     }
@@ -6802,10 +9006,10 @@ function initializeDetachedShell() {
 
 // ---- Result history (Desktop History mirror) ----
 function initViewer() { if (resultHistory) resultHistory.initViewer(); }
-function closeViewerLightbox() { if (resultHistory) resultHistory.closeLightbox(); }
-function onLightboxClick(event) { if (resultHistory) resultHistory.onLightboxClick(event); }
 function onViewerNewImage(message) {
-  if (resultHistory) resultHistory.onNewImage(message);
+  // 비운 뒤에 늦게 온 이전 세대 알림이면 레일이 false 를 준다 - History 창도 받지 않는다.
+  const acceptedNew = resultHistory ? resultHistory.onNewImage(message) : true;
+  if (outputSearchWindow && acceptedNew !== false) outputSearchWindow.sessionEvent('new', message);
   // 방금 생성한 조합에 썸네일이 붙었을 수 있다 — 목록이 열려 있을 때만 다시 읽는다.
   if (interactiveAssetsPanel) interactiveAssetsPanel.refresh();
   // 씬 카드도 방금 썸네일이 붙었을 수 있다 - 열려 있을 때만 다시 읽는다.
@@ -6826,6 +9030,7 @@ function onViewerHistoryRemoved(message) {
     releaseLatestResultBuffers();
   }
   if (resultHistory) resultHistory.onRemoved(message);
+  if (outputSearchWindow) outputSearchWindow.sessionEvent('removed', message);
   // 캐릭터 에셋 벤치 후보는 history_id로 저장한다 - 퇴출되면 만료 표시.
   if (characterAssetControl && typeof characterAssetControl.handleHistoryRemoved === 'function') {
     characterAssetControl.handleHistoryRemoved(message);
@@ -6836,6 +9041,7 @@ function onViewerHistoryCleared(message) {
   // 낡은 세대의 알림이면 컨트롤러가 false 를 준다 — 그때는 현재 결과를 건드리면 안 된다
   // (이미 그 뒤에 도착한 정상 이미지의 blob/메타를 날려 버린다).
   if (!resultHistory || !resultHistory.onCleared(message)) return;
+  if (outputSearchWindow) outputSearchWindow.sessionEvent('cleared', message);
   // 서버의 current asset 이 사라졌으므로 object URL/blob/meta 도 함께 놓는다
   // (삭제 경로와 같은 정리 — 안 하면 지운 결과가 메모리에 남는다).
   releaseLatestResultBuffers();
@@ -6845,17 +9051,182 @@ function onViewerHistoryCleared(message) {
   renderResultUnsavedActions(null);
 }
 function jumpToLatestViewerImage() { if (resultHistory) resultHistory.jumpToLatest(); }
-function openViewerPopup() { if (resultHistory) resultHistory.openPopup(); }
-function closeViewerPopup() { if (resultHistory) resultHistory.closePopup(); }
-function navViewerPopup(direction) { if (resultHistory) resultHistory.navPopup(direction); }
-function toggleLightboxPrompt(forceVisible) { if (resultHistory) resultHistory.toggleLightboxPrompt(forceVisible); }
+// 히스토리 칸 머리의 ↗ = History 창(11-22). 옛 히스토리 브라우저 팝업을 Output Search 와 합쳤다 - 진입로는 이것 하나다.
+function openViewerPopup() { openOutputSearch('session'); }
+// History 창 - [이번 세션 | 전체] 범위로 그림을 태그로 찾는 떠 있는 창. 처음 누를 때 불러온다.
+// 본문은 외부 브라우저 화면(output-search.html)과 같은 js/features/outputSearch.mjs 다.
+let outputSearchWindow = null;
+let outputSearchLoading = null;
+function openOutputSearch(scope = 'session') {
+  if (outputSearchWindow) { outputSearchWindow.toggle(scope); return; }
+  if (outputSearchLoading) return;
+  // 이번 세션의 손(삭제 · 저장 · 메인에 띄우기 · 바인딩)은 히스토리 컨트롤러가 쥔다 - 그것이 뜬 뒤에 만든다.
+  outputSearchLoading = Promise.all([import('./js/features/outputSearchWindow.mjs?v=20261123-review5'), resultHistoryReady])
+    .then(([{createOutputSearchWindow}]) => {
+      outputSearchWindow = createOutputSearchWindow({
+        document, window, showToast,
+        confirmDialog: (message, options) => showConfirmDialog(message, options),
+        // 메타데이터 뷰어의 [프롬프트/네거티브 적용] 과 같은 길 - 세션이 입력창을 가졌으면 세션으로 간다.
+        applyPrompt: payload => applyMetadataPrompt(payload),
+        // 그림에서 불러오기(11-23) - 우클릭 메뉴와 같은 모드 문. [프롬프트 넣기] 도 이 길로 간다.
+        loadImage: (ref, kind, options) => loadFromImage(ref, kind, options),
+        loadState: ref => imageLoadState(ref),
+        showMetadata: ref => showImageMetadataInTab(ref),
+        openExternalUrl: openUrlInSystemBrowser,
+        session: resultHistory ? resultHistory.sessionActions : null,
+      });
+      outputSearchWindow.open(scope);
+    })
+    .catch(error => {
+      console.error('Failed to open Output Search', error);
+      showToast('Output Search 를 열지 못했습니다.', 'error');
+    })
+    .finally(() => { outputSearchLoading = null; });
+}
 function viewerThumbClick(relPath) { if (resultHistory) resultHistory.thumbClick(relPath); }
 function navViewer(direction) { if (resultHistory) resultHistory.navViewer(direction); }
 function hideViewerNav() { if (resultHistory) resultHistory.hideNav(); }
-function toggleVpPrompt(checked) { if (resultHistory) resultHistory.togglePopupPrompt(checked); }
 function openResultFolder() { if (resultHistory) resultHistory.openFolder(); }
 function requestResultEnhance() { if (resultEnhance) resultEnhance.request(); }
 function refreshMetadataViewer() { if (metadataViewer) metadataViewer.refresh(); }
+
+// ── 그림에서 불러오기 · 모드 문(11-23) ─────────────────────────────────────────
+// 우클릭 '불러오기' 묶음 · History 창이 함께 쓴다. 메타를 받아 **모드 문**을 본 뒤 메타데이터 뷰어 단추와
+// 같은 함수로 넣는다. 다른 모드 · 모드 불명 그림은 막는다(사용자 지정 11-23 - ANIMA 와 외부 ComfyUI 도 다른 모드).
+let generationModeGate = null;
+const generationModeGateReady = import('./js/features/generationModeGate.mjs?v=20261123-loadgate')
+  .then(mod => { generationModeGate = mod; return mod; });
+// 지금 모드 - ANIMA 는 COMFYUI + 관리형 엔진이다(셀렉트 값은 둘 다 COMFYUI).
+function currentGenerationMode() {
+  const mode = String(currentMode || modeSelect?.value || '').toUpperCase();
+  return mode === 'COMFYUI' && isAnimaManagedMode() ? 'ANIMA' : mode;
+}
+function imageRefFromContext(context = {}) {
+  const path = context.path || '';
+  let metadataUrl = context.metadataUrl
+    || (path ? `/api/viewer/meta?path=${encodeURIComponent(path)}&full=1`
+      : (context.source === 'current' ? '/api/result/metadata' : ''));
+  // 자산 정보가 주는 메타 주소는 요약판이다(설정 · 캐릭터가 빠진다) - 메타데이터 탭처럼 전체판을 읽는다.
+  if (/^\/api\/history\/meta\/[^?]+$/.test(metadataUrl)) metadataUrl += '?full=1';
+  else if (metadataUrl.startsWith('/api/viewer/meta') && !/[?&]full=/.test(metadataUrl)) {
+    metadataUrl += (metadataUrl.includes('?') ? '&' : '?') + 'full=1';
+  }
+  return {metadataUrl, label: context.label || path || '', imageUrl: context.imageSrc || ''};
+}
+// 메뉴를 열 때 받은 메타를 누를 때 다시 쓴다 - 같은 그림을 두 번 받지 않게 잠깐만 쥔다.
+// 히스토리 id 주소만 쥔다 - '/api/result/metadata' 는 새 그림이 오면, 색인 행 주소는 색인 압축 때, 파일 경로 주소는
+// 파일을 갈아 끼우면 가리키는 것이 바뀐다(Codex 리뷰 2차 M9).
+const imageMetaCache = new Map();
+function fetchImageMeta(url) {
+  const cacheable = url.startsWith('/api/history/meta/');
+  const hit = cacheable ? imageMetaCache.get(url) : null;
+  if (hit && Date.now() - hit.at < 15000) return hit.promise;
+  const promise = fetch(url).then(async response => {
+    if (!response.ok) {
+      let message = `메타데이터를 읽지 못했습니다 (HTTP ${response.status})`;
+      try {
+        const body = await response.json();
+        if (body?.error || body?.detail) message = String(body.error || body.detail);
+      } catch (_) { /* 본문 없음 */ }
+      throw new Error(message);
+    }
+    return response.json();
+  });
+  if (cacheable) {
+    imageMetaCache.set(url, {at: Date.now(), promise});
+    promise.catch(() => imageMetaCache.delete(url));
+    if (imageMetaCache.size > 24) imageMetaCache.delete(imageMetaCache.keys().next().value);
+  }
+  return promise;
+}
+const METADATA_SETTING_KEYS = ['resolution', 'steps', 'cfg_scale', 'cfg_rescale', 'seed', 'sampler', 'scheduler', 'model',
+  'enable_hr', 'hr_scale', 'hr_upscaler', 'denoising_strength', 'hires_steps', 'hr_cfg', 'sm', 'sm_dyn', 'VAR+'];
+async function buildImageLoadPayload(ref) {
+  if (!ref?.metadataUrl) throw new Error('불러올 메타데이터가 없습니다.');
+  const [data, gate] = await Promise.all([fetchImageMeta(ref.metadataUrl), generationModeGateReady]);
+  await metadataViewerReady;
+  if (!metadataViewer?.actionPayloadFor) throw new Error('메타데이터 뷰어가 준비되지 않았습니다.');
+  const payload = metadataViewer.actionPayloadFor(data, {kind: 'url', url: ref.metadataUrl, label: ref.label, imageUrl: ref.imageUrl});
+  // 설정은 옛 '생성 설정 복원' 이 읽던 값(WEBUI hires 등)을 함께 싣는다 - 뷰어 표는 그 칸을 안 가진다.
+  const extra = resultImageActions?.buildMetadataActionPayload?.(data, {})?.params || {};
+  payload.params = {...payload.params, ...extra};
+  return {payload, block: gate.loadBlockReason(payload.generationMode, currentGenerationMode())};
+}
+function imageLoadHas(payload) {
+  const characters = (payload.characters || []).some(character => String(character ?? '').trim());
+  const params = payload.params || {};
+  return {
+    prompt: Boolean(payload.prompt || payload.negative),
+    settings: METADATA_SETTING_KEYS.some(key => params[key] !== undefined && params[key] !== null && params[key] !== ''),
+    characters,
+    char_settings: characters,
+    vibe: Boolean(payload.vibeTransfer?.reference_image_multiple?.length),
+  };
+}
+async function imageLoadState(ref) {
+  if (!ref?.metadataUrl) return null;
+  const {payload, block} = await buildImageLoadPayload(ref);
+  return {block, mode: payload.generationMode, has: imageLoadHas(payload)};
+}
+// `authored`: 사용자가 우클릭 '불러오기' 로 **골라서** 넣었다 - 옛 '프롬프트 불러오기'(onLoadPrompt)처럼 프리셋에도
+// 반영한다. History 창의 [프롬프트 넣기] 는 예전처럼 반영하지 않는다(applyMetadataPrompt 그대로).
+async function loadFromImage(ref, kind, {authored = false} = {}) {
+  let built;
+  try {
+    built = await buildImageLoadPayload(ref);
+  } catch (error) {
+    showToast(error?.message || '메타데이터를 읽지 못했습니다.', 'error');
+    return false;
+  }
+  // 누른 지금의 모드로 본 결과다(메뉴를 연 뒤 모드가 바뀌었어도).
+  const {payload, block} = built;
+  if (block) {
+    showToast(block, 'error');
+    return false;
+  }
+  switch (kind) {
+    case 'prompt':
+      if (!payload.prompt && !payload.negative) {
+        showToast('이 그림에는 프롬프트가 없습니다.', 'error');
+        return false;
+      }
+      // 세션 · Interactive · Draft 가 입력창을 가졌으면 칸의 글은 그쪽 것이다 - 표식 전송(promptTextForSave)은 칸이
+      // 아니라 맡아 둔 원문을 보내므로 메타데이터 탭처럼 applyMetadataPrompt 만 쓴다(Codex 리뷰 3차 M11).
+      const boxOwned = inpaintOwnsPromptBox() || promptBeforeInteractive !== null || Boolean(window.draftMode?.isActive?.());
+      if (!authored || boxOwned) {
+        applyMetadataPrompt(payload);
+        return true;
+      }
+      // 칸만 채우고(표식은 내려간다) 표식을 다시 세워 **지금 한 번** 보낸다(Codex 리뷰 11-23 M11 · 2차).
+      _metadataPromptSendHeld = true;
+      try { applyMetadataPrompt(payload); } finally { _metadataPromptSendHeld = false; }
+      if (payload.negative != null) markNegativeEdited();
+      onPromptAuthoredEdit();
+      firePendingPromptSend();
+      return true;
+    case 'settings':
+      return applyMetadataSettings(payload) > 0;
+    case 'characters':
+      await applyMetadataCharacters(payload, {withSettings: false});
+      return true;
+    case 'char_settings':
+      await applyMetadataCharacters(payload, {withSettings: true});
+      return true;
+    case 'vibe':
+      applyMetadataVibeTransfer(payload);
+      return true;
+    default:
+      return false;
+  }
+}
+// History 창 전체 범위 그림의 메타를 우측 메타데이터 탭에 띄운다.
+async function showImageMetadataInTab(ref) {
+  await metadataViewerReady;
+  if (!metadataViewer?.loadUrl || !ref?.metadataUrl) return false;
+  switchRightTab('pngInfo', {skipMetadataRefresh: true});
+  metadataViewer.loadUrl(ref.metadataUrl, ref.label, {imageUrl: ref.imageUrl});
+  return true;
+}
 
 // 결과 화면의 [Upscale] — 우클릭 메뉴의 'NAI 2x 업스케일' 과 **같은 경로**다
 // (`result_upscale` 커맨드). 자주 쓰는 것을 메뉴 두 단계 안쪽에 두지 않으려고
@@ -6952,7 +9323,9 @@ function requestResultInpaint() {
   //    사라지지만, 여는 입구와 닫는 입구를 하나로 두는 쪽을 택했다.
   if (virtualCharacterSession()) {
     closeInpaintSettings();
-    inpaintCanvasControl?.requestClose?.();
+    // 캔버스 모듈이 없으면 requestClose 가 없다 - 그래도 닫혀야 한다.
+    if (inpaintCanvasControl?.requestClose) inpaintCanvasControl.requestClose();
+    else img2imgClose();
     return;
   }
   const shown = !!(preview && preview.classList.contains('show'));
@@ -7018,122 +9391,11 @@ async function openNaiDirector(presetContext = null) {
   });
 }
 
-async function openOllamaAssistant() {
-  await ollamaAssistantPopupReady;
-  if (!ollamaAssistantPopup) {
-    showToast('Ollama 모듈을 불러오지 못했습니다.', 'error');
-    return;
-  }
-  ollamaAssistantPopup.open();
+if (assistTab) {
+  assistTab.addEventListener('mousedown', event => event.preventDefault());   // 포커스는 Assist 입력칸이 가져간다
+  assistTab.addEventListener('click', () => window.assistPanel?.toggle?.());
 }
-async function openOllamaChat() {
-  await ollamaChatPopupReady;
-  if (!ollamaChatPopup) {
-    showToast('Ollama Chat 모듈을 불러오지 못했습니다.', 'error');
-    return;
-  }
-  ollamaChatPopup.open();
-}
-if (ollamaBtn) {
-  // [Ollama] 한 칸으로 합쳤다(사용자 지정). 예전에는 [Ollama Assist][Chat] 두 칸이
-  // 상단 바를 먹고 있었다 - 자주 쓰이지 않는 기능이라 자리를 돌려준다.
-  //
-  // 재클릭 = 토글이라는 **기존 동작은 지킨다**: 둘 중 하나가 열려 있으면 그것을 닫고,
-  // 아무것도 안 열려 있을 때만 무엇을 열지 묻는다. 열려 있는데도 대화상자를 띄우면
-  // 닫으려고 누른 사용자가 한 번 더 골라야 한다.
-  ollamaBtn.addEventListener('click', async () => {
-    await Promise.all([ollamaAssistantPopupReady, ollamaChatPopupReady]);
-    const assistOpen = Boolean(ollamaAssistantPopup?.isOpen?.());
-    const chatOpen = Boolean(ollamaChatPopup?.isOpen?.());
-    if (assistOpen || chatOpen) {
-      if (assistOpen) ollamaAssistantPopup.close();
-      if (chatOpen) ollamaChatPopup.close();
-      return;
-    }
-    // 모달이 아니라 **버튼에 붙는 드롭다운**이다(사용자 지정: Quick Filter 칩 메뉴처럼).
-    // 런처를 여는 데 화면을 덮는 모달은 과했다.
-    if (ollamaMenuEl) closeOllamaMenu();
-    else openOllamaMenu();
-  });
-}
-
-let ollamaMenuEl = null;
-let ollamaMenuDismiss = null;
-
-function closeOllamaMenu() {
-  if (ollamaMenuDismiss) {
-    document.removeEventListener('mousedown', ollamaMenuDismiss, true);
-    document.removeEventListener('keydown', ollamaMenuDismiss, true);
-    window.removeEventListener('resize', ollamaMenuDismiss, true);
-    window.removeEventListener('scroll', ollamaMenuDismiss, true);
-    ollamaMenuDismiss = null;
-  }
-  ollamaMenuEl?.remove();
-  ollamaMenuEl = null;
-  ollamaBtn?.classList.remove('is-menu-open');
-}
-
-/** [Ollama] 아래(자리가 없으면 위)에 붙는 두 줄짜리 드롭다운.
- *
- *  ⚠️ **body 에 붙이고 fixed 로 놓는다.** 감싸는
- *  `.assistants-ollama-segment` 가 `overflow: hidden` 이라(두 칸이던 시절의 테두리
- *  처리) 그 안에 그리면 메뉴가 잘린다.
- */
-function openOllamaMenu() {
-  if (!ollamaBtn) return;
-  ollamaMenuEl = document.createElement('div');
-  ollamaMenuEl.className = 'ollama-menu';
-  ollamaMenuEl.setAttribute('role', 'menu');
-  ollamaMenuEl.innerHTML = `
-    <button type="button" class="ollama-menu-btn" role="menuitem" data-ollama-pick="assist">
-      <b>Assist</b><span>프롬프트를 읽어 태그 추천·보강</span>
-    </button>
-    <button type="button" class="ollama-menu-btn" role="menuitem" data-ollama-pick="chat">
-      <b>Chat</b><span>모델과 자유롭게 대화</span>
-    </button>`;
-  document.body.appendChild(ollamaMenuEl);
-  ollamaBtn.classList.add('is-menu-open');
-
-  const rect = ollamaBtn.getBoundingClientRect();
-  const mw = ollamaMenuEl.offsetWidth;
-  const mh = ollamaMenuEl.offsetHeight;
-  const margin = 6;
-  let left = Math.max(margin, Math.min(rect.left, window.innerWidth - mw - margin));
-  // 아래에 자리가 없으면 버튼 위로 뒤집는다 — 이 줄은 화면 아래쪽에 있다.
-  let top = rect.bottom + 4;
-  if (top + mh > window.innerHeight - margin) top = Math.max(margin, rect.top - mh - 4);
-  ollamaMenuEl.style.left = `${Math.round(left)}px`;
-  ollamaMenuEl.style.top = `${Math.round(top)}px`;
-
-  ollamaMenuEl.addEventListener('click', async event => {
-    const btn = event.target.closest('[data-ollama-pick]');
-    if (!btn) return;
-    const pick = btn.dataset.ollamaPick;
-    closeOllamaMenu();
-    if (pick === 'assist') openOllamaAssistant();
-    else if (pick === 'chat') openOllamaChat();
-  });
-
-  ollamaMenuDismiss = event => {
-    if (event.type === 'keydown') {
-      if (event.key === 'Escape') { closeOllamaMenu(); ollamaBtn?.focus(); }
-      return;
-    }
-    if (event.type === 'mousedown') {
-      // 버튼 자신은 그 클릭이 토글을 처리한다 — 여기서 닫으면 곧바로 다시 열린다.
-      if (ollamaMenuEl?.contains(event.target) || ollamaBtn?.contains(event.target)) return;
-    }
-    closeOllamaMenu();
-  };
-  // ⚠️ 캡처 단계로 듣는다. 아래 어딘가가 `stopPropagation()` 을 하면 버블로는 못 듣고
-  //    메뉴가 열린 채로 남는다.
-  document.addEventListener('mousedown', ollamaMenuDismiss, true);
-  document.addEventListener('keydown', ollamaMenuDismiss, true);
-  window.addEventListener('resize', ollamaMenuDismiss, true);
-  window.addEventListener('scroll', ollamaMenuDismiss, true);
-  ollamaMenuEl.querySelector('.ollama-menu-btn')?.focus();
-}
-tagSearchPopupReady = import('./js/features/tagSearchPopup.mjs?v=20260825-comp3')
+tagSearchPopupReady = import('./js/features/tagSearchPopup.mjs?v=20260919-search-more')
   .then(({createTagSearchPopup}) => {
     tagSearchPopup = createTagSearchPopup({
       document,
@@ -7147,8 +9409,17 @@ tagSearchPopupReady = import('./js/features/tagSearchPopup.mjs?v=20260825-comp3'
   .catch(error => {
     console.error('Failed to initialize Tag Search popup', error);
   });
+async function openTagSearchAll(query) {
+  await tagSearchPopupReady;
+  if (!tagSearchPopup) {
+    showToast('Tag Search 모듈을 불러오지 못했습니다.', 'error');
+    return;
+  }
+  const text = String(query || '').replace(/^(?:artist:|character:|copyright:|@)\s*/i, '').trim();
+  tagSearchPopup.open({query: text});
+}
 if (tagSearchBtn) {
-  // 재클릭 = 토글(Ollama·Interactive 와 같은 규약).
+  // 재클릭 = 토글(Assist·Interactive 와 같은 규약).
   tagSearchBtn.addEventListener('click', async () => {
     await tagSearchPopupReady;
     if (!tagSearchPopup) {
@@ -7187,6 +9458,38 @@ if (memoBtn) {
   });
 }
 
+// 와일드카드 청크 — Memo 와 같은 자리·같은 옷(사용자 지정 2026-09-03).
+// ⚠️ 이 창이 생기기 전까지 인스턴트 키를 고칠 길이 **아예 없었다** - 옛 `instant_wildcard`
+//    모듈 팝업은 런처에 없고 여는 호출이 0건이었다(실측).
+wildcardChunkPopupReady = import('./js/features/wildcardChunkPopup.mjs?v=20260903-chunk6')
+  .then(({createWildcardChunkPopup}) => {
+    wildcardChunkPopup = createWildcardChunkPopup({
+      document,
+      window,
+      escHtml,
+      showToast,
+      confirmDialog: showConfirmDialog,
+      promptDialog: showPromptDialog,
+      setModuleParam,
+      requestModuleState,
+      onInsertText: insertTagIntoPrompt,
+    });
+  })
+  .catch(error => {
+    console.error('Failed to initialize Wildcard Chunk popup', error);
+  });
+const wcChunkBtn = $('wcChunkBtn');
+if (wcChunkBtn) {
+  wcChunkBtn.addEventListener('click', async () => {
+    await wildcardChunkPopupReady;
+    if (!wildcardChunkPopup) {
+      showToast('청크 모듈을 불러오지 못했습니다.', 'error');
+      return;
+    }
+    wildcardChunkPopup.toggle();
+  });
+}
+
 function loadMetadataImageBlob(blob, label = 'Input Image') {
   if (!metadataViewer || typeof metadataViewer.loadImageBlob !== 'function') {
     showToast('Metadata viewer is not ready', 'error');
@@ -7217,13 +9520,24 @@ function bindMetadataImageDropTarget() {
 
 function applyMetadataPrompt(payload) {
   if (!payload) return;
+  // 인페인트 세션이 입력창을 가졌으면 프롬프트 · 네거티브 **둘 다** 세션으로 간다. 네거티브만 숨은 메인 칸에
+  // 쓰면 세션 네거티브는 옛 값으로 남아 다음 생성에 쓰인다(Codex 리뷰 11-23 H5).
+  const sessionOwns = inpaintOwnsPromptBox();
   if (promptEdit && payload.prompt != null) {
     promptEdit.value = payload.prompt || '';
     // 이미지에서 불러온 값이지 사용자가 친 것이 아니다 - 프리셋에 넣지 않는다.
     _promptUserDirty = false;
   }
-  if (negEdit && payload.negative != null) {
+  if (payload.negative != null && sessionOwns) {
+    const value = payload.negative || '';
+    const box = document.getElementById('sessionNegEdit');
+    if (box) box.value = value;
+    sessionNegSent = value;
+    sessionNegSentAt = Date.now();
+    setModuleParam('img2img', 'negative_prompt', value);
+  } else if (negEdit && payload.negative != null) {
     negEdit.value = payload.negative || '';
+    syncNegativeMirror();
     // 이미지에서 불러온 값이지 사용자가 친 것이 아니다 - 프리셋에 넣지 않는다.
     _negativeUserDirty = false;
   }
@@ -7239,7 +9553,7 @@ function applyMetadataPrompt(payload) {
   // 사용자의 진짜 프롬프트로 저장되거나 (b) 화면만 바뀌어 **유료 생성이 화면과
   // 달라진다**(Codex 리뷰 2026-08-29 HIGH 2).
   if (routePromptToOwner(promptEdit.value)) return;
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (!_metadataPromptSendHeld && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({
       type: 'set_prompt',
       prompt: promptEdit.value,
@@ -7287,6 +9601,17 @@ function applyMetadataParamValue(key, value) {
   return true;
 }
 
+// 내장 모델 키 전부(고르는 칸에 안 보이는 F/C 포함) · 옛 계보 키 -> 지금 키.
+// 백엔드 `core/nai_model_contract.py` 의 `BUILTIN_NAI_MODEL_SPECS` · `NAI_LEGACY_KEY_ALIASES` 사본이다
+// - 어긋나면 `tests/test_nai_legacy_model_keys.py` 가 잡는다.
+const NAI_BUILTIN_MODEL_KEYS = [
+  'NAID5F', 'NAID5FM', 'NAID5C', 'NAID4.5F', 'NAID4.5C', 'NAID4.5',
+  'NAID4.0F', 'NAID4.0C', 'NAID4', 'NAID3',
+];
+const NAI_LEGACY_MODEL_KEY_ALIASES = new Map([
+  ['NAID5.0F', 'NAID5F'], ['NAID5.0C', 'NAID5C'],
+]);
+
 // NAI 생성물 메타데이터의 모델 표기를 **모델 키**로 되돌린다. 못 알아보면 ''.
 //
 // NAI 가 PNG 에 남기는 것(실측 2026-08-22, V5 생성물):
@@ -7298,13 +9623,31 @@ function applyMetadataParamValue(key, value) {
 // 백엔드 SSOT 는 `core/nai_model_contract.py::nai_key_from_metadata` 이고,
 // 여기는 그 규칙의 프런트 사본이다 - 새 모델을 추가하면 **양쪽을 같이** 고쳐야 한다
 // (테스트 `test_nai_model_from_metadata.py` 가 계약 쪽을 지킨다).
+//
+// ⚠️ **키처럼 생겼다고 통과시키지 않는다.** 예전에는 `NAID` 로 시작하면 무엇이든 그대로
+// 돌려줬는데, 옛 계보(Dev0714)의 V5 키 `NAID5.0F` 가 그 길로 들어와 드롭다운에 박히고
+// 생성이 `등록되지 않은 NAI 모델 키입니다: NAID5.0F` 로 막혔다(사용자 제보 2026-10-21).
+// 아는 키(내장 · 옛 계보 별칭 · 레지스트리가 보내 준 사용자 모델)만 받는다.
 function naiModelKeyFromMetadataText(raw) {
   const text = String(raw || '').trim();
   if (!text) return '';
-  if (/^NAID/i.test(text)) return text;
+  const upper = text.toUpperCase();
+  if (NAI_BUILTIN_MODEL_KEYS.includes(upper)) return upper;
+  // 사용자 등록 모델은 **글자 그대로** 있을 때만. 대소문자를 풀면 wire 이름
+  // (`nai-diffusion-5-full`)이 같은 글자의 커스텀 키로 둔갑한다(백엔드와 같은 함정).
+  // ⚠️ 옛 계보 별칭보다 **먼저** 본다 - v2.0.60 까지는 `NAID5.0F` 를 커스텀 키로 등록할 수 있었다(업데이트 호환 리뷰 P1).
+  if (naiModelMetaByKey.has(text)) return text;
+  if (NAI_LEGACY_MODEL_KEY_ALIASES.has(upper)) return NAI_LEGACY_MODEL_KEY_ALIASES.get(upper);
+  // ⚠️ **키 모양인데 모르는 것은 아래 부분 문자열 추론으로 넘기지 않는다.** NAI 가 PNG 에 남기는 것은
+  // 라벨(공백 있음) · wire 이름(소문자)이고, 공백 없는 대문자 · `NAID…` 는 키다. 넘기면 지운 커스텀 모델
+  // `NAID-NAI-DIFFUSION-5-FULL` 이 `nai-diffusion-5-full` 을 품었다고 V5 Full 로 둔갑해 다른 모델로 돈이
+  // 나간다(Codex 리뷰). 모르면 '' - 지금 고른 모델을 둔다.
+  if (!/\s/.test(text) && (text === upper || /^NAID/i.test(text))) return '';
   const lowered = text.toLowerCase();
   // 해시가 가장 정확하다 - V4 는 Full/Curated 의 라벨이 같아 해시로만 갈린다.
   const hashes = [
+    // V5 Full Medium 은 표시 라벨이 Full 과 같다 - 해시로만 갈린다(t2i·i2i / 인페인트 모델).
+    ['70ab5786', 'NAID5FM'], ['93f4bd30', 'NAID5FM'], ['657484a5', 'NAID5F'],
     ['0adf9ab7', 'NAID5F'], ['4bde2a90', 'NAID4.5F'], ['c02d4f98', 'NAID4.5C'],
     ['7abffa2a', 'NAID4.0C'], ['37442fca', 'NAID4.0F'],
   ];
@@ -7313,10 +9656,12 @@ function naiModelKeyFromMetadataText(raw) {
   // 와이어 이름 -> 라벨 -> 계열. 각 단계에서 **긴 것부터** 봐야
   // 'nai-diffusion-4-full' 이 '...-4-5-full' 을, 'v4' 가 'v4.5' 를 안 삼킨다.
   const table = [
+    ['nai-diffusion-5-full-medium', 'NAID5FM'],     // Full 보다 **앞** - 긴 것부터
     ['nai-diffusion-5-curated', 'NAID5C'], ['nai-diffusion-5-full', 'NAID5F'],
     ['nai-diffusion-4-5-curated', 'NAID4.5C'], ['nai-diffusion-4-5-full', 'NAID4.5F'],
     ['nai-diffusion-4-curated', 'NAID4.0C'], ['nai-diffusion-4-full', 'NAID4.0F'],
     ['nai-diffusion-3', 'NAID3'],
+    ['novelai diffusion v5 full medium', 'NAID5FM'],
     ['novelai diffusion v5 curated', 'NAID5C'], ['novelai diffusion v5 full', 'NAID5F'],
     ['novelai diffusion v4.5 curated', 'NAID4.5C'], ['novelai diffusion v4.5 full', 'NAID4.5F'],
     ['novelai diffusion v4 curated', 'NAID4.0C'], ['novelai diffusion v4 full', 'NAID4.0F'],
@@ -7438,7 +9783,7 @@ async function applyMetadataCharacters(payload, {withSettings = false} = {}) {
       title: '기존 캐릭터를 어떻게 할까요?',
       messageHtml: `${escHtml(`메타데이터의 캐릭터 ${validCharacters.length}명을 적용합니다.`)}`
         + `<br>${escHtml('지금 슬롯에 있는 캐릭터를 어떻게 할지 고르세요.')}`
-        + `<br>${escHtml('(따로 치워 둔 Cold 슬롯은 어느 쪽이든 그대로 둡니다)')}`,
+        + `<br>${escHtml('(히스토리 · 즐겨찾기 · 그룹에 보관한 캐릭터는 어느 쪽이든 그대로 둡니다)')}`,
       choices: [
         {key: 'inactive', label: '비활성으로 보내기'},
         {key: 'overwrite', label: '덮어씌우기'},
@@ -7452,7 +9797,10 @@ async function applyMetadataCharacters(payload, {withSettings = false} = {}) {
   if (!canApplyCharactersNow()) return;
 
   if (withSettings) applyMetadataSettings(payload, {silent: true});
-  if (currentModuleId !== 'character') {
+  // ⚠️ 모바일에서는 **부르지 않는다.** 부르면 위 가드가 "열 수 없습니다" 토스트를
+  //    띄우는데, 여기서는 적용이 실패한 게 아니다 — 아래 전송은 팝업이 닫혀 있어도
+  //    그대로 간다(백엔드는 어느 팝업이 떠 있는지 모른다). 엉뚱한 실패 안내만 남는다.
+  if (currentModuleId !== 'character' && !isNarrowViewport()) {
     openModule('character');
   }
   const sent = setModuleParam('character', 'bulk_characters', JSON.stringify({
@@ -7527,7 +9875,8 @@ function applyMetadataVibeTransfer(payload) {
 // ---- Stats functions ----
 
 function toggleAutoSave() {
-  if (autoSavePanel) autoSavePanel.open();
+  // 아래 상태 줄의 Auto Save 칩 - 예전처럼 다시 누르면 닫힌다(openModule 의 토글과 같다).
+  if (autoSavePanel) autoSavePanel.open({toggle: true});
 }
 
 function setAutoSaveEnabled(enabled) {
@@ -7637,11 +9986,17 @@ function toggleDrawer() {
 }
 
 function switchTab(name) {
+  // 네거티브를 안 받는 모델(Medium)에서는 그 탭으로 가지 않는다. 단추는 꺼져 있지만
+  // 탭을 여는 길이 단추만은 아니라서 목에서 한 번 더 막는다.
+  if (name === 'negative' && naiModelIgnoresNegative()) return;
   activePromptTab = name || 'prompt';
   if (activePromptTab !== 'preset') clearPresetAutoGenTimer();
   if (promptDrawerControl) promptDrawerControl.switchTab(name);
   if (eventPresetPanel) eventPresetPanel.setActiveTab(activePromptTab === 'preset');
   updateGenerateButtonMode();
+  // Sequence 의 [라지 (유료)] 는 그 탭에서만 유료다 - 드나들 때 상단 알약도 다시 맞춘다. 미뤄서 부른다(첫 실행 중
+  // 아직 안 만든 알약을 건드리지 않게).
+  setTimeout(() => { try { updateAnlasPaidIndicator(); } catch (_) {} }, 0);
 }
 
 function positionFnMenu() {
@@ -7683,7 +10038,13 @@ function toggleFnMenu(event) {
 //    항목을 더하면 여기도 같이 더해야 한다 - 안 그러면 그 기능만 빠른 칸에 못 올라온다.
 const FN_QUICK_STORE = 'naia.fn.lastUsed';
 const FN_QUICK_ITEMS = [
-  {key: 'preset', icon: '▦', label: 'Preset', tab: 'preset', run: () => openFnPreset()},
+  // ⚠️ Preset 진입로는 회수했다(사용자 지시 2026-11-20 · 대신 [프롬프트 도구] > [Presets 벤치]).
+  //    index.html `#fnMenu` 의 짝도 함께 닫혀 있다. 마지막으로 쓴 칸이 'preset' 으로 저장된
+  //    사용자는 `fnQuickItem()` 이 null 을 돌려 빠른 칸이 그냥 빈다. 패널 인스턴스는
+  //    `preset:` 자동완성이 데이터를 받느라 계속 만든다.
+  // {key: 'preset', icon: '▦', label: 'Preset', tab: 'preset', run: () => openFnPreset()},
+  // Presets 벤치(사용자 지시 2026-11-20) - 오른쪽 탭 단추는 숨기고 여기서 연다. 프롬프트 칸 탭이 아니라 tab 은 비운다.
+  {key: 'presets', icon: '▤', label: 'Presets', tab: '', run: () => openFnPresets()},
   {key: 'sequence', icon: '▶', label: 'Sequence', tab: 'sequence', run: () => openFnSequence()},
   // ⚠️ I.Sequence 는 진입로를 닫아 뒀다(index.html `#fnMenu` 의 짝도 함께).
   //    기능은 그대로 살아 있고 `openFnISequence()` 도 부를 수 있다 - 메뉴에만
@@ -7694,6 +10055,8 @@ const FN_QUICK_ITEMS = [
   {key: 'v5scene', icon: '🎬', label: 'V5 Scene', tab: 'v5scene', run: () => openFnV5Scene()},
   // Translate 는 탭이 아니라 팝업이다 - `tab` 이 비어 있으면 활성 표시를 하지 않는다.
   {key: 'translate', icon: 'あ', label: 'Translate', tab: '', run: () => openTranslatorPopup()},
+  // 레퍼런스 인셋도 탭이 아니라 떠 있는 창이다(사용자 지정 2026-10-10).
+  {key: 'refinset', icon: '◧', label: '레퍼런스 인셋', tab: '', run: () => openFnReferenceInset()},
 ];
 let fnQuickKey = (() => {
   try { return String(localStorage.getItem(FN_QUICK_STORE) || ''); } catch (_) { return ''; }
@@ -7715,7 +10078,8 @@ function renderFnQuick() {
   const button = $('fnQuickBtn');
   if (!button) return;
   const item = fnQuickItem();
-  if (!item) {
+  // 레퍼런스 인셋은 NAI 전용 - 로컬 생성 모드에서는 빠른 칸을 숨기기만 한다(저장값은 남겨 NAI 로 돌아오면 다시 뜬다).
+  if (!item || (item.key === 'refinset' && !referenceInsetModeAllowed())) {
     button.hidden = true;
     return;
   }
@@ -7754,6 +10118,12 @@ function openFnPreset() {
   switchTab('preset');
 }
 
+function openFnPresets() {
+  closeFnMenu();
+  rememberFnQuick('presets');
+  switchRightTab('presets');
+}
+
 function openFnSequence() {
   closeFnMenu();
   rememberFnQuick('sequence');
@@ -7775,6 +10145,45 @@ function openFnV5Scene() {
   // 열 때마다 목록을 다시 받는다 - 다른 창에서 담은 씬이 있을 수 있고, 썸네일
   // 리비전도 그때 갱신된다.
   v5SceneReady.then(() => v5SceneControl?.onOpen());
+}
+
+/** Fn > 레퍼런스 인셋. 꽂아 둔 것이 없어도 창이 열린다 - 거기서 그림을 넣고 켠다. */
+function openFnReferenceInset() {
+  closeFnMenu();
+  rememberFnQuick('refinset');
+  openReferenceInsetWindow();
+}
+
+// Snapshot 의 입구는 Tools & Assistants 제목 옆의 단추다(사용자 지정 2026-10-04 - Fn 메뉴에서 옮겼다).
+// 화면을 덮는 창이 뜬다. 목록은 창이 열릴 때마다 다시 받는다.
+function openSnapshotWindow() {
+  snapshotReady.then(() => {
+    if (!snapshotControl) {
+      showToast('Snapshot 모듈을 불러오지 못했습니다.', 'error');
+      return;
+    }
+    snapshotControl.open();
+  });
+}
+$('snapshotBtn')?.addEventListener('click', openSnapshotWindow);
+
+// 결과 그림 우클릭 > [NAI] 스냅샷 저장. 바로 담지 않고 저장 창을 거친다 - 카테고리 · 담을 항목을 거기서 정한다.
+function openSnapshotSaveWindow(context) {
+  // 클릭 시점의 그림을 안정 경로로 고정한다('현재 결과' 는 경로가 없어 히스토리 최신 항목으로 핀한다).
+  // 창을 열어 둔 채 새 결과가 와도 담기는 그림이 바뀌지 않는다.
+  const pinnedPath = String(context?.path || '')
+    || (resultHistory ? String(resultHistory.latestImagePath || '') : '');
+  if (!pinnedPath) {
+    showToast('저장할 이미지를 특정할 수 없습니다', 'error');
+    return;
+  }
+  snapshotSaveReady.then(() => {
+    if (!snapshotControl || !snapshotSaveControl) {
+      showToast('Snapshot 모듈을 불러오지 못했습니다.', 'error');
+      return;
+    }
+    snapshotSaveControl.open({image: pinnedPath, imageSrc: String(context?.imageSrc || '')});
+  });
 }
 
 function positionTranslatorPopup() {
@@ -7921,6 +10330,8 @@ function scheduleTranslatorPopupTranslation() {
 }
 
 function onTranslationResult(message) {
+  // /translate 작은 창이 보낸 것(slash-tr-…)은 그 창이 받는다 - 이 창(Translate)의 출력칸에 앉지 않는다
+  if (quickTranslate?.onResult?.(message)) return;
   const requestId = String(message?.requestId || '');
   if (requestId && requestId !== translatorPopupRequestId) return;
   // ⚠️ **글자 기억은 남긴다.** 지우면 같은 글자가 다시 나간다(위 주석 참조).
@@ -7959,6 +10370,13 @@ function insertTranslatorOutput() {
   target.focus();
   onPromptAuthoredEdit();
 }
+
+// /translate 작은 창(사용자 지정 2026-10-01) - 메인 프롬프트의 캐럿 자리에 뜨고 번역을 그 자리에 넣는다. 번역은 이 창과 같은 길
+// (WS translate_text) · 같은 규칙(멈춤 뒤에만 · 같은 글 재발사 금지 · 10초 안전망) - 번역기 백오프를 모두가 함께 탄다.
+let quickTranslate = null;
+import('./js/features/quickTranslate.mjs?v=20261001-slashpop2')
+  .then(({createQuickTranslate}) => { quickTranslate = createQuickTranslate({getWs: () => ws, showToast}); })
+  .catch(error => console.error('Failed to initialize quick translate', error));
 
 if (translatorInput) {
   translatorInput.addEventListener('input', scheduleTranslatorPopupTranslation);
@@ -8063,7 +10481,7 @@ async function generateSceneImmediate(body) {
   });
 }
 
-async function generateWithInteractiveSnapshot(payload, resolved = null) {
+async function generateWithInteractiveSnapshot(payload, resolved = null, {queue = false} = {}) {
   // `resolved` 가 오면 **이 요청은 이미 확정돼 있다**(씬 카드의 즉시 생성).
   // 아래 세 가지가 전부 '지금 작업판'을 읽으므로, 그대로 두면 고른 씬이 아니라
   // 작업판이 나가고 기록도 작업판으로 남는다(Codex 8차 · 실측: 구도 랜덤을 켜면
@@ -8071,7 +10489,8 @@ async function generateWithInteractiveSnapshot(payload, resolved = null) {
   // 생성 중이거나 연결이 끊겼으면 기록도 하지 않는다. requestGenerate 가 어차피
   // 거부하는데 먼저 기록하면, 생성되지 않은 조합이 Assets 에 남는다
   // ("생성할 때만 기록" 계약 위반). 단축키는 버튼 비활성화를 우회하므로 실제로 닿는다.
-  if (generating) return false;
+  // 사람이 누른 것(`queue`)이고 쌓을 수 있는 자리면 생성 중이어도 통과한다 - 큐에 선다.
+  if (generating && !(queue && canQueueGenerate())) return false;
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   // 축 프리셋의 랜덤은 **여기서** 굴린다. renderPrompt 안에서 뽑으면 화면을 다시
   // 그릴 때마다 값이 바뀌어 무엇이 나갈지 알 수 없다 — 계약은 "생성 시 적용"이다.
@@ -8170,14 +10589,15 @@ async function generateWithInteractiveSnapshot(payload, resolved = null) {
   }
   // 가드(생성 중 / WS 닫힘)는 requestGenerate 가 다시 본다 — await 사이에 상태가
   // 바뀌었어도 여기서 통과시키지 않는다.
-  return requestGenerate(payload);
+  return requestGenerate(payload, {queue});
 }
 
 let _inpaintGenerateToastAt = 0;
 
-function requestGenerate(payload = {}) {
+function requestGenerate(payload = {}, {queue = false} = {}) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-  if (generating) return false;
+  const queuing = generating && queue && canQueueGenerate();
+  if (generating && !queuing) return false;
   // ⚠️ **여기가 목이다.** 예전에는 `send()` 에만 게이트를 걸었는데, Studio 탭과
   //    V5 Scene 은 `send()` 를 안 거치고 이 함수를 직접 부른다(deps 로 넘겨 받는다).
   //    세션이 살아 있는데 저기서 누르면 인페인트가 아니라 **일반 t2i** 가 나가
@@ -8193,10 +10613,15 @@ function requestGenerate(payload = {}) {
     return false;
   }
   flushPromptEngineeringEdits();
+  // 캐릭터 칸에 친 글도 **먼저** 보낸다(0.5초 묶음 대기분). 서버는 이 요청을 큐에 넣는 순간의 캐릭터를 고정하므로,
+  // 늦게 가면 방금 친 글이 아니라 그 앞 글이 이 장에 묶인다(Codex 리뷰 2026-11-02). 같은 소켓이라 순서가 지켜진다.
+  flushPendingModuleEdit('character');
   if (promptSendTimer) { clearTimeout(promptSendTimer); promptSendTimer = null; }
   _localPromptDirty = false;
   const message = {type: 'generate', ...(payload && typeof payload === 'object' ? payload : {})};
   ws.send(JSON.stringify(message));
+  // 쌓았으면 큐 패널을 잠깐 연다 - 거기서 [빼기]로 되돌릴 수 있다.
+  if (queuing) queuePanel?.wake?.();
   return true;
 }
 
@@ -8210,16 +10635,16 @@ function updateRandomStreamBadge(state) {
     if (node.nodeType === 3 && node.textContent.trim()) textNode = node;
   });
   if (!textNode) {
-    textNode = document.createTextNode('Random');
+    textNode = document.createTextNode(randomButtonLabel());
     btn.appendChild(textNode);
   }
   const active = state?.active === true || String(state?.active).toLowerCase() === 'true';
   const total = Number(state?.node_count) || 0;
   if (active && total > 0) {
     const position = ((Number(state?.current_index) || 0) % total) + 1;
-    textNode.textContent = `Random (${position}/${total})`;
+    textNode.textContent = `${randomButtonLabel()} (${position}/${total})`;
   } else {
-    textNode.textContent = 'Random';
+    textNode.textContent = randomButtonLabel();
   }
 }
 
@@ -8239,9 +10664,11 @@ function runStorytellerCycle(request) {
   setModuleParam('storyteller', 'run_cycle', JSON.stringify(payload));
 }
 
-function requestRandomPrompt({force = false, bootstrap = false} = {}) {
+function requestRandomPrompt({force = false, bootstrap = false, pressed = false} = {}) {
   flushPromptEngineeringEdits();
-  if (activePromptTab === 'preset') {
+  if (window.eventMap?.isRandomLinkPending?.()) return false;
+  if (window.eventMap?.isRandomLinked?.() && awaitingMyRandom) return false;
+  if (activePromptTab === 'preset' && !window.eventMap?.isRandomLinked?.()) {
     if (!force) void randomizeFromPresetTab();
     return false;
   }
@@ -8270,18 +10697,34 @@ function requestRandomPrompt({force = false, bootstrap = false} = {}) {
     clearTimeout(promptSendTimer);
     promptSendTimer = null;
   }
+  // ⚠️ 걸려 있던 **네거티브 편집은 버리지 않고 먼저 보낸다.** 메인 프롬프트의 대기분은 Random 이 칸을 덮으니
+  //    버려도 되지만, 네거티브는 Random 뒤의 생성(Auto Gen · '랜덤을 누를 때 생성')이 **서버가 가진 값**으로
+  //    나간다 - 고치고 0.5초 안에 Random 을 누르면 옛 네거티브로 생성됐다(Codex 리뷰 2026-10-10 · 유료면 그대로 소모).
+  //    같은 소켓이라 이 글이 Random 보다 먼저 닿는다. 메인 프롬프트에는 편집 표식을 달지 않는다(프리셋에 굳지 않게).
+  if (_negativeUserDirty && !inpaintOwnsPromptBox()) {
+    const heldPrompt = promptTextForSave();
+    ws.send(JSON.stringify({
+      type: 'set_prompt',
+      prompt: heldPrompt,
+      negative_prompt: negEdit.value,
+      origin: 'edit',
+      negative_preset: _negativeDirtyPreset,
+    }));
+    _lastSentPromptValue = heldPrompt;
+    _negativeUserDirty = false;
+  }
   _localPromptDirty = false;
+  if (pressed) { try { window.draftMode?.armPeek?.(); } catch (_) {} }   // DR Random 을 눌렀다 - 뽑힌 글을 잠깐 보여 준다
   btnRnd.disabled = true;
   awaitingMyRandom = true;
   pendingRandomRequestId = createRandomRequestId();
   if (window._randomTimeout) clearTimeout(window._randomTimeout);
-  // When Ollama Auto Boost is armed the backend spends ~1-3s rewriting the prompt
-  // before broadcasting prompt_generated, so the normal 2s safety re-enable would
-  // free the button mid-boost and let the user spam it. Extend the safety timeout
-  // to 15s only while the boost is on; normal random keeps the existing 2s behavior.
+  // Auto Boost 가 켜져 있으면 백엔드가 prompt_generated 를 보내기 전에 앱 내장 모델로 다시 쓴다 — 모델 로드 포함 첫 회는
+  // 수십 초, 엔진 제한시간 60초. 그 안에서 버튼을 풀어 주지 않는다(평소 Random 은 2초). 토글 이름(ollama_auto_boost)은
+  // Ollama 시절 것 그대로다(세션 전용 키 — 바꾸면 서버 · 화면을 함께 바꿔야 한다).
   const boostArmed = !!(lastPromptEngineeringState && lastPromptEngineeringState.ollama_auto_boost);
-  const randomSafetyTimeoutMs = boostArmed ? 15000 : 2000;
-  // Ollama 모드: Random 버튼에 boost 재작성 경과시간을 실시간 표시(Generate 버튼처럼).
+  const randomSafetyTimeoutMs = window.eventMap?.isRandomLinked?.() ? 30000 : (boostArmed ? 65000 : 2000);
+  // Random 버튼에 boost 재작성 경과시간을 실시간 표시(Generate 버튼처럼).
   if (boostArmed) startRndTimer();
   window._randomTimeout = setTimeout(() => {
     if (awaitingMyRandom) {
@@ -8293,6 +10736,10 @@ function requestRandomPrompt({force = false, bootstrap = false} = {}) {
     random_request_id: pendingRandomRequestId,
     ratings: getActiveRatings(),
     overrides: _collectCurrentParams(),
+    // 사람이 Prompt 탭의 Random(단추 · Alt+Enter)을 눌렀다는 표. 서버가 이 표가 있을 때만
+    // '랜덤을 누를 때 생성합니다'(세션 옵션)를 건다 - 첫 실행의 Random 에는 붙지 않는다(이벤트 맵 연동 중의
+    // Random 단추에는 붙는다 - 사용자 지시 2026-10-11).
+    ...(pressed ? {pressed: true} : {}),
   }));
   return true;
 }
@@ -8356,6 +10803,16 @@ function collapsePromptDrawerForMobile() {
 
 function generateAction() {
   collapsePromptDrawerForMobile();
+  // 더블클릭·단축키 두 번이 두 장이 되지 않게(생성 중에도 쌓을 수 있게 된 뒤로는 돈이다).
+  const now = performance.now();
+  if (now - lastHumanGenerateAt < 150) return;
+  lastHumanGenerateAt = now;
+  // Assets 신 사양(V5) 창이 떠 있으면 Generate 는 그 창의 시험 생성이다(사용자 승인 2026-10-11).
+  // **사람이 누른 길에만** 건다 - 자동 반복이 부르는 `send('generate')` 까지 가로채면
+  // 시험 생성이 줄줄이 나간다. 덮개가 내려가 있으면 false 라 아래로 그대로 흐른다.
+  if (characterBuilderV5Control?.generate?.()) return;
+  // Presets 탭(덮개)이 떠 있으면 Generate 단축키는 벤치의 [N장 생성 | 중지] 다 - 사람이 누른 길에만.
+  if (presetBenchControl?.generate?.()) return;
   if (virtualCharacterSession()) {
     // ⚠️ 도크의 [인페인트 생성] 과 **같은 함수**를 부른다. 예전에는 여기서 가드만
     //    빌려 쓰고 생성은 직접 불렀는데, 그러다 `flushTransforms()` 를 빠뜨려
@@ -8363,10 +10820,12 @@ function generateAction() {
     inpaintCanvasControl?.generate?.();
     return;
   }
-  send('generate');
+  // **사람이 눌렀다** 는 표 - 이 표가 있을 때만 생성 중에도 큐에 쌓는다. 자동 반복
+  // (Interactive Auto Gen · 반응형 · V5 Scene · Studio)은 표 없이 오므로 예전처럼 한 장씩.
+  send('generate', {queue: true});
 }
 
-function send(cmd) {
+function send(cmd, options = {}) {
   // Random 은 출처를 가리지 않고 막는다 - 세션 중에 프롬프트를 새로 굴릴 이유가 없다.
   if (cmd === 'random' && virtualCharacterSession()) {
     showToast('인페인트 세션 중에는 Random 을 쓸 수 없습니다 (세션 닫기 후 사용)', 'error');
@@ -8382,10 +10841,11 @@ function send(cmd) {
     // 토스트로 안내하고 요청을 스킵한다(일반 생성 폴백 차단). Auto Gen(백엔드 연속 루프)은
     // 이 수동 Generate 분기를 타지 않으므로 영향 없음.
     if (activePromptTab === 'sequence') {
-      if (sequencePresetControl?.hasOpenGroup?.()) {
-        sequencePresetControl.generateOpenGroup();
+      // 메인 Generate = 고른 이야기(사용자 2026-10-18 - 항목을 누르면 고른다 · 단추 글자 `#id Generate`).
+      if (sequencePresetControl?.hasSelection?.()) {
+        sequencePresetControl.generateSelected();
       } else {
-        showToast('시퀀스 프리셋에서는 Generate 대신 Random 버튼을 누르거나, 생성할 이벤트를 선택한 뒤 Generate를 눌러주세요.', 'error');
+        showToast('시퀀스에서는 항목을 눌러 고른 뒤 Generate 를 누르거나, [생성] · SEQ Random (생성) 을 눌러 주세요.', 'error');
       }
       return;
     }
@@ -8402,32 +10862,54 @@ function send(cmd) {
       return;
     }
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const prompt = promptEdit.value;
-    const negative = negEdit.value;
-    void generateWithInteractiveSnapshot({
-      prompt,
-      negative_prompt: negative,
-      overrides: buildWebGenerationOverrides(prompt, negative),
-    });
+    const sendGenerate = () => {
+      const prompt = promptEdit.value;
+      const negative = negEdit.value;
+      void generateWithInteractiveSnapshot({
+        prompt,
+        negative_prompt: negative,
+        overrides: buildWebGenerationOverrides(prompt, negative),
+      }, null, {queue: !!options.queue});
+    };
+    // Draft: 방금 고친 prefix / postfix / Extra 가 저장 · 재조립될 때까지 기다린 뒤 보낸다 - 안 기다리면 판에는 새 글이
+    // 보이는데 생성은 옛 글로 나간다(Codex 리뷰 2026-11-12). 못 끝내면 보내지 않는다(알림은 settle 이 한다).
+    if (window.draftMode?.needsSettle?.()) {
+      void window.draftMode.settle().then(ok => {
+        if (ok && ws && ws.readyState === WebSocket.OPEN) sendGenerate();
+      });
+      return;
+    }
+    sendGenerate();
     return;
   }
   if (cmd === 'random') {
+    // Sequence 탭의 Random 은 이벤트 맵 연결(EV · ST)보다 먼저다(사용자 2026-10-18 - 스테이징이 연결돼 있으면 SEQ 탭에서도
+    // ST Random 이 나갔다). 시퀀스는 검색 풀도 안 쓴다 - 풀 로딩 차단보다도 앞에 둔다.
+    if (activePromptTab === 'sequence' && sequencePresetControl?.randomGenerate) {
+      sequencePresetControl.randomGenerate();
+      return;
+    }
+    if (window.eventMap?.isRandomLinked?.() || window.eventMap?.isRandomLinkPending?.()) {
+      // 이벤트 맵이 Random 을 쥐고 있을 때도 **사람이 누른 Random** 이다 - '랜덤을 누를 때 생성합니다' 가 여기에도
+      // 걸린다(사용자 지시 2026-10-11). 답을 기다리는 중의 재입력은 `requestRandomPrompt` 가 스스로 버린다.
+      requestRandomPrompt({pressed: true});
+      return;
+    }
     // Pool still loading (chunk load / parquet load-merge-upload) → block Random
     // (covers the ALT+ENTER shortcut, which bypasses the button's pointer-events).
     if (poolLoad.isActive()) {
       showToast('검색 풀을 불러오는 중입니다. 완료 후 다시 시도해주세요.', 'error');
       return;
     }
-    // Sequence 탭에서 메인 Random = 현재 매칭 전체에서 랜덤 그룹 연속 생성(req2/3).
-    if (activePromptTab === 'sequence' && sequencePresetControl?.randomGenerate) {
-      sequencePresetControl.randomGenerate();
-      return;
-    }
     if (activePromptTab === 'isequence' && inpaintSequenceControl?.randomGenerate) {
       inpaintSequenceControl.randomGenerate();
       return;
     }
-    requestRandomPrompt();
+    // 앞서 누른 Random 의 답을 기다리는 중이면 또 보내지 않는다. 단추는 그동안 꺼져 있지만 단축키는 이 함수를
+    // 직접 부른다 - 누를 때마다 새 Random 이 나가고, Random 뒤에 생성이 붙는 설정(Auto Gen · '랜덤을 누를 때
+    // 생성')이면 그 수만큼 생성이 쌓였다(Codex 리뷰 2026-10-10).
+    if (awaitingMyRandom) return;
+    requestRandomPrompt({pressed: true});
     return;
   }
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -8438,7 +10920,7 @@ function setGen(v) {
   const next = Boolean(v);
   if (generating === next) {
     if (next) {
-      btnGen.disabled = true;
+      btnGen.disabled = !canQueueGenerate();
       btnGen.classList.add('generating');
       if (!genTimer && genStartTime > 0) startGenTimer();
     } else {
@@ -8457,12 +10939,15 @@ function setGen(v) {
   if (next) lastGenerationOk = false;
   // 반응형 생성: 생성 중에 쌓인 변화를 **여기서 한 번만** 낸다(큐잉 아님).
   // 반응형이 냈으면 Auto Gen 반복은 건너뛴다 — 둘 다 내면 두 장이 나간다.
-  if (wasGenerating && !next && interactivePanel?.notifyGenerationDone) {
+  // ⚠️ **큐가 빌 때만** 잇는다 - 사람이 쌓아 둔 장이 남았는데 한 장 끝날 때마다 잇면
+  //    그 사이로 시키지 않은 장이 끼어든다(서버 Auto Gen 과 같은 규칙: 큐 먼저).
+  //    마지막 장이 끝날 때 queuePending 이 0 이 되어 그때 한 번 잇는다.
+  if (wasGenerating && !next && !lastGenerationHistoryStop && queuePending === 0 && interactivePanel?.notifyGenerationDone) {
     setTimeout(() => {
       const fired = interactivePanel.notifyGenerationDone();
       if (!fired) scheduleInteractiveAutoGen();
     }, 0);
-  } else if (wasGenerating && !next) {
+  } else if (wasGenerating && !next && !lastGenerationHistoryStop && queuePending === 0) {
     setTimeout(scheduleInteractiveAutoGen, 0);
   }
   // V5 Scene 연속 생성: 한 장이 **성공으로** 끝나면 다음 컷을 불러오고 또 낸다.
@@ -8474,14 +10959,20 @@ function setGen(v) {
   if (v5SceneControl?.setGeneratingStatus) v5SceneControl.setGeneratingStatus(next);
   if (studioTabControl) studioTabControl.handleGenerationStatus(next);
   if (eventPresetPanel?.setGeneratingStatus) eventPresetPanel.setGeneratingStatus(next);
-  btnGen.disabled = next;
+  btnGen.disabled = next && !canQueueGenerate();
+  // 관리형 ANIMA 엔진이 켜지는 사이에 끝난 장(실패 · 취소)은 생성 시간이 아니다 — 진행 막대 예상치에 넣지 않는다
+  const engineWait = animaEngineStarting;
+  stopAnimaEngineWatch();
   if (next) {
     genStartTime = Date.now();
     btnGen.classList.add('generating');
     startGenTimer();
     startProgress();
+    if (isAnimaManagedMode()) watchAnimaEngineStart(animaEngineWatchSeq);
+    // 외부 ComfyUI - 생성이 도는 동안 서버 출력. Settings 에서 켠 사람만(기본 꺼짐, 사용자 지시 10-07).
+    else if (isExternalComfyMode() && getOptionChecked('show_comfyui_server_console')) comfyServerConsole?.start?.();
   } else {
-    if (genStartTime > 0) {
+    if (genStartTime > 0 && !engineWait) {
       const dur = Date.now() - genStartTime;
       if (dur > 500) { // ignore sub-500ms (errors/cancels)
         genDurations.push(dur);
@@ -8492,8 +10983,16 @@ function setGen(v) {
     stopGenTimer();
     finishProgress();
     updateGenerateButtonMode();
+    animaEngineConsole?.release?.();   // 켜기 전에 끝난 생성(실패 · 취소)이면 콘솔이 스스로 닫는다
+    comfyServerConsole?.finish?.(lastGenerationOk);   // 성공이면 '완료' 뒤 닫히고, 실패면 출력을 남긴다
   }
   if (resultEnhance) resultEnhance.update();
+}
+
+/** Prompt Fixed 가 수동 [Random] 을 막는가. Draft 중에는 막지 않는다 - Draft 의 [Random] 은 늘 새로 뽑고(D12)
+ *  Prompt Fixed 는 Auto Gen 의 반복만 정한다. */
+function promptFixedHoldsRandom() {
+  return getOptionChecked('prompt_fixed') && !window.draftMode?.isActive?.();
 }
 
 function updateGenerateButtonMode() {
@@ -8501,17 +11000,23 @@ function updateGenerateButtonMode() {
   const presetMode = activePromptTab === 'preset';
   btnGen.classList.toggle('preset-mode', presetMode);
   if (btnRnd) {
-    const promptFixed = getOptionChecked('prompt_fixed');
-    btnRnd.disabled = presetMode
+    const promptFixed = promptFixedHoldsRandom();
+    // Sequence 탭은 이벤트 맵 연결을 기다리지 않는다 - 그 탭의 Random 은 시퀀스 것이다.
+    const linkPending = activePromptTab !== 'sequence' && window.eventMap?.isRandomLinkPending?.();
+    btnRnd.disabled = linkPending || (presetMode && !window.eventMap?.isRandomLinked?.()
       ? (promptFixed || !!presetGenerationPending || generating || !eventPresetPanel?.canRandomize?.())
-      : (promptFixed || awaitingMyRandom);
+      : (promptFixed || awaitingMyRandom));
+    if (!rndTimer) btnRnd.innerHTML = randomButtonHtml();
   }
   if (!generating) {
     const promptFixed = getOptionChecked('prompt_fixed');
     btnGen.disabled = presetMode
       ? (promptFixed || !!presetGenerationPending || !eventPresetPanel?.canGenerate?.())
       : false;
-    btnGen.innerHTML = genButtonHtml('Generate');
+    btnGen.innerHTML = genButtonHtml(generateButtonLabel());
+  } else {
+    // 생성 중에 탭을 옮기면 쌓을 수 있는 자리인지가 바뀐다(프리셋·시퀀스 탭은 못 쌓는다).
+    btnGen.disabled = !canQueueGenerate();
   }
   // ⚠️ 위에서 innerHTML 을 통째로 다시 쓰고 Random 도 다시 켠다 - 인페인트 세션의
   //    잠금이 여기서 말없이 벗겨졌다(탭을 옮기기만 해도 라벨이 `Generate` 로 되돌아감).
@@ -8541,7 +11046,7 @@ function presetAutoGenConditionsHold(token = null, {requireIdle = false} = {}) {
   if (!getOptionChecked('auto_generate')) return false;
   if (getOptionChecked('prompt_fixed')) return false;
   if (!eventPresetPanel?.canRandomize?.()) return false;
-  if (requireIdle && (!!presetGenerationPending || generating)) return false;
+  if (requireIdle && (!!presetGenerationPending || busyForLoops())) return false;
   return true;
 }
 
@@ -8618,7 +11123,7 @@ function startGenTimer() {
   stopGenTimer();
   genTimer = setInterval(() => {
     const elapsed = ((Date.now() - genStartTime) / 1000).toFixed(1);
-    btnGen.innerHTML = genButtonHtml(`${elapsed}s`);
+    btnGen.innerHTML = genButtonHtml(animaEngineStarting ? `엔진 켜는 중 · ${elapsed}s` : `${elapsed}s`);
   }, 100);
 }
 
@@ -8626,7 +11131,49 @@ function stopGenTimer() {
   if (genTimer) { clearInterval(genTimer); genTimer = null; }
 }
 
-// Ollama 모드(Auto Boost ON) Random 버튼 경과시간 — Generate 버튼과 동일 패턴.
+// ---- 관리형 ANIMA: 꺼진 엔진은 생성이 켠다 ----
+// 기동에 수십 초가 걸리는데 버튼에 경과 시간만 돌아 멈춘 것처럼 보였다(통합 시험 2026-09-27 — 자동 끄기가
+// 기본 30분이라 자주 겪는다). 생성이 시작되면 엔진 상태를 읽어, 켜지는 동안은 버튼에 "엔진 켜는 중" 을 붙이고
+// 진행 막대를 세운다. 켜지면 그때부터 생성 시간을 다시 잰다 — 기동 시간이 genDurations 에 섞이면 다음 장들의
+// 막대가 늦게 찬다. 남은 시간은 쓰지 않는다(화면에 예상 시간 금지).
+const ANIMA_ENGINE_POLL_MS = 1000;
+let animaEngineStarting = false;
+let animaEngineWatchSeq = 0;
+let animaEngineWatchTimer = null;
+
+function stopAnimaEngineWatch() {
+  animaEngineWatchSeq += 1;
+  clearTimeout(animaEngineWatchTimer);
+  animaEngineWatchTimer = null;
+  animaEngineStarting = false;
+}
+
+async function watchAnimaEngineStart(seq) {
+  let state = '';
+  try {
+    const response = await fetch('/api/anima-engine/status', {cache: 'no-store'});
+    if (response.ok) state = String((await response.json())?.engine?.state || '');
+  } catch (_) {}   // 못 읽었으면 다음 차례에 다시 읽는다
+  if (seq !== animaEngineWatchSeq || !generating) return;   // 그 사이 생성이 끝났거나 다음 장이 시작됐다
+  if (state === 'running') {
+    if (animaEngineStarting) {
+      animaEngineStarting = false;
+      genStartTime = Date.now();
+      startProgress();
+    }
+    return;
+  }
+  // stopped · starting · stopping(자동 끄기와 겹침) · crashed(한 번 다시 켠다) — 어느 쪽이든 이 장이 엔진을 켠다
+  if (state && !animaEngineStarting) {
+    animaEngineStarting = true;
+    holdProgress();
+    showToast('ANIMA 엔진을 켜는 중입니다 — 켜지면 이어서 생성합니다', 'info');
+    animaEngineConsole?.show();   // ComfyUI 가 적는 것을 결과 칸 아래에 - 켜지면 스스로 닫힌다
+  }
+  animaEngineWatchTimer = setTimeout(() => watchAnimaEngineStart(seq), ANIMA_ENGINE_POLL_MS);
+}
+
+// Auto Boost ON 일 때 Random 버튼 경과시간 — Generate 버튼과 동일 패턴.
 function startRndTimer() {
   stopRndTimer();
   rndStartTime = Date.now();
@@ -8640,8 +11187,31 @@ function stopRndTimer() {
   if (rndTimer) {
     clearInterval(rndTimer);
     rndTimer = null;
-    if (btnRnd) btnRnd.innerHTML = _RND_BTN_LABEL;  // 'Random' 라벨 복원
+    if (btnRnd) btnRnd.innerHTML = randomButtonHtml();
   }
+}
+
+/** Random 버튼의 **기본 글자**. 이벤트 맵의 지금 조합에 연결돼 있으면 EV Random, 스테이징 풀에 연결돼 있으면
+ *  ST Random(사용자 지시 2026-10-14).
+ *  ⚠️ 버튼 글자를 쓰는 자리가 둘이다(여기 · 스트림 배지). 리터럴 'Random' 을 쓰면 연결 표시가 지워진다. */
+function randomButtonLabel() {
+  // Sequence 탭의 Random 은 매칭 전체에서 이야기 하나를 골라 바로 생성한다(사용자 2026-10-18). 이벤트 맵이 Random 을
+  // 쥐고 있어도 이 탭에서는 시퀀스가 먼저 받는다(`send('random')`) - 글자도 그 순서를 따른다.
+  if (activePromptTab === 'sequence') return 'SEQ Random (생성)';
+  if (!window.eventMap?.isRandomLinked?.()) return 'Random';
+  const linkMode = window.eventMap.randomLinkMode?.();
+  if (linkMode === 'draft') return 'DR Random';
+  return linkMode === 'staging' ? 'ST Random' : 'EV Random';
+}
+
+/** Generate 버튼의 **기본 글자**. Sequence 탭에서 고른 이야기가 있으면 `#번호 Generate`(사용자 2026-10-18). */
+function generateButtonLabel() {
+  const seqId = activePromptTab === 'sequence' ? sequencePresetControl?.selectedGroupId?.() : 0;
+  return seqId ? `#${seqId} Generate` : 'Generate';
+}
+
+function randomButtonHtml() {
+  return `<span class="shortcut-hint">ALT + ENTER</span>${randomButtonLabel()}`;
 }
 
 // ---- Generation Progress Bar ----
@@ -8651,6 +11221,10 @@ function startProgress() {
 
 function finishProgress() {
   if (generationProgress) generationProgress.finish();
+}
+
+function holdProgress() {
+  if (generationProgress?.hold) generationProgress.hold();
 }
 
 // ---- Options sync ----
@@ -8672,6 +11246,8 @@ function applyOptionState(key, value, options = {}) {
   }
   control.setAttribute('aria-pressed', next ? 'true' : 'false');
 
+  // Auto Gen 이 켜졌다 - 작가 패널은 예전 사양(보이는 그림의 작가)으로 돌아간다(사용자 지정 2026-11-14).
+  if (key === 'auto_generate' && next) setPendingLinkArtist(null);
   if (key === 'auto_generate' && !next) {
     clearPresetAutoGenTimer();
     cancelInteractiveAutoGen();   // 딜레이 대기 중이었으면 그것도 접는다
@@ -8683,6 +11259,35 @@ function applyOptionState(key, value, options = {}) {
   }
   if (key === 'prompt_fixed' || key === 'wildcard_standalone') {
     syncRatingBarVisibility();
+  }
+  if (key === 'hide_event_map_button') {
+    // 단추만 감춘다 - Ctrl+E 는 그대로 둔다(사용자 지시 2026-09-13).
+    // ⚠️ `.em-tab` 이 display:inline-flex 라 [hidden] 만으로는 안 사라진다 - style.css 에 짝 규칙이 있다.
+    const emTab = document.getElementById('eventMapTab');
+    if (emTab) emTab.hidden = next;
+  }
+  if (key === 'hide_staging_button') {
+    // S 는 스테이징 · 저장된 조합이 있을 때만 보이므로 감추는 판단은 S 창이 한 곳에서 한다(paintTab 이 이 옵션을 읽는다).
+    // 숨겨도 이벤트 맵 [스테이징] 옆 숫자 단추로 연다(사용자 지시 2026-10-14).
+    window.eventStaging?.paintTab?.();
+  }
+  if (key === 'hide_assist_button') {
+    // A 탭도 같은 뜻 - 단추만 감추고 Ctrl+O 는 그대로 둔다(사용자 지시 2026-09-30). A 도 `.em-tab` 이라 같은 짝 규칙이 감춘다.
+    const asTab = document.getElementById('assistTab');
+    if (asTab) asTab.hidden = next;
+  }
+  // 팝업 안의 옵션은 닫혀 있으면 안 보인다 - 켜져 있다는 것을 톱니 단추가 알린다.
+  if (optionExtras?.owns(key)) optionExtras.paint();
+  if (key === 'disable_tag_autocomplete' || key === 'disable_tag_autocomplete_remote') {
+    // 원격 짝은 본 토글이 켜졌을 때만 뜻이 있다 - 꺼져 있으면 잠근다(값은 그대로 둔다).
+    const remote = optBoxes.disable_tag_autocomplete_remote;
+    if (remote) remote.disabled = !getOptionChecked('disable_tag_autocomplete');
+    paintTouchPlacementSetting();
+    tagAssist?.refreshAutocompleteSetting?.();
+  }
+  if (key === 'show_comfyui_server_console' && !next) {
+    // 끄면 지금 떠 있는 것(실패로 남겨 둔 것 포함)도 닫는다 - 다음 Generate 부터가 아니라 바로.
+    comfyServerConsole?.hide?.();
   }
   return true;
 }
@@ -8711,6 +11316,9 @@ function refreshAllOptionVisuals() {
 
 function syncOptions(m) {
   const sessionEcho = !!m._session_echo;
+  for (const [key, value] of Object.entries(m || {})) {
+    if (typeof value === 'boolean') lastOptionValues[key] = value;
+  }
   syncingOptions = true;
   try {
     for (const key of Object.keys(optBoxes)) {
@@ -8726,6 +11334,11 @@ function syncOptions(m) {
   // Auto-save 상태 동기화
   if ('auto_save' in m) {
     if (autoSavePanel) autoSavePanel.syncEnabled(m.auto_save);
+  }
+  // 로컬 생성 시간 제한(초 · 0 = Off) - 숫자라 스위치 통로가 아니라 그 칸이 그린다. 모듈보다 먼저 오면 기억해 둔다.
+  if ('local_generation_timeout_seconds' in m) {
+    lastLocalTimeoutSeconds = m.local_generation_timeout_seconds;
+    localTimeoutSetting?.sync(lastLocalTimeoutSeconds);
   }
 }
 
@@ -8750,7 +11363,13 @@ function setOption(key, value) {
   }
   if (!applyOptionState(key, next, {clearPending: false})) return;
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({type: 'set_option', key, value: next}));
+    const payload = {type: 'set_option', key, value: next};
+    // Random 이 Boost 를 기다리는 중에 켠 Auto Gen — 서버는 이 명령을 Random 이 끝난 뒤에 읽는다.
+    // 그 Random 의 id 를 실어 보내면 서버가 그 결과로 첫 장을 낸다(안 실으면 켜졌는데 아무것도 안 돈다).
+    if (key === 'auto_generate' && next && awaitingMyRandom && pendingRandomRequestId) {
+      payload.random_request_id = pendingRandomRequestId;
+    }
+    ws.send(JSON.stringify(payload));
     markOptionPending(key, false);
   } else {
     markOptionPending(key, false);
@@ -8820,13 +11439,81 @@ function flashTaskbarAttention() {
 let autoModeFallbackInFlight = false;
 let autoModeFallbackTarget = '';
 const API_MODES = ['NAI', 'WEBUI', 'COMFYUI'];
+// ANIMA = COMFYUI 모드의 관리형 엔진(09-27, 사용자 지정: 메인 모드 표시 NAI → WEBUI → COMFYUI → ANIMA).
+// api_mode 는 COMFYUI 그대로 두고 엔진(comfyui_engine)만 고른다(계약 FR-S1). 셀렉트의 ANIMA 칸도 value 가
+// COMFYUI 라 modeSelect.value 를 읽는 곳은 그대로 COMFYUI 를 본다 — 어느 칸을 보이고 잠글지만 따로 정한다.
+let comfyEngineSwitching = false;
+let comfyEngineAfterProbe = false;   // 외부 ComfyUI 로 바꾼 뒤 연결 확인이 끝나면 COMFYUI 로 들어간다
 
 function isModeConnected(mode) {
   return setupController ? setupController.isModeConnected(mode) : false;
 }
 
+function comfyEngine() {
+  return setupController?.getApiStatus?.()?.comfyui_engine === 'managed' ? 'managed' : 'external';
+}
+
+// 화면이 ANIMA 모드인가 = COMFYUI 모드 + 관리형 엔진(설치가 깨졌어도 엔진은 ANIMA 다 — 연결 여부는 따로 본다)
+function isAnimaManagedMode() {
+  return (currentMode || modeSelect?.value || '') === 'COMFYUI' && comfyEngine() === 'managed';
+}
+
+// 화면이 외부 ComfyUI(API 모드)인가 = COMFYUI 모드 + 외부 엔진 — Generate 동안 서버 출력 콘솔(comfyServerConsole)을 연다
+function isExternalComfyMode() {
+  return (currentMode || modeSelect?.value || '') === 'COMFYUI' && comfyEngine() !== 'managed';
+}
+
+// 셀렉트의 COMFYUI · ANIMA 두 칸. 아래 반복문은 value 로 찾아 COMFYUI 칸에만 연결을 매긴다 —
+// 그 결과는 **지금 엔진**의 것이라 엔진의 칸으로 옮기고, 다른 칸은 "엔진 바꾸기" 로 연다.
+function paintComfyEngineOptions(noApi = false) {
+  const comfy = modeSelect.querySelector('option[value="COMFYUI"]:not([data-engine])');
+  const anima = modeSelect.querySelector('option[data-engine="managed"]');
+  if (!comfy || !anima) return;
+  if (noApi) {
+    anima.disabled = true;
+    anima.dataset.connected = '0';
+    return;
+  }
+  const status = setupController?.getApiStatus?.() || {};
+  const managed = comfyEngine() === 'managed';
+  const inUse = {disabled: comfy.disabled, connected: comfy.dataset.connected};
+  const active = managed ? anima : comfy;
+  const other = managed ? comfy : anima;
+  active.disabled = inUse.disabled;
+  active.dataset.connected = inUse.connected;
+  // 다른 엔진으로 바꾸기 — 바꿀 곳이 있을 때만(외부 URL · ANIMA 설치). 원격 기기도 된다(사용자 지정 09-27).
+  other.disabled = comfyEngineSwitching
+    || !(managed ? String(status.comfyui_url || '').trim() : status.anima_ready === true);
+  other.dataset.connected = '0';
+  // COMFYUI 모드면 지금 엔진의 칸을 보인다. 바꾸는 중에는 사용자가 고른 칸을 그대로 둔다.
+  if (currentMode === 'COMFYUI' && !comfyEngineSwitching) active.selected = true;
+  // 관리형 ↔ 외부가 바뀌었다(이 탭 · 다른 기기 · 설치 완료 어느 길이든 여기를 지난다) — 플래그 줄 · 배지를 다시 그린다
+  const animaView = isAnimaManagedMode();
+  if (animaView !== lastAnimaView) {
+    lastAnimaView = animaView;
+    applyComfyUiFreeParamLock();
+    if (!isExternalComfyMode()) comfyServerConsole?.hide?.();   // 관리형으로 바뀌었다 — 외부 서버 출력은 닫는다
+    if (moduleBadges) moduleBadges.updateModeState();
+    metadataViewer?.refreshGate?.();   // ANIMA ↔ 외부 ComfyUI 는 다른 모드 - 불러오기 단추를 다시 본다(11-23)
+  }
+  return !other.disabled;   // 엔진을 바꿔 들어갈 칸이 열려 있다 — 연결된 모드가 없어도 셀렉트를 열어 둔다
+}
+
 function updateModeSelectAvailability() {
   if (!modeSelect) return;
+  if (setupController?.isNoApiMode()) {
+    modeSelect.value = 'NAI';
+    API_MODES.forEach(mode => {
+      const option = modeSelect.querySelector(`option[value="${mode}"]`);
+      if (option) { option.disabled = mode !== 'NAI'; option.dataset.connected = '0'; }
+    });
+    paintComfyEngineOptions(true);
+    modeSelect.disabled = true;
+    modeSelect.title = 'NO API 모드: NAI 참조 전용';
+    modeSelect.classList.remove('mode-unavailable');
+    modeApiCombo?.classList.remove('has-connected-mode', 'mode-unavailable');
+    return;
+  }
   const anyConnected = API_MODES.some(mode => isModeConnected(mode));
   API_MODES.forEach(mode => {
     const opt = modeSelect.querySelector(`option[value="${mode}"]`);
@@ -8836,8 +11523,10 @@ function updateModeSelectAvailability() {
     opt.disabled = !(connected || displayFallback);
     opt.dataset.connected = connected ? '1' : '0';
   });
+  const otherEngineOpen = paintComfyEngineOptions();
 
-  modeSelect.disabled = modeSwitching || !anyConnected;
+  // 고를 칸이 하나라도 있으면 연다 — ANIMA 만 설치하고 엔진은 외부인 PC · 원격 기기가 ANIMA 로 들어가는 길
+  modeSelect.disabled = modeSwitching || comfyEngineSwitching || !(anyConnected || otherEngineOpen);
 
   const currentConnected = isModeConnected(modeSelect.value);
   modeSelect.classList.toggle('mode-unavailable', !currentConnected);
@@ -8856,6 +11545,10 @@ function findConnectedFallbackMode(activeMode = '') {
 
 function reconcileActiveApiMode(reason = '') {
   if (!setupController || !modeSelect) return;
+  if (setupController.isNoApiMode() || setupController.isApiSetupPending()) {
+    setupController.setRuntimeSetupForced(false);
+    return;
+  }
   const apiStatus = setupController.getApiStatus ? setupController.getApiStatus() : null;
   const activeMode = String(apiStatus?.active_mode || currentMode || modeSelect.value || '').toUpperCase();
   if (activeMode && isModeConnected(activeMode)) {
@@ -8898,6 +11591,10 @@ function syncMode(mode) {
   syncingMode = false;
   currentMode = mode;
   setNaiHighlightMode(mode);
+  // 레퍼런스 인셋은 NAI 전용 - 로컬 생성 모드에서는 입구 · 띠 · 창을 숨긴다(사용자 지시 2026-11-25).
+  syncReferenceInsetModeGate();
+  if (mode === 'WEBUI' && animaLoraPanel?.isOpen()) animaLoraPanel.close();
+  webuiLoraPanel?.setMode(mode);
   // 모드가 바뀌면 해상도 선택지가 통째로 달라진다 - 앞 모드의 값은 둘 다 무효다.
   autoResDetectedLabel = null;
   dispatchedResolutionLabel = null;
@@ -8908,8 +11605,12 @@ function syncMode(mode) {
   // 투명 BG 알약은 NAI V5 전용이다. `params` 에코에서도 다시 보지만, 그 메시지가
   // `mode` 보다 **먼저** 도착하면 `currentMode` 가 앞 모드라 한 박자 늦게 사라진다.
   // 두 순서 어느 쪽이든 맞도록 여기서도 한 번 본다.
-  refreshTransparentBgPill();
+  refreshV5DependentChrome();
   applyComfyUiFreeParamLock(mode);
+  // 외부 ComfyUI 가 아니게 됐다 — 서버 출력 콘솔(실패로 남겨 둔 것 포함)을 닫는다
+  if (!isExternalComfyMode()) comfyServerConsole?.hide?.();
+  // 메타데이터 탭의 불러오기 단추는 지금 모드에 매인다(11-23).
+  metadataViewer?.refreshGate?.();
   // Upscale 은 NAI 전용이라 모드가 바뀌면 다시 판정해야 한다(Director 는 모드 무관이라
   // 지금까지 이 자리에서 갱신할 이유가 없었다).
   updateNaiDirectorButton();
@@ -8936,6 +11637,7 @@ function syncMode(mode) {
   // 재계산한다. updateModeState()는 요약(Activated:)만 갱신하고 런처 버튼은 안 건드렸다 —
   // 이것이 사용자가 본 "요약은 맞는데 버튼은 비활성"의 경로 분리다(Bug 1, ComfyUI→NAI 재현).
   if (moduleLauncherControl) moduleLauncherControl.updateState();
+  syncRefVibePillVisibility();
   updateModuleHeaderAction(currentModuleId);
   updateModeSelectAvailability();
   if (resultEnhance) resultEnhance.update();
@@ -8946,7 +11648,13 @@ function syncMode(mode) {
   if (inpaintSequenceControl?.onModeChange) inpaintSequenceControl.onModeChange(mode);
 }
 
-function setMode(mode) {
+// 메인 셀렉트에서 고른 칸(index.html onchange). ANIMA 칸도 value 가 COMFYUI 라 엔진은 칸이 알려 준다.
+function onModeSelectChange(select) {
+  const option = select.options[select.selectedIndex];
+  setMode(select.value, select.value === 'COMFYUI' ? (option?.dataset.engine || 'external') : '');
+}
+
+function setMode(mode, engine = '') {
   if (syncingMode) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   // ⚠️ 셀렉트를 `disabled` 로 두는 것만으로는 부족하다 - 단축키·다른 탭·프로그램 호출이
@@ -8964,6 +11672,11 @@ function setMode(mode) {
     showToast('Interactive 모드는 현재 NAI에서만 지원됩니다.', 'error');
     return;
   }
+  // COMFYUI ↔ ANIMA 는 모드가 아니라 엔진을 바꾼다 — 연결 확인은 바꾼 뒤의 엔진으로 한다.
+  if (mode === 'COMFYUI' && engine && engine !== comfyEngine()) {
+    switchComfyEngine(engine);
+    return;
+  }
   if (!isModeConnected(mode)) {
     syncMode(prevMode);
     showToast(`${mode} API is not connected`, 'error', true);
@@ -8978,6 +11691,78 @@ function setMode(mode) {
   ws.send(JSON.stringify({type: 'set_mode', mode}));
 }
 
+// 엔진을 바꾼다(메인 셀렉트의 COMFYUI ↔ ANIMA). 저장된 설정을 고치는 일이라 로컬에서만 된다(계약 §8.3).
+async function switchComfyEngine(engine) {
+  if (comfyEngineSwitching) return;
+  comfyEngineSwitching = true;
+  updateModeSelectAvailability();
+  let failure = null;
+  try {
+    const response = await fetch('/api/anima-engine/select', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({engine}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok === false) {
+      failure = {status: response.status, code: data.code || '', message: data.error || ''};
+    }
+  } catch (error) {
+    failure = {status: 0, code: '', message: error?.message || ''};
+  }
+  comfyEngineSwitching = false;
+  if (failure) {
+    const back = currentMode || prevMode;
+    if (back) syncMode(back);          // 고른 칸을 되돌린다 — api_mode 는 그대로다
+    else updateModeSelectAvailability();
+    showToast(comfyEngineFailureText(failure, engine), 'error');
+    if (failure.code === 'ENGINE_NOT_READY') { openApiPopup(); switchSetupTab('anima'); }
+    return;
+  }
+  onComfyEngineChanged(engine, {enter: true});
+  if (animaSetupPanel) animaSetupPanel.refresh();
+}
+
+function comfyEngineFailureText(failure, engine) {
+  if (failure.status === 403) return '이 NAIA 는 아직 원격 기기의 COMFYUI ↔ ANIMA 전환을 막고 있습니다 — NAIA 를 켠 PC 에서 바꿔 주세요.';
+  if (failure.status === 404) return '이 버전에는 ANIMA 엔진이 없습니다.';
+  if (failure.code === 'ENGINE_NOT_READY') return 'ANIMA 설치를 먼저 끝내 주세요 — API 설정 › 04 ANIMA';
+  return failure.message || `${engine === 'managed' ? 'ANIMA' : 'COMFYUI'} 로 바꾸지 못했습니다.`;
+}
+
+// 엔진이 바뀐 뒤 — 메인 셀렉트 · API 설정 04 ANIMA 의 선택 · 설치 완료가 모두 여기로 온다.
+function onComfyEngineChanged(engine, {enter = false} = {}) {
+  const changed = comfyEngine() !== engine;
+  setupController?.noteComfyEngine?.(engine, {animaReady: true});
+  if (animaLoraPanel) animaLoraPanel.refresh();   // ANIMA 전용 도구(해상도 프리셋 · LoRA)를 보일지 다시 판단
+  syncNaiReferenceToolChrome();   // REF 알약 · 창 - 외부 ComfyUI 엔 없고 ANIMA 엔 Char Ref 만
+  // COMFYUI 도구 ↔ ANIMA 도구가 갈린다 — 떠 있는 모듈은 모드를 바꿀 때처럼 닫는다
+  if (changed && currentMode === 'COMFYUI') closeOpenModulesForModeSwitch();
+  const wantComfy = enter || currentMode === 'COMFYUI';
+  // 원격 기기는 연결 확인(probe)을 못 보낸다 — 서버의 모드 전환 검사(저장된 연결 정보)를 믿고 바로 들어간다
+  const canProbe = setupController?.canProbe?.() !== false;
+  if ((engine === 'managed' && !setupController?.isApiSetupPending?.()) || !canProbe) {
+    // 관리형은 서버가 준비를 확인하고 받아 줬다 — 다시 잴 것 없이 들어간다. 이미 COMFYUI 여도 다시 들어간다:
+    // 옵션(모델 · 샘플러)과 api_status 를 새 엔진으로 받는 길이 이것이다(set_mode).
+    if (wantComfy || !isModeConnected(currentMode)) setMode('COMFYUI');
+    else updateModeSelectAvailability();
+    return;
+  }
+  // 외부 서버(또는 첫 설정 중)는 먼저 잰다 — 끝나면 들어간다(finishComfyEngineProbe)
+  comfyEngineAfterProbe = wantComfy;
+  reprobeApiConnections();
+  if (!setupController?.isProbePending?.()) comfyEngineAfterProbe = false;   // 재지 못했다(끊김 · 차단)
+}
+
+// 외부 ComfyUI 로 바꾼 뒤 연결 확인이 끝났다 — 붙으면 들어가고(옵션 · api_status 를 새로 받는다), 안 붙으면 알린다.
+function finishComfyEngineProbe() {
+  if (!comfyEngineAfterProbe || setupController?.isProbePending?.()) return;
+  comfyEngineAfterProbe = false;
+  if (isModeConnected('COMFYUI')) setMode('COMFYUI');
+  else showToast('외부 ComfyUI 에 연결하지 못했습니다 — API 설정 › 03 COMFYUI', 'error', true);
+}
+
 function onModeResult(m) {
   const wasAutoFallback = autoModeFallbackInFlight;
   uiLock.classList.remove('active');
@@ -8987,7 +11772,16 @@ function onModeResult(m) {
     autoModeFallbackTarget = '';
     prevMode = m.mode;
     syncMode(m.mode);
-    showToast(m.message || `${m.mode} mode active`, 'success');
+    // 서버는 COMFYUI 라고만 안다 — 관리형 엔진이면 화면 이름은 ANIMA(계약 FR-S1)
+    const shownMode = m.mode === 'COMFYUI' && comfyEngine() === 'managed' ? 'ANIMA' : '';
+    showToast(shownMode ? `${shownMode} mode active` : (m.message || `${m.mode} mode active`), 'success');
+    // 프리셋은 모드마다 따로다 - ANIMA 는 COMFYUI 와 색인이 갈려 엔진만 바꿔도 바뀐다(사용자 지정 09-30). 들고 있던
+    // PE 상태(Interactive 조립 · 슬래시 메뉴 · 프리셋 창이 읽는 것)를 새 모드의 것으로 다시 받는다.
+    // 답이 올 때까지는 들고 있는 프리셋 이름이 **앞 모드의 것**이다 - 그동안의 편집에 그 이름표를 달지 않는다.
+    if (moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState) refreshPresetStamp();
+    // [Quick] 은 NAI 프리셋만 다룬다 - 모드가 바뀌면 열린 판을 닫고 단추를 다시 칠한다(새 PE 상태가 오기 전 옛 목록으로
+    // 고르면 새 모드의 같은 이름 프리셋이 걸린다 - Codex 리뷰 2026-10-23).
+    try { peQuickSwitch?.sync(); } catch (_) {}
   } else {
     syncMode(prevMode);
     showToast(m.message || 'Mode change failed', 'error', true);
@@ -9007,7 +11801,8 @@ function onModeResult(m) {
 function showToast(msg, type, showConfigure) {
   if (toastTimer) clearTimeout(toastTimer);
   if (showConfigure) {
-    toastEl.innerHTML = `${msg} — <a href="#" onclick="openApiPopup();return false" style="color:inherit;text-decoration:underline">Configure</a>`;
+    // 문구는 글자로만 - 서버 오류(Forge 422 detail · 응답 본문)가 실려 온다. HTML 은 Configure 링크뿐(리뷰 11-21).
+    toastEl.innerHTML = `${escHtml(String(msg ?? ''))} — <a href="#" onclick="openApiPopup();return false" style="color:inherit;text-decoration:underline">Configure</a>`;
   } else {
     toastEl.textContent = msg;
   }
@@ -9181,6 +11976,8 @@ function openApiPopup() {
   // Refresh the tag-data section every time the modal opens so the user sees
   // a current download state rather than the snapshot from app load.
   if (dataBootstrapPanel) dataBootstrapPanel.refresh();
+  if (llmSetupPanel) llmSetupPanel.refresh();
+  if (animaSetupPanel) animaSetupPanel.refresh();
 }
 
 function openDataMigration() {
@@ -9203,6 +12000,7 @@ function reprobeApiConnections() {
 function onProbeResult(m) {
   if (setupController) setupController.onProbeResult(m);
   reconcileActiveApiMode('probe_result');
+  finishComfyEngineProbe();
 }
 
 function closeApiPopup() {
@@ -9215,6 +12013,8 @@ function onSetupBackdrop(event) {
 
 function switchSetupTab(tab) {
   if (setupController) setupController.switchSetupTab(tab);
+  if (tab === 'ai' && llmSetupPanel) llmSetupPanel.refresh();   // 탭이 보일 때만 폴링한다 — 들어오면 곧바로 새로 읽는다
+  if (tab === 'anima' && animaSetupPanel) animaSetupPanel.refresh();
 }
 
 function toggleSetupReveal(id, btn) {
@@ -9271,6 +12071,7 @@ function onVerifyResult(m) {
 
 function onSetupBlocked(m) {
   if (setupController) setupController.onSetupBlocked(m);
+  if (m?.command === 'probe_api') comfyEngineAfterProbe = false;   // 잴 수 없게 됐다 — 기다리던 전환을 버린다
 }
 
 function renderCloudflaredControls(m) {
@@ -9369,8 +12170,9 @@ async function runPromptTagFilterAction(action, tag) {
     {
       const on = action === 'exact-on';
       title = `[${label}] 퍼펙트 매칭 ${on ? '적용' : '취소'}`;
-      // ⚠️ `setChipExact` 는 자기가 적용까지 한다 - 여기서 또 부르면 두 번 돈다.
-      quickFilter.setChipExact(found.list, found.index, on);
+      // ⚠️ `setChipExact` 는 넷째 인자가 true 면 자기가 적용까지 한다 - 여기서 또 부르면 두 번 돈다.
+      //    (패널의 칩 메뉴는 초안 = 미리보기, 여기 프롬프트 우클릭은 곧장 적용 - 커밋 모델 2026-09-25)
+      quickFilter.setChipExact(found.list, found.index, on, true);
     }
   }
 
@@ -9526,6 +12328,13 @@ function onNaiUsageUpdate(m) {
     return;
   }
   value.textContent = onV5 ? `${pct}%` : String(Number(m.session_generations) || 0);
+  // 추가 사용량(Extra Usage · 충전분) - 기본 뒤에 노랗게 '+n'. 기본을 다 쓴 뒤 쓰인다(사용자 결정 2026-10-22).
+  const extraEl = $('naiUsageExtra');
+  const extra = onV5 && !m.is_negative ? Math.max(0, Math.round(Number(m.purchased_percent) || 0)) : 0;
+  if (extraEl) {
+    extraEl.textContent = extra ? `+${extra}%` : '';
+    extraEl.classList.toggle('hidden', !extra);
+  }
   // 소진 표시는 V5 를 고른 동안에만 뜻이 있다(V4.5 는 이 무료 풀을 안 쓴다).
   pill.classList.toggle('is-out', !!m.is_negative && onV5);
   pill.classList.toggle('is-multi', multi);
@@ -9542,7 +12351,8 @@ function onNaiUsageUpdate(m) {
     : m.is_negative
       ? 'V5 무료 사용량 소진 — 이후 생성은 Anlas 를 씁니다'
       : `NovelAI Diffusion V5 Opus 사용량${rate ? ` · ${rate}` : ''}`;
-  pill.title = `${base}\n${multi ? `계정 ${accounts.length}개 · ` : ''}눌러서 계정 관리`;
+  const extraNote = extra ? `\n추가 사용량 ${extra}% - 기본을 다 쓴 뒤 사용합니다(Anlas 아님)` : '';
+  pill.title = `${base}${extraNote}\n${multi ? `계정 ${accounts.length}개 · ` : ''}눌러서 계정 관리`;
   pill.classList.remove('hidden');
 }
 
@@ -9615,6 +12425,36 @@ let naiFreeLimits = {steps: 28, pixels: 1024 * 1024};
 let naiAnlasCost = 0;
 // 무료 풀이 마른 뒤의 가격(무료 대역이어도 값이 있다).
 let naiAnlasCostIfPaid = 0;
+// 마지막으로 받아들인 금액의 차례(서버가 금액마다 `nai_cost_rev` = `{session, rev}` 를 붙인다 - 금액이 달라질 때마다 +1).
+let naiCostRev = {session: '', rev: -1};
+// 레퍼런스 인셋으로 나가는 요청의 금액(서버의 `nai_inset_cost` - 인셋이 꺼져 있으면 null). 위의 `naiAnlasCost` 는 인셋
+// **없이** 나가는 요청의 금액이다. 어느 쪽을 보일지는 `naiEffectiveAnlasCost` 가 실제로 나갈 길로 고른다.
+let naiInsetCost = null;
+let naiInsetCostIfPaid = null;
+
+/** 서버가 준 금액(`nai_anlas_cost` · `nai_anlas_cost_if_paid`)을 받아들인다. 받았으면 true.
+ *
+ *  ⚠️ 금액이 오는 길이 여럿이다 - 파라미터 메시지(WS)와 레퍼런스 인셋의 상태(HTTP). 길이 다르면 순서가 뒤바뀐다:
+ *     스텝이나 해상도를 바꿔 새 금액을 받은 뒤에 그 전에 계산된 답이 늦게 오면 옛 금액이 덮는다(유료인데 칩이
+ *     사라졌다 - Codex 리뷰 2026-10-10). 같은 실행(`session`) 안에서 **차례가 더 낮은 금액은 버린다.**
+ *     차례가 없는 메시지(옛 백엔드 · 인페인트 세션의 상태)는 예전처럼 받는다. */
+function applyNaiCost(m) {
+  if (!m || !('nai_anlas_cost' in m)) return false;
+  const stamp = m.nai_cost_rev;
+  if (stamp && Number.isFinite(stamp.rev)) {
+    const session = String(stamp.session || '');
+    if (session === naiCostRev.session && stamp.rev < naiCostRev.rev) return false;
+    naiCostRev = {session, rev: stamp.rev};
+  }
+  naiAnlasCost = Number(m.nai_anlas_cost) || 0;
+  if ('nai_anlas_cost_if_paid' in m) naiAnlasCostIfPaid = Number(m.nai_anlas_cost_if_paid) || 0;
+  if ('nai_inset_cost' in m) {
+    const known = m.nai_inset_cost !== null && m.nai_inset_cost !== undefined;
+    naiInsetCost = known ? Number(m.nai_inset_cost) || 0 : null;
+    naiInsetCostIfPaid = known ? Number(m.nai_inset_cost_if_paid) || 0 : null;
+  }
+  return true;
+}
 // **이번 생성이 쓸 계정들의 무료 풀이 말랐는가.** 백엔드의 `generation_quota_exhausted`
 // 판정을 그대로 받는다 - 화면에서 `percent <= 0` 으로 흉내 내면 지목 계정·미확인
 // 캐시에서 판정이 갈라져, 돈 가드와 경고가 서로 다른 말을 한다.
@@ -9622,6 +12462,12 @@ let naiQuotaExhausted = false;
 
 /** 지금 화면에 띄울 금액. 무료 풀이 말랐으면 무료 대역도 값이 있다. */
 function naiEffectiveAnlasCost() {
+  // ⚠️ 금액은 두 벌이다 - **실제로 나갈 길**의 것을 쓴다. 레퍼런스 인셋으로 나가는 생성이면 인셋 캔버스의 금액,
+  //    아니면(프리셋 · 시퀀스 탭 · Interactive · 인페인트 세션 · 인셋 꺼짐) 인셋 없이 나가는 요청의 금액이다.
+  //    한 벌로 쓰면 어느 한쪽이 틀린다: 무료 인셋을 켠 채 유료 해상도로 프리셋 생성을 하면 0 이 떴다(Codex 리뷰 8차).
+  if (generationGoesThroughInset() && naiInsetCost !== null) {
+    return naiQuotaExhausted ? naiInsetCostIfPaid : naiInsetCost;
+  }
   return naiQuotaExhausted ? naiAnlasCostIfPaid : naiAnlasCost;
 }
 
@@ -9633,6 +12479,7 @@ function naiGenerationCostsAnlas() {
   //    (사용자 지정 2026-08-28: "지금부터 돈이 나갈 수 있어" 를 알리는 것이 핵심).
   //    판정은 백엔드가 준 것을 그대로 쓴다 - V5 여부·지목 계정까지 그쪽이 본다.
   if (naiQuotaExhausted) return true;
+  if (sequenceLargeSelected()) return true;
   // ⚠️ **인페인트를 무조건 유료로 치지 않는다.** 한때 그렇게 했는데 라이브 실측이
   //    뒤집었다(2026-08-28): 832x1216 4스텝 인페인트는 Anlas 가 한 푼도 안 빠졌고,
   //    1280x1280 은 14 가 빠졌다. 규칙은 t2i 와 **같다** - 크기와 스텝만 본다.
@@ -9651,9 +12498,15 @@ function naiGenerationCostsAnlas() {
   //    이걸 안 보면 도크에서 Wallpaper 를 골라 놓고도 Params 탭이 무료 대역이라
   //    금액 칩이 안 뜬다 - 실제로는 Anlas 가 나간다(실측 2026-08-28).
   const session = moduleStateCache.get('img2img');
+  // ⚠️ **레퍼런스 인셋이 켜져 있으면** 일반 생성은 Params 탭 해상도도 Rnd Res 의 추첨도 아닌 **인셋 캔버스**로 나간다.
+  //    그 캔버스는 1MP 를 넘을 수 있다(고해상도 캔버스 - 사용자 지정 2026-10-10). 여기서 안 보면 백엔드가 금액을
+  //    실어 보내도 칩이 안 뜬다(라이브 실측: 금액 42 인데 '무료' 판정). 반대로 Params 가 큰 해상도여도 인셋 캔버스가
+  //    1MP 이하면 무료다. (인페인트 세션이 열려 있으면 인셋은 주입되지 않는다 - 세션 캔버스가 먼저다.)
+  const inset = (generationGoesThroughInset() && referenceInsetState.width && referenceInsetState.height)
+    ? [`${referenceInsetState.width} x ${referenceInsetState.height}`] : null;
   const candidates = (session?.active && session.width && session.height)
     ? [`${session.width} x ${session.height}`]
-    : (randomOn && paramEls.resolution
+    : inset || (randomOn && paramEls.resolution
       ? Array.from(paramEls.resolution.options || []).map(o => o.value)
       : [paramEls.resolution?.value || qResolution?.value || '']);
   return candidates.some(text => {
@@ -9672,13 +12525,61 @@ function naiGenerationCostsAnlas() {
  *  ⚠️ 칩은 라벨 **뒤**에 온다. 인페인트 잠금이 라벨을 "맨 뒤 텍스트 노드" 로 찾는데
  *     (`applyInpaintSessionLock`), 칩은 element 라 그 탐색에 안 걸린다.
  */
+/** Generate 의 금액 칩에 적을 글. 보통은 추정 금액(`27 Anlas`)이다.
+ *  ⚠️ **레퍼런스 인셋으로 나가는 생성은 숫자 없이 'Anlas 소모' 라고만 적는다**(사용자 지정 2026-10-10: "Anlas 소모량은
+ *     불명확하니 모두 'Anlas 소모' 로 대체"). 추정식은 일반 생성을 웹에서 잰 것이라, 인셋 인페인트의 실제 청구와 다를 수
+ *     있다. 인페인트 세션이 열려 있으면 인셋은 주입되지 않는다 - 그때는 예전처럼 숫자다. */
+function genCostChipText(cost) {
+  return (generationGoesThroughInset() || sequenceLargeSelected()) ? 'Anlas 소모' : `${cost.toLocaleString()} Anlas`;
+}
+
+/** Sequence 탭에서 [라지 (유료)] 를 골랐나 - 만화 한 장이 1MP 를 넘어 Anlas 를 쓴다(사용자 2026-10-18).
+ *  금액 추정은 Params 해상도로 한 것이라 이 크기를 모른다 - 칩은 숫자 없이 'Anlas 소모'. */
+function sequenceLargeSelected() {
+  return activePromptTab === 'sequence' && !!sequencePresetControl?.isLarge?.();
+}
+
+/** 지금 [Generate] 를 누르면 **레퍼런스 인셋으로 나가는가.** 서버가 인셋을 주입하는 조건과 맞춘다
+ *  (`HeadlessImageModuleParamService._apply_reference_inset_pin`): 인셋이 켜져 있고 · 인페인트 세션이 없고 ·
+ *  **일반 생성**일 때다. 프리셋 · 시퀀스 · I.Sequence 탭의 Generate 는 자기 요청(특수 요청)을 보내 인셋이 주입되지
+ *  않는다 - 거기서 'Anlas 소모' 라고 적거나 인셋 캔버스로 유료를 판정하면 틀린다(Codex 리뷰 7차).
+ *  ⚠️ 탭 목록은 `canQueueGenerate` 의 것과 같다 - Generate 가 자기 흐름을 타는 탭들이다. */
+function generationGoesThroughInset() {
+  if (!referenceInsetState) return false;
+  // 서버는 NAI 생성에만 인셋을 싣는다(`HeadlessImageModuleParamService.apply`).
+  if (!referenceInsetModeAllowed()) return false;
+  if (moduleStateCache.get('img2img')?.active) return false;
+  // Interactive 가 켜져 있으면 일반 탭의 Generate 도 `interactive_mode_request` 를 달고 나간다 - 특수 요청이라 인셋이
+  // 주입되지 않는다(Codex 리뷰 8차: 화면만 인셋으로 나간다고 보고 '무료' 로 판정했다).
+  if (interactivePanel?.isActive?.()) return false;
+  return !['preset', 'sequence', 'isequence'].includes(activePromptTab);
+}
+
 function genButtonHtml(label) {
   const cost = naiEffectiveAnlasCost();
-  const show = naiGenerationCostsAnlas() && cost > 0;
+  const show = naiGenerationCostsAnlas() && (cost > 0 || sequenceLargeSelected());
+  // 대기가 있으면 `+N` 을 붙이고, 유료면 금액도 **대기만큼** 곱해 보인다 - 서버의 무료
+  // 사용량 차단은 Auto Gen 루프에만 걸리고 사람이 쌓은 장은 그대로 유료로 나간다.
+  // 화면이 유일한 경고다(Fable 검토 2026-09-23).
+  const waiting = queuePending > 0 ? ` +${queuePending}` : '';
+  const times = queuePending > 0 ? ` ×${queuePending}` : '';   // 도는 장은 이미 나갔다 - 남은 것만
   const chip = show
-    ? `<span class="gen-cost-chip">${escHtml(cost.toLocaleString())} Anlas</span>`
+    ? `<span class="gen-cost-chip">${escHtml(genCostChipText(cost))}${escHtml(times)}</span>`
     : '';
-  return `<span class="shortcut-hint">CTRL + ENTER</span>${escHtml(label)}${chip}`;
+  return `<span class="shortcut-hint">CTRL + ENTER</span>${escHtml(label)}${escHtml(waiting)}${chip}`;
+}
+
+/** 사람이 누른 Generate 를 **생성 중에도** 큐에 쌓아도 되는 자리인가(사용자 지정 2026-09-23).
+ *  일반 프롬프트 탭만이다 - 프리셋·시퀀스·I.Sequence 탭은 자기 흐름이 있고, 인페인트
+ *  세션은 도크의 [인페인트 생성] 으로 간다(그쪽 잠금을 그대로 둔다). */
+function canQueueGenerate() {
+  if (['preset', 'sequence', 'isequence'].includes(activePromptTab)) return false;
+  return !virtualCharacterSession();
+}
+
+/** 스스로 발사하는 루프가 볼 "바쁨" - 생성 중이거나 **큐에 기다리는 장이 있다**. */
+function busyForLoops() {
+  return generating || queuePending > 0;
 }
 
 /** 값만 바뀐 경우 - 라벨은 건드리지 않고 칩만 갈아 끼운다.
@@ -9686,7 +12587,7 @@ function genButtonHtml(label) {
 function syncGenCostChip() {
   if (!btnGen) return;
   const cost = naiEffectiveAnlasCost();
-  const show = naiGenerationCostsAnlas() && cost > 0;
+  const show = naiGenerationCostsAnlas() && (cost > 0 || sequenceLargeSelected());
   let chip = btnGen.querySelector('.gen-cost-chip');
   if (!show) { if (chip) chip.remove(); return; }
   if (!chip) {
@@ -9694,7 +12595,7 @@ function syncGenCostChip() {
     chip.className = 'gen-cost-chip';
     btnGen.appendChild(chip);
   }
-  chip.textContent = `${cost.toLocaleString()} Anlas`;
+  chip.textContent = genCostChipText(cost);
 }
 
 function updateAnlasPaidIndicator() {
@@ -9771,7 +12672,7 @@ const MODULE_OVERVIEW_GUIDES = {
     'NAIA의 프롬프트 생성은 이 프롬프트 엔지니어링 모듈을 통해 진행됩니다.',
     '일반적인 프롬프트 구조: [랜덤 프롬프트 인원 수] · {Prefix Prompts} · [랜덤 프롬프트] · {Postfix Prompts}',
     'Auto-Hide에 입력한 프롬프트는 랜덤 프롬프트가 Prefix·Postfix와 결합되는 과정에서 소거됩니다.',
-    'Preprocessing Options에서는 랜덤 프롬프트에 포함될 요소를 결정할 수 있습니다. 각 기능을 확인해 보세요.',
+    '전처리에서는 랜덤 프롬프트에 포함될 요소를 결정할 수 있습니다. 각 기능을 확인해 보세요.',
     '※ WC Solo 모드에서는 Auto-Hide와 Preprocessing Option이 적용되지 않고, {Prefix Prompt}·{Postfix Prompt}와 와일드카드만으로 구성됩니다.',
   ].join('\n\n'),
   search: [
@@ -9793,7 +12694,7 @@ const MODULE_OVERVIEW_GUIDES = {
     '여러 장을 동시에 켤 수 있고 5장 이상은 Anlas가 추가될 수 있습니다. 활성 강도 합이 1.0을 넘으면 Normalize로 정규화하세요. Character Reference와 상호배타입니다(하나를 켜면 다른 쪽이 꺼집니다).',
   ].join('\n\n'),
   character_reference: [
-    'Character Reference — 참조 이미지의 캐릭터/화풍을 director 방식으로 반영하는 NAID4.5 전용 도구입니다. Upload/Paste하거나 Storage에서 불러온 뒤 Enable하면 적용됩니다.',
+    'Character Reference — 참조 이미지의 캐릭터/화풍을 director 방식으로 반영하는 NAID4.5 · V5 도구입니다. Upload/Paste하거나 Storage에서 불러온 뒤 Enable하면 적용됩니다.',
     '참조 유형 — Char & Style(캐릭터+화풍) / Character(캐릭터만) / Style(화풍만). Strength — 반영 강도. Fidelity — 원본 충실도(높을수록 참조에 가깝게).',
     'Vibe Transfer와 상호배타이며(하나를 켜면 다른 쪽이 꺼짐), NAID4.5F/C 모델에서만 동작합니다.',
   ].join('\n\n'),
@@ -9975,6 +12876,388 @@ const poolLoad = (() => {
 const lockTagSurface = source => tagSurfaceLock.begin(source);
 const unlockTagSurface = source => tagSurfaceLock.end(source);
 
+// [프롬프트 도구] > [구도 / 시점 제어](사용자 지시 2026-10-16) - 반구 위 관찰점 -> 구도 가중치 태그. 처음 열 때 불러온다.
+// (`viewpointControl` 은 setNaiHighlightMode 가 읽어서 그 앞 - currentMode 옆에 선언한다.)
+let viewpointControlLoading = null;
+function openViewpointControlTool() {
+  if (viewpointControl) {
+    viewpointControl.toggle();
+    if (moduleLauncherControl) moduleLauncherControl.updateState();
+    return;
+  }
+  if (viewpointControlLoading) return;
+  // 메인 프롬프트에 넣는 단추는 없다 - 사용자가 글 칸에서 복사해 붙인다(사용자 지시 2026-10-17).
+  viewpointControlLoading = import('./js/features/viewpointControlWindow.mjs?v=20261017-vpc27')
+    .then(({createViewpointControlWindow}) => {
+      viewpointControl = createViewpointControlWindow({
+        document,
+        window,
+        getMode: () => currentMode || modeSelect.value || 'NAI',
+        notify: (msg, type) => showToast(msg, type),
+        escHtml,
+        onVisibilityChange: () => { if (moduleLauncherControl) moduleLauncherControl.updateState(); },
+        instantGenerate: generateViewpointInstant,
+      });
+      viewpointControl.open();
+    })
+    .catch(error => {
+      console.error('Failed to open viewpoint control', error);
+      showToast('구도 / 시점 제어를 열지 못했습니다', 'error');
+    })
+    .finally(() => { viewpointControlLoading = null; });
+}
+
+/** 구도 / 시점 제어의 [즉시 생성](사용자 지시 2026-10-17) - 지금 프롬프트 뒤에 그 글을 붙여 **한 장만** 생성한다.
+ *  씬 카드의 즉시 생성(generateSceneImmediate)처럼 정식 경로를 그대로 타되 프롬프트만 계산값으로 보낸다 -
+ *  프롬프트 칸(promptEdit)에는 쓰지 않는다. 사람이 누른 것이라 생성 중이면 큐에 선다(쌓을 수 있는 자리일 때). */
+async function generateViewpointInstant(suffix) {
+  const add = String(suffix || '').trim();
+  if (!add) return false;
+  // **한 장만** 이어야 한다(Codex 리뷰 9차). 연쇄가 생길 수 있는 자리에서는 보내지 않고 까닭을 돌려준다:
+  //   - Auto Gen · 자동화: 이 한 장이 끝나면 서버(또는 프론트)가 이어 받아 태그 없는 장을 계속 낸다.
+  //     서버의 '특수 요청' 표식으로 막으면 조건부 네거티브 · 레퍼런스 인셋 · Storyteller Vibe 까지 꺼져 메인 생성과 달라진다.
+  //   - Interactive: 공통 경로가 랜덤 구도를 굴려 프롬프트 칸을 통째로 갈아 끼운다 - 붙인 태그가 사라진다.
+  //   - 프리셋 · 시퀀스 탭 · 인페인트 세션: 메인 Generate 가 따로 보내는 자리다(canQueueGenerate).
+  if (getOptionChecked('auto_generate')) return 'Auto Gen 이 켜져 있으면 즉시 생성을 보내지 않습니다(한 장으로 끝나지 않는다)';
+  if (automationRuntime && automationRuntime.is_running) return '자동화가 도는 중에는 즉시 생성을 보내지 않습니다';
+  if (interactivePanel?.isActive?.()) return 'Interactive 에서는 즉시 생성을 쓸 수 없습니다 - 복사해서 쓰세요';
+  if (!canQueueGenerate()) return '이 탭에서는 즉시 생성을 보내지 않습니다';
+  // 더블클릭 · 연타가 두 장이 되지 않게 - 메인 Generate 와 같은 300ms 표를 나눠 쓴다.
+  const now = performance.now();
+  if (now - lastHumanGenerateAt < 300) return false;
+  lastHumanGenerateAt = now;
+  const base = promptEdit ? promptEdit.value.replace(/[\s,]+$/, '') : '';
+  const prompt = base ? `${base}, ${add}` : add;
+  const negative = negEdit ? negEdit.value : '';
+  return generateWithInteractiveSnapshot({
+    prompt,
+    negative_prompt: negative,
+    overrides: buildWebGenerationOverrides(prompt, negative),
+  }, null, {queue: true});
+}
+
+/** Random 을 보내고 **내 응답이 프롬프트 칸에 들어올 때까지** 기다린다. 못 보냈거나(Prompt Fixed · 프리셋 탭 · 끊김) 안 오면 false.
+ *  '랜덤을 누를 때 생성' 은 걸리지 않는다(pressed 를 싣지 않는다) - 부르는 쪽이 제 글로 따로 생성한다. */
+function settleRandomWaiter(ok) {
+  const waiter = randomArrivalWaiter;
+  if (!waiter) return;
+  randomArrivalWaiter = null;
+  waiter.done(Boolean(ok));
+}
+
+function requestRandomAndWait() {
+  return new Promise(resolve => {
+    if (randomArrivalWaiter || !requestRandomPrompt()) { resolve(false); return; }
+    // 기다리는 한도는 Random 단추의 안전 시간과 같은 갈래(이벤트 맵 연동 30초 · Auto Boost 65초)에 여유를 둔 것.
+    const boostArmed = !!(lastPromptEngineeringState && lastPromptEngineeringState.ollama_auto_boost);
+    const timeoutMs = boostArmed ? 70000 : (window.eventMap?.isRandomLinked?.() ? 32000 : 15000);
+    const waiter = {
+      id: pendingRandomRequestId,       // 이 요청의 응답만 성공으로 친다
+      done: ok => { clearTimeout(timer); resolve(ok); },
+    };
+    const timer = setTimeout(() => { if (randomArrivalWaiter === waiter) settleRandomWaiter(false); }, timeoutMs);
+    randomArrivalWaiter = waiter;
+  });
+}
+
+/** 아티스트 태그 관리 창의 [이 아티스트로만 생성](사용자 지시 2026-11-11) - 지금 프롬프트에서 다른 작가를 전부 걷고 이 작가만
+ *  넣은 글로 **한 장만** 생성한다. 구도 / 시점 제어의 즉시 생성(generateViewpointInstant)과 같은 길 · 같은 문턱이다 -
+ *  프롬프트 칸에는 쓰지 않는다. `random` 이면 먼저 Random 을 받아(칸이 새 글로 바뀐다) 그 글로 만든다. */
+/** 아티스트 태그 관리의 한 장 생성이 지금 나가면 안 되는 까닭(없으면 빈 글). Random · 글 만들기를 **기다린 뒤에도** 다시 본다 -
+ *  그사이 Auto Gen · Interactive 를 켜거나 탭을 옮기면 연쇄 생성 · 작업판 프롬프트로 나간다(Codex 리뷰 2026-11-12 #3). */
+function artistToolGenerateBlocked() {
+  if (getOptionChecked('auto_generate')) return 'Auto Gen 이 켜져 있으면 보내지 않습니다(한 장으로 끝나지 않는다)';
+  if (automationRuntime && automationRuntime.is_running) return '자동화가 도는 중에는 보내지 않습니다';
+  if (interactivePanel?.isActive?.()) return 'Interactive 에서는 쓸 수 없습니다';
+  if (!canQueueGenerate()) return '이 탭에서는 생성을 보내지 않습니다';
+  return '';
+}
+
+/** 작가 태그 하나 - 서식은 Artist Thumbnail 과 같은 함수(모드별 표기가 셋이다). 그 탭이 아직 안 올라왔으면 NAI 꼴로. */
+function artistToolToken(name, weight, withPrefix = true) {
+  const w = Number.isFinite(Number(weight)) ? Number(weight) : 1;
+  return artistThumbControl?.formatArtistToken?.(name, w, withPrefix)
+    || (w === 1 ? `${withPrefix ? 'artist:' : ''}${name}` : `${String(Math.round(w * 100) / 100)}::${withPrefix ? 'artist:' : ''}${name} ::`);
+}
+
+/** 이 작가의 가중치만 바꾼 글(서버 `/api/artist-thumb/used-reweight`). 껍질은 모드에 맞게 여기서 만들고, 몸통(`hassai` ·
+ *  `artist:x` · `@x`)은 서버가 원래 글의 것을 그대로 넣는다 - `artist:` 를 뗀 prefix 칸에 `artist:` 가 붙지 않게.
+ *  `insert` 면 글에 없을 때 새 태그를 인원 수 태그 뒤에 넣는다. 돌려주는 것 {prompt, changed, inserted}. 실패는 던진다. */
+async function reweightArtistText(text, name, weight, {insert = false} = {}) {
+  const {wrap, one} = artistReweightShells(weight);
+  const response = await fetch('/api/artist-thumb/used-reweight', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({text: String(text || ''), artist: name, wrap, one, fresh: insert ? artistToolToken(name, weight) : ''}),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.ok) {
+    const code = String(data?.error || `HTTP ${response.status}`);
+    if (code === 'in_group') throw new Error('괄호 묶음 (a, b:1.2) 안에 든 작가는 가중치를 바꾸지 못합니다');
+    if (code === 'unparsed') throw new Error('프롬프트에서 이 작가의 자리를 짚지 못했습니다');
+    if (code === 'too_long') throw new Error('프롬프트가 너무 깁니다');
+    if (code === 'too_many') throw new Error('같은 작가가 너무 많이 들어 있습니다');
+    throw new Error(code);
+  }
+  return data;
+}
+
+async function generateArtistSolo({artist, weight = 1, random = false} = {}) {
+  const name = String(artist || '').trim();
+  if (!name) return false;
+  const blocked = artistToolGenerateBlocked;
+  const early = blocked();
+  if (early) return early;
+  const now = performance.now();
+  if (now - lastHumanGenerateAt < 300) return false;
+  lastHumanGenerateAt = now;
+  const stamp = now;                  // 내가 찍은 표 - 기다리는 사이 다른 생성이 표를 갈았는지 본다
+  if (!random) return sendArtistSolo(name, weight, stamp, false);
+  artistTagRefreshHold += 1;
+  try {
+    if (!(await requestRandomAndWait())) return 'Random 프롬프트를 받지 못했습니다(Prompt Fixed · 프리셋 탭이면 Random 이 잠긴다)';
+    return await sendArtistSolo(name, weight, stamp, true);
+  } finally {
+    artistTagRefreshHold -= 1;
+    artistTagWindow?.refresh?.();      // Random 뒤 한 번 - 칸을 바꿨으면 그 글로
+  }
+}
+
+/** [이 아티스트로만 생성] 의 뒤쪽 - 글을 만들어 보낸다. `apply` 면 프롬프트 칸도 그 글로 바꾼다([랜덤+생성] · 사용자 지시 2026-11-13). */
+async function sendArtistSolo(name, weight, stamp, apply) {
+  const blocked = artistToolGenerateBlocked;
+  const token = artistToolToken(name, weight);
+  let prompt = '';
+  try {
+    const response = await fetch('/api/artist-thumb/used-solo', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: promptEdit ? promptEdit.value : '', token}),
+    });
+    const data = await response.json();
+    if (!response.ok || !data?.ok) throw new Error(data?.error || `HTTP ${response.status}`);
+    prompt = String(data.prompt || '');
+  } catch (error) {
+    return `프롬프트를 만들지 못했습니다 - ${error?.message || error}`;
+  }
+  if (!prompt) return false;
+  const late = blocked();
+  if (late) return late;
+  // 기다리는 사이 사람이 다른 생성을 눌렀고 그것이 방금(300ms 안)이면 물러선다 - 표를 그냥 덮으면 두 장이 붙어 나간다(리뷰 2차 #4).
+  const sendAt = performance.now();
+  if (lastHumanGenerateAt !== stamp && sendAt - lastHumanGenerateAt < 300) return false;
+  lastHumanGenerateAt = sendAt;       // 실제로 보내는 때 - 메인 Generate 의 연타 문턱과 나눠 쓴다
+  return sendArtistToolPrompt(prompt, apply);
+}
+
+/** 아티스트 태그 관리의 한 장을 보내고, **보냈을 때만** 프롬프트 칸을 그 글로 바꾼다(`apply`) - 먼저 바꾸면 WS 가 끊겨
+ *  못 보냈을 때도 칸이 바뀐다(Codex 리뷰 1차 #2). */
+async function sendArtistToolPrompt(prompt, apply) {
+  const negative = negEdit ? negEdit.value : '';
+  const sent = await generateWithInteractiveSnapshot({
+    prompt,
+    negative_prompt: negative,
+    overrides: buildWebGenerationOverrides(prompt, negative),
+  }, null, {queue: true});
+  if (!sent) return '생성을 보내지 못했습니다(연결이 끊겼거나 생성 중입니다)';
+  if (apply) applyPromptText(prompt);
+  return sent;
+}
+
+/** 아티스트 태그 관리의 [가중치를 업데이트하여 생성](사용자 지시 2026-11-13 · 목업 승인) - 다른 작가는 두고 이 작가의 가중치만
+ *  바꾼 글로 **한 장만** 생성하고, 프롬프트 칸도 그 글로 바꾼다. `random` 이면 먼저 Random 을 받아 그 글에서 바꾼다 - 새 글에
+ *  이 작가가 없으면(랜덤 글에서 왔던 작가) 인원 수 태그 뒤에 넣는다. 문턱 · 연타 표는 [이 아티스트로만 생성] 과 같다. */
+async function generateArtistReweight({artist, weight = 1, random = false} = {}) {
+  const name = String(artist || '').trim();
+  if (!name) return false;
+  const blocked = artistToolGenerateBlocked;
+  const early = blocked();
+  if (early) return early;
+  const now = performance.now();
+  if (now - lastHumanGenerateAt < 300) return false;
+  lastHumanGenerateAt = now;
+  const stamp = now;
+  if (random) artistTagRefreshHold += 1;
+  try {
+    if (random && !(await requestRandomAndWait())) return 'Random 프롬프트를 받지 못했습니다(Prompt Fixed · 프리셋 탭이면 Random 이 잠긴다)';
+    let result = null;
+    try {
+      result = await reweightArtistText(promptEdit ? promptEdit.value : '', name, weight, {insert: true});
+    } catch (error) {
+      return `프롬프트를 만들지 못했습니다 - ${error?.message || error}`;
+    }
+    const prompt = String(result?.prompt || '');
+    if (!prompt) return false;
+    const late = blocked();
+    if (late) return late;
+    const sendAt = performance.now();
+    if (lastHumanGenerateAt !== stamp && sendAt - lastHumanGenerateAt < 300) return false;
+    lastHumanGenerateAt = sendAt;
+    return await sendArtistToolPrompt(prompt, true);
+  } finally {
+    if (random) artistTagRefreshHold -= 1;
+    artistTagWindow?.refresh?.();      // 칸의 가중치가 바뀌었다 - 타일 숫자를 맞춘다
+  }
+}
+
+/** [이 가중치로 prefix / postfix 업데이트] - PE 칸에서 이 작가의 가중치만 고친다. 생성은 하지 않는다 - 메인 칸은 이미 조립된
+ *  글이라 다음 Random 부터 나간다. 쓰기는 PE 빠른 창과 같은 문(slashPeSetField)이고, 읽은 때의 프리셋 도장을 찍는다 -
+ *  기다리는 사이 프리셋이 바뀌었으면 서버가 버린다(다른 프리셋에 쓰지 않는다). */
+async function peReweightArtist({artist, weight = 1, sources = []} = {}) {
+  const name = String(artist || '').trim();
+  const fields = (sources || []).filter(v => v === 'prefix' || v === 'postfix');
+  if (!name || !fields.length) return false;
+  const preset = String(slashPeState().preset || '');
+  // 칸 둘의 새 글을 **먼저 다 만든다** - 하나라도 못 만들면(묶음 안 등) 아무것도 쓰지 않는다. 쓰면서 만들면 prefix 만 바뀐 채
+  // 실패 안내가 뜬다(Codex 리뷰 1차 #3).
+  const plans = [];
+  for (const field of fields) {
+    const key = field === 'prefix' ? 'pre_prompt' : 'post_prompt';
+    const seen = peFieldText(key);
+    const result = await reweightArtistText(seen, name, weight);
+    if (result?.changed) plans.push({field, key, seen, text: String(result.prompt || '')});
+  }
+  if (!plans.length) return `PE 에서 ${name} 을 찾지 못했습니다`;
+  if (String(slashPeState().preset || '') !== preset) return '프리셋이 바뀌어 PE 를 고치지 않았습니다';
+  // 기다리는 사이 그 칸을 고쳐 저장했으면 덮지 않는다 - 옛 글로 만든 결과가 방금 친 글을 지운다(Codex 리뷰 2차 #3).
+  if (plans.some(plan => peFieldText(plan.key) !== plan.seen)) return '그사이 PE 가 바뀌어 고치지 않았습니다 - 다시 눌러 주세요';
+  if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('WS 연결이 끊겨 있습니다');
+  const changed = [];
+  for (const plan of plans) {
+    if (!slashPeSetField(plan.key, plan.text, preset)) {
+      if (!changed.length) throw new Error('WS 연결이 끊겨 있습니다');
+      return `${changed.join(' · ')} 만 바꿨습니다 - ${plan.field} 는 연결이 끊겨 못 보냈습니다`;
+    }
+    changed.push(plan.field);
+  }
+  const shown = String(Math.round(Number(weight) * 100) / 100);
+  return `${changed.join(' · ')} 의 ${name} 가중치를 ${shown} 로 바꿨습니다 - 다음 Random 부터 나갑니다`;
+}
+
+// [자동화 / 고급 기능] > [아티스트 태그 관리](사용자 지시 2026-11-11) - 메인 프롬프트의 작가를 부른 그때 한 번 타일로 보여 준다.
+let artistTagWindow = null;
+let artistTagWindowLoading = null;
+function openArtistTagTool() {
+  if (artistTagWindow) {
+    artistTagWindow.toggle();
+    return;
+  }
+  if (artistTagWindowLoading) return;
+  artistTagWindowLoading = import('./js/features/artistTagWindow.mjs?v=20261113-reweight3')
+    .then(({createArtistTagWindow}) => {
+      artistTagWindow = createArtistTagWindow({
+        document,
+        window,
+        getPrompt: () => (promptEdit ? promptEdit.value : ''),
+        getThumbMode: () => document.getElementById('artistThumbMode')?.value || '',
+        showZoom: (target, info, anchorRect) => remoteController?.showZoomBeside?.(target, info, anchorRect),
+        hideZoom: () => remoteController?.hideZoom?.(),
+        soloGenerate: generateArtistSolo,
+        reweightGenerate: generateArtistReweight,
+        peReweight: peReweightArtist,
+        getPeFields: () => ({pre: peFieldText('pre_prompt'), post: peFieldText('post_prompt')}),
+        storage: (() => { try { return window.localStorage; } catch (_) { return null; } })(),
+        notify: (msg, type) => showToast(msg, type),
+        escHtml,
+        onVisibilityChange: () => { if (moduleLauncherControl) moduleLauncherControl.updateState(); },
+      });
+      artistTagWindow.open();
+    })
+    .catch(error => {
+      console.error('Failed to open artist tag window', error);
+      showToast('아티스트 태그 관리를 열지 못했습니다', 'error');
+    })
+    .finally(() => { artistTagWindowLoading = null; });
+}
+
+// [Presets 벤치](사용자 지시 2026-11-19 · 11-20 "사이즈상 메인 UI 로") - 오른쪽 Presets 탭 + 왼쪽 프롬프트 열 덮개.
+// 기반 프리셋은 이 벤치에서만 쓴다(서버가 요청마다 싣는다) - 메인 화면의 현재 프리셋 · 세션 설정은 그대로다.
+// 덮개는 Assets 신 사양(syncAssetsV5Mode)과 같은 방식 - body.preset-bench-mode 가 프롬프트 · 아래 조작줄을 가린다.
+let presetBenchControl = null;
+let presetBenchLoading = null;
+let presetBenchFailed = false;
+function loadPresetBench() {
+  if (presetBenchControl || presetBenchFailed) return Promise.resolve(presetBenchControl);
+  if (!presetBenchLoading) {
+    presetBenchLoading = import('./js/features/presetBenchWindow.mjs?v=20261123-pl13')
+      .then(({createPresetBench}) => {
+        presetBenchControl = createPresetBench({
+          document,
+          window,
+          escHtml,
+          bindTagAssist,
+          notify: (msg, type) => showToast(msg, type),
+          showZoom: (target, info, anchorRect) => remoteController?.showZoomBeside?.(target, info, anchorRect),
+          hideZoom: () => remoteController?.hideZoom?.(),
+          getSessionParams: presetBenchSessionParams,
+          getApiMode: () => String(currentMode || modeSelect?.value || '').toUpperCase(),
+          getParamChoices: () => ({model: selectChoices('pModel'), sampler: selectChoices('pSampler'), scheduler: selectChoices('pScheduler')}),
+          getPresetSummaries: () => lastPromptEngineeringState?.preset_summaries || [],
+          askText: (message, options) => showPromptDialog(message, options),
+          leftMount: document.getElementById('pbBlocks'),
+          rightMount: document.getElementById('presetBenchRoot'),
+          onLeave: () => switchRightTab('result'),
+          onVisibilityChange: () => { if (moduleLauncherControl) moduleLauncherControl.updateState(); },
+          searchEventMap: async request => {
+            if (!window.eventMap?.searchPins) throw new Error('이벤트 맵을 아직 불러오지 못했습니다.');
+            await window.eventMap.searchPins(request);
+          },
+          getEventMapPins: () => window.eventMap?.pins?.() || [],
+        });
+        return presetBenchControl;
+      })
+      .catch(error => {
+        // 다시 부르지 않는다 - 탭을 열 때마다 실패를 되풀이하지 않게.
+        console.error('Failed to load preset bench', error);
+        presetBenchFailed = true;
+        showToast('Presets 벤치를 불러오지 못했습니다', 'error');
+        return null;
+      });
+  }
+  return presetBenchLoading;
+}
+
+// 기반 설정 판이 '세션 값' 으로 보이는 값 - 메인 Params 탭의 지금 값(NAI). 해상도는 '1024 x 1024' 꼴에서 숫자 둘.
+function presetBenchSessionParams() {
+  const value = id => document.getElementById(id)?.value ?? '';
+  const size = String(value('pResolution')).match(/(\d+)\D+(\d+)/);
+  return {
+    model: value('pModel'), sampler: value('pSampler'), scheduler: value('pScheduler'),
+    width: size ? Number(size[1]) : '', height: size ? Number(size[2]) : '',
+    steps: value('pSteps'), cfg_scale: value('pCfgScale'), cfg_rescale: value('pCfgRescale'),
+  };
+}
+
+function selectChoices(id) {
+  return [...(document.getElementById(id)?.options || [])]
+    .map(option => ({value: option.value, label: option.textContent.trim() || option.value}))
+    .filter(option => option.value);
+}
+
+function syncPresetBenchMode(activeRightTab) {
+  const rightTab = activeRightTab
+    || document.querySelector('.right-tab-btn.active')?.dataset.rightTab || 'result';
+  const shown = rightTab === 'presets' && !isDetachedShell;
+  if (shown && !presetBenchControl && !presetBenchFailed) {
+    // 처음 들어올 때만 모듈을 받는다 - 받은 뒤 그때의 탭으로 다시 맞춘다(그사이 떠났으면 덮지 않는다).
+    void loadPresetBench().then(() => { if (presetBenchControl) syncPresetBenchMode(); });
+  }
+  const cover = shown && Boolean(presetBenchControl);
+  if (cover && !document.body.classList.contains('preset-bench-mode') && window.draftMode?.isActive?.()) {
+    void window.draftMode.exit({toast: 'Presets 탭을 열어 Draft 를 껐습니다'});
+  }
+  document.body.classList.toggle('preset-bench-mode', cover);
+  presetBenchControl?.setActive(cover);
+  // 덮개는 Prompt 탭 안에 있다 - 다른 탭(Params 등)을 보고 있었으면 안 보인다.
+  if (cover && activePromptTab !== 'prompt') switchTab('prompt');
+}
+
+// 런처 단추 = Presets 탭 열기 / 닫기(Result 로).
+function openPresetBenchTool() {
+  const onPresets = document.querySelector('.right-tab-btn.active')?.dataset.rightTab === 'presets';
+  switchRightTab(onPresets ? 'result' : 'presets');
+}
+
 function openDanbooruBrowserTool() {
   if (danbooruTabControl?.openBrowser) {
     danbooruTabControl.openBrowser();
@@ -9989,17 +13272,28 @@ function openDanbooruBrowserTool() {
   });
 }
 
-const moduleLauncherReady = import('./js/features/moduleLauncher.mjs?v=20260829-anlas')
+const moduleLauncherReady = import('./js/features/moduleLauncher.mjs?v=20261121-webui-lora')
   .then(({createModuleLauncher}) => {
     moduleLauncherControl = createModuleLauncher({
       document,
       getMode: () => currentMode || modeSelect.value || 'NAI',
       getCurrentModuleId: () => currentModuleId,
       isModulePopupOpen: () => modulePopup.classList.contains('open'),
+      isWindowModuleOpen,
       isChunkOpen,
       openModule,
       openChunkPanel,
       openDanbooruBrowser: openDanbooruBrowserTool,
+      openViewpointControl: openViewpointControlTool,
+      isViewpointControlOpen: () => Boolean(viewpointControl && viewpointControl.isOpen()),
+      openArtistTags: openArtistTagTool,
+      isArtistTagsOpen: () => Boolean(artistTagWindow && artistTagWindow.isOpen()),
+      openPresetBench: openPresetBenchTool,
+      isPresetBenchOpen: () => document.body.classList.contains('preset-bench-mode'),
+      openWireFlow: () => { wireFlowReady.then(() => wireFlowControl?.toggle()); },
+      isWireFlowOpen: () => Boolean(wireFlowControl?.isOpen()),
+      isWireFlowOn: () => Boolean(wireFlowControl?.isModeOn()),
+      setWireFlowMode: on => { wireFlowReady.then(() => wireFlowControl?.setMode(on)); },
       getComfyUiWorkflowState: () => comfyuiWorkflowState,
       switchComfyUiWorkflowDefault,
       uploadComfyUiWorkflow,
@@ -10007,6 +13301,15 @@ const moduleLauncherReady = import('./js/features/moduleLauncher.mjs?v=20260829-
       openComfyUiWeb,
       setModuleParam,
       naiReferenceBlocked: () => naiModelBlocksReference(),
+      naiToolUnsupported: moduleId => naiModelToolUnsupported(moduleId),
+      // ANIMA 관리형 엔진이면 COMFYUI 전용 도구 대신 ANIMA 전용 도구[해상도 프리셋 · LoRA](09-27)
+      isAnimaManaged: () => Boolean(animaLoraPanel?.isManaged()),
+      openWebuiLora: () => webuiLoraPanel?.toggle(),
+      isWebuiLoraOpen: () => Boolean(webuiLoraPanel?.isOpen()),
+      openAnimaLora: () => animaLoraPanel?.toggle(),
+      isAnimaLoraOpen: () => Boolean(animaLoraPanel?.isOpen()),
+      // 모듈이 아닌 단축키 - Ctrl+Q = Tag Filter(Quick 단추와 같은 입구 · 다시 누르면 닫힌다, 사용자 지정 2026-09-29).
+      shortcuts: {Q: () => toggleTagFilter()},
     });
     moduleLauncherControl.render();
     moduleLauncherControl.bind();
@@ -10020,9 +13323,7 @@ const moduleLauncherReady = import('./js/features/moduleLauncher.mjs?v=20260829-
     // leaf 클래스를 심고 updateState 로 카테고리 status 를 첫 페인트에 반영한다.
     replayLauncherModuleStates();
     moduleLauncherControl.updateState();
-    ensureResolutionPresetOptions();
-    syncNaiResolutionBandControls();   // 런처가 방금 그린 NAI 밴드 행도 채운다
-    updateWebUiHiresfixAssistControls();
+    refillLauncherSettingControls();   // 런처가 방금 그린 해상도 프리셋 · Hiresfix 칸을 채운다
     refreshResolutionPresetDisplay(currentMode || modeSelect?.value || 'NAI');
   })
   .catch(error => {
@@ -10030,23 +13331,104 @@ const moduleLauncherReady = import('./js/features/moduleLauncher.mjs?v=20260829-
   });
 
 let lastPromptEngineeringState = null;
-const promptEngineeringPanelReady = import('./js/features/promptEngineeringPanel.mjs?v=20260831-noseedwarn')
+// PE 디버그 오버레이(사용자 지시 2026-10-15 - PE 개편 3단계 · docs/PE_WINDOW_REDESIGN_2026_10_15.md §4). Result 화면 오른쪽 위의
+// 읽기 전용 글 상자 - 지금 보이는 그림(#preview)의 와일드카드 전개 · 단계별 제거. PE 창의 [디버그] 로 켜고 끈다(기기별 기억).
+let peDebugOverlay = null;
+// 오버레이 모듈이 뜨기 전에 온 Random 기록(1차) - 버리면 그 Random 의 화면도, 나중에 그 그림에 붙는 것도 잃는다(Codex 리뷰).
+// 뜨면 차례대로 다시 넣는다. 그 사이 보이는 그림이 바뀌었으면 마지막 것도 '모아 두기' 만 한다(그림이 더 나중이다).
+const peDebugSnapshotBacklog = [];
+function forwardPeDebugSnapshot(snapshot, runId) {
+  if (peDebugOverlay) {
+    peDebugOverlay.showSnapshot(snapshot, {runId});
+    return;
+  }
+  peDebugSnapshotBacklog.push({snapshot, runId, src: document.getElementById('preview')?.getAttribute('src') || ''});
+  if (peDebugSnapshotBacklog.length > 30) peDebugSnapshotBacklog.shift();
+}
+import('./js/features/peDebugOverlay.mjs?v=20261015-pedbg9')
+  .then(({createPeDebugOverlay, replayPeDebugSnapshots}) => {
+    const viewerEl = document.getElementById('resultViewer');
+    if (!viewerEl) return;
+    peDebugOverlay = createPeDebugOverlay({
+      document,
+      viewer: viewerEl,
+      preview: document.getElementById('preview'),
+      escHtml,
+      onChange: on => syncPeDebugToggles(on),
+    });
+    replayPeDebugSnapshots(peDebugOverlay, peDebugSnapshotBacklog.splice(0), document.getElementById('preview'));
+    syncPeDebugToggles(peDebugOverlay.isOn());
+  })
+  .catch(error => {
+    console.error('Failed to initialize PE debug overlay', error);
+  });
+
+/** PE 창의 [디버그] - 오버레이를 켜고 끈다. */
+function togglePeDebugOverlay() {
+  if (peDebugOverlay) peDebugOverlay.toggle();
+}
+
+/** [디버그] 단추의 눌림 표시를 오버레이 상태에 맞춘다(패널이 다시 그려지기 전에도 바로 보이게). */
+function syncPeDebugToggles(on) {
+  document.querySelectorAll('[data-pe-debug-toggle]').forEach(button => button.setAttribute('aria-pressed', on ? 'true' : 'false'));
+}
+
+// PE 창(사용자 지시 2026-10-15 - PE 개편 1단계 · docs/PE_WINDOW_REDESIGN_2026_10_15.md). 패널과 창에 **같은 요소**를
+// 넘긴다 - 창은 품고, 패널은 그 안에 그린다(조건부 · E621 창과 같은 방식). 칸 id(modPrePrompt 등)는 그대로다 -
+// 다른 화면 아홉 파일이 그 id 로 칸을 읽는다.
+const promptEngineeringHost = document.createElement('div');
+const promptEngineeringWindowReady = peUsesWindow
+  ? import('./js/features/promptEngineeringWindow.mjs?v=20261017-auxfoot1')
+    .then(({createPromptEngineeringWindow}) => {
+      promptEngineeringWindow = createPromptEngineeringWindow({
+        document,
+        window,
+        host: promptEngineeringHost,
+        escHtml,
+        overviewGuide: MODULE_OVERVIEW_GUIDES.prompt_engineering || '',
+        // 닫혀 있던 동안에는 그리지 않았다(onModuleState) - 받아 둔 상태로 먼저 그리고 서버에 한 번 더 묻는다.
+        onShow: () => {
+          const cached = moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState;
+          if (cached) renderPromptEngineering(cached);
+          requestModuleState('prompt_engineering');
+        },
+        // 닫을 때 0.5초 대기 중인 편집과 칸의 글을 보낸다(예전 closeModule 이 하던 일). 창은 이미 닫힌 뒤라 force.
+        onHide: () => {
+          flushPromptEngineeringEdits({force: true});
+          if (promptEngineeringPanelControl) promptEngineeringPanelControl.stopPolling();
+        },
+        onVisibilityChange: () => updateModuleBtnState(),
+        onMove: () => relayoutPromptEngineeringPopups(),
+        onAuxClose: () => closeAllPePanels(),
+        onApplyRecommended: () => applyRecommendedPromptPreset(),
+        onDetach: () => detachPromptEngineeringWindow(),
+      });
+      promptEngineeringWindow.setRecommended(peRecommendedAvailable());
+    })
+    .catch(error => {
+      console.error('Failed to initialize prompt engineering window', error);
+    })
+  : Promise.resolve();
+const promptEngineeringPanelReady = import('./js/features/promptEngineeringPanel.mjs?v=20261023-peq1')
   .then(({createPromptEngineeringPanel}) => {
     promptEngineeringPanelControl = createPromptEngineeringPanel({
       document,
-      moduleBody,
+      moduleBody: peUsesWindow ? promptEngineeringHost : moduleBody,
       escHtml,
       bindTagAssist,
       // Lazily resolve the action so panel/actions module import order doesn't matter.
       setOllamaAutoBoost: (checked) => {
         if (promptEngineeringActions) promptEngineeringActions.setOllamaAutoBoost(checked);
       },
+      isDebugOverlayOn: () => Boolean(peDebugOverlay && peDebugOverlay.isOn()),
+      // Prefix · Postfix 를 메인 프롬프트의 하이라이터로 칠한다 - PE 색 규칙(사용자 지시 2026-10-17).
+      attachPromptHighlight: (textarea, overlay) => attachPromptHighlight(textarea, overlay, {palette: 'pe'}),
     });
   })
   .catch(error => {
     console.error('Failed to initialize Prompt Engineering panel module', error);
   });
-const promptEngineeringActionsReady = import('./js/features/promptEngineeringActions.mjs?v=20260831-cathide1')
+const promptEngineeringActionsReady = import('./js/features/promptEngineeringActions.mjs?v=20261017-rename')
   .then(({createPromptEngineeringActions}) => {
     promptEngineeringActions = createPromptEngineeringActions({
       document,
@@ -10082,12 +13464,10 @@ function updateModuleHeaderAction(moduleId) {
       );
     }
   }
+  // PE 창의 머리줄에도 같은 단추가 있다 - 모드가 바뀌면 이 함수가 불린다.
+  if (promptEngineeringWindow) promptEngineeringWindow.setRecommended(peRecommendedAvailable());
   if (!modulePopupAction) return;
-  if (moduleId === 'prompt_engineering' && (
-    (currentMode || modeSelect.value) === 'NAI'
-    || (currentMode || modeSelect.value) === 'WEBUI'
-    || isComfyUiAnimaMode()
-  )) {
+  if (moduleId === 'prompt_engineering' && peRecommendedAvailable()) {
     modulePopupAction.textContent = '추천 설정 적용';
     modulePopupAction.style.display = '';
     modulePopupAction.onclick = applyRecommendedPromptPreset;
@@ -10098,9 +13478,15 @@ function updateModuleHeaderAction(moduleId) {
   modulePopupAction.textContent = '';
 }
 
+/** [추천 설정 적용] 을 보일 모드인가 - 추천 프리셋이 있는 모드(NAI · WEBUI · ComfyUI ANIMA). */
+function peRecommendedAvailable() {
+  const mode = currentMode || modeSelect.value;
+  return mode === 'NAI' || mode === 'WEBUI' || isComfyUiAnimaMode();
+}
+
 function isComfyUiAnimaMode() {
   return (currentMode || modeSelect.value) === 'COMFYUI'
-    && Boolean($('flagAnima')?.classList.contains('on'));
+    && (isAnimaManagedMode() || Boolean($('flagAnima')?.classList.contains('on')));
 }
 
 function currentWebUiModelName() {
@@ -10114,6 +13500,21 @@ function isWebUiAnimaModel(mode = currentMode || modeSelect.value || '', modelNa
 
 function isAnimaArtistMode() {
   return isComfyUiAnimaMode() || isWebUiAnimaModel();
+}
+
+// [적용 상태] · 토큰 칸은 캐릭터 상태의 applied(다음 Generate 에 나갈 것)를 읽는다. Random 이 굴린 값 · 조건부
+// override · 📌 고정은 캐릭터 상태를 따로 보내지 않는다 - 그때 새로 청한다(Codex 09-30 2차). 몰려 와도 한 번만.
+// ⚠️ 새 브로드캐스트를 더하지 않고 **청한다** - 서버가 보내는 메시지 순서(웹 스모크 계약)를 밀지 않는다.
+//    캐릭터는 NAI 전용이다.
+let characterStateRefreshTimer = null;
+let lastFrozenCharacterPins = null;
+function scheduleCharacterStateRefresh() {
+  if (!modeSelect || modeSelect.value !== 'NAI') return;
+  if (characterStateRefreshTimer) clearTimeout(characterStateRefreshTimer);
+  characterStateRefreshTimer = setTimeout(() => {
+    characterStateRefreshTimer = null;
+    requestModuleState('character');
+  }, 250);
 }
 
 function requestModuleState(moduleId) {
@@ -10139,6 +13540,11 @@ function scheduleInitialStateRefresh(delayMs = 5000) {
     // 재연결 시 좌측 패널을 현재 적용 프롬프트로 강제 재동기(FIX-B/RC-2) — session 메시지가 누락/레이스
     // 돼도 복구 보장. 백엔드가 prompt_sync{force:true} 로 응답한다.
     ws.send(JSON.stringify({type: 'get_prompt'}));
+    // 끊겼다 다시 붙었다 - 들고 있던 프리셋 이름은 끊긴 동안 낡았을 수 있다(다른 창이 바꿨다 · 재조회가 끊긴 채
+    // 소진됐다). 이름을 다시 받을 때까지 표식을 비운다. 처음 붙을 때는 들고 있는 것이 없어 아무 일도 없다.
+    if (_presetStampStale || moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState) {
+      refreshPresetStamp();
+    }
     ws.send(JSON.stringify({type: 'get_module_state', module_id: 'event_stream'}));
     ws.send(JSON.stringify({type: 'get_module_state', module_id: 'storyteller'}));
     ws.send(JSON.stringify({type: 'get_module_state', module_id: 'webui_hiresfix_assist'}));
@@ -10171,6 +13577,58 @@ function naiModelBlocksReference() {
   return model.includes('NAID3');
 }
 
+// 모델별 **도구 능력**. `naiModelBlocksReference()` 와 다른 질문이다 —
+// 그쪽은 V3 처럼 사양이 통째로 다른 세대를 셋(Character/CR/VT) 다 막고,
+// 이쪽은 계약의 능력 플래그(`capabilities.character_reference` / `.vibe`)를
+// 도구 하나씩 본다.
+//
+// ⚠️ 셋을 한 덩어리로 묶으면 안 된다. V5 는 VT 는 못 쓰지만 **Character · CR 은
+//    쓴다**(CR 은 2026-11-19 부터)(V5 도 `v4_prompt` 를 그대로 쓴다 — core/nai_model_contract.py).
+//    기존 공용 게이트를 넓혔다가는 V5 에서 멀쩡한 캐릭터 프롬프트 모듈이 잠긴다.
+// ⚠️ 모델을 모르거나(커스텀·미확정) 플래그가 없으면 **막지 않는다**. 모르는 것을
+//    막으면 사용자가 등록한 모델이 조용히 잠긴다.
+const NAI_TOOL_CAPABILITY_KEY = {
+  character_reference: 'character_reference',
+  vibe_transfer: 'vibe',
+};
+const NAI_TOOL_LABELS = {
+  character_reference: 'Character Reference',
+  vibe_transfer: 'Vibe Transfer',
+};
+
+function naiModelToolUnsupported(moduleId) {
+  const capKey = NAI_TOOL_CAPABILITY_KEY[moduleId];
+  if (!capKey) return false;
+  if ((currentMode || modeSelect.value) !== 'NAI') return false;
+  const sel = document.getElementById('pModel');
+  const model = sel ? String(sel.value || '').trim().toUpperCase() : '';
+  if (!model) return false;
+  const capabilities = naiModelMetaByKey.get(model)?.capabilities;
+  if (!capabilities) return false;
+  return capabilities[capKey] === false;
+}
+
+// 모델이 바뀐 직후 CR/VT 화면 상태를 맞춘다. **두 갈래로 나눠 둔 이유**:
+// 닫기는 프런트 혼자 아는 일이라 즉시 하면 되지만, 배지는 백엔드가 프레임을 끈
+// 뒤라야 뜻이 있다. 한 함수로 묶어 모델 변경 분기에서 부르면 `ws.send` 보다 앞서
+// 돌아 옛 모델의 답을 캐시에 앉힌다(실측 2026-09-19).
+function naiCloseUnsupportedTool() {
+  // ⚠️ 이름을 **먼저** 집는다. closeModule() 이 currentModuleId 를 비우므로
+  //    닫은 뒤에 읽으면 토스트에 빈 이름이 나간다.
+  const openTool = naiModelToolUnsupported(currentModuleId) ? currentModuleId : '';
+  if (!openTool || !modulePopup.classList.contains('open')) return;
+  closeModule();
+  showToast(`${NAI_TOOL_LABELS[openTool] || openTool}는 이 모델에서 지원하지 않아 해제했습니다`, 'info');
+}
+
+// ⚠️ 못 쓰는 쪽만 청하면 **반대 방향이 낡는다.** V5 -> V4.5 로 내려오면 CR/VT 가
+//    다시 쓸 수 있게 되는데, 그때 청하지 않으면 배지와 패널이 V5 시절의 답
+//    (is_naid45=false)을 그대로 들고 있다(실측 2026-09-19). 양쪽 다 청한다 -
+//    module_state 두 번이라 비용도 없다.
+function naiRefreshReferenceToolBadges() {
+  Object.keys(NAI_TOOL_CAPABILITY_KEY).forEach(requestModuleState);
+}
+
 // 투명 배경(Transparent BG) - 사용자 지정 2026-08-29.
 //
 // 알약은 **NAI V5 일 때만** 보이고, 실제 태그는 생성 때 **V5 + t2i** 에서만 실린다
@@ -10196,6 +13654,116 @@ function naiModelIsV5() {
   return String(naiModelMetaByKey.get(model)?.payload_profile || '') === 'v5';
 }
 
+// ── 모델이 받지 않는 것을 화면에서 잠근다(V5 Full Medium · 사용자 지정 2026-10-09) ──
+// Medium 은 steps · sampler · cfg_rescale 을 서버가 고정하고(14 / Euler A / 0), scheduler 와
+// 네거티브는 보내도 그림이 같다(라이브 실측, 같은 시드 픽셀 대조). 바꿔도 소용없는 칸을 열어
+// 두면 "안 먹는다" 가 되므로 고정값을 보여 주며 잠그고, Negative 탭 단추를 끈다.
+//
+// 무엇을 잠글지는 **백엔드 모델 계약이 정한다**(`fixed_params` · `capabilities.negative_prompt`).
+// 여기서 모델 이름을 뒤지지 않는다 - 그러면 표가 둘이 된다.
+// ⚠️ 서버에 저장된 값은 그대로다(steps 28 등). 칸에는 고정값만 **비춘다** - 다른 모델로
+//    돌아가면 서버 값으로 되돌린다. 실제로 나갈 값은 백엔드가 나가는 자리에서 맞춘다.
+const NAI_FIXED_PARAM_TITLE = '이 모델은 이 값을 서버에서 고정합니다';
+const NAI_FIXED_FIELD_KEYS = ['steps', 'cfg_rescale', 'sampler', 'scheduler'];
+const NAI_FIXED_SELECT_KEYS = new Set(['sampler', 'scheduler']);
+// 서버가 마지막으로 보낸 값. 잠금이 풀릴 때 칸을 여기로 되돌린다(`updateParams` 가 채운다).
+const naiServerParamValues = {};
+
+function naiSelectedModelMeta() {
+  if ((currentMode || modeSelect.value) !== 'NAI') return null;
+  const sel = document.getElementById('pModel');
+  const model = sel ? String(sel.value || '').trim().toUpperCase() : '';
+  return model ? (naiModelMetaByKey.get(model) || null) : null;
+}
+
+function naiModelFixedParams() {
+  const fixed = naiSelectedModelMeta()?.fixed_params;
+  return fixed && typeof fixed === 'object' && Object.keys(fixed).length ? fixed : null;
+}
+
+// ⚠️ 플래그가 없으면(커스텀 · 미확정 모델) **끄지 않는다** - 모르는 것을 막지 않는다.
+function naiModelIgnoresNegative() {
+  return naiSelectedModelMeta()?.capabilities?.negative_prompt === false;
+}
+
+function applyNaiFixedParamLock() {
+  const fixed = naiModelFixedParams();
+  const inNai = (currentMode || modeSelect.value) === 'NAI';
+  let selectsTouched = false;
+  NAI_FIXED_FIELD_KEYS.forEach(key => {
+    const el = paramEls[key];
+    if (!el) return;
+    const lock = !!fixed && key in fixed;
+    // ⚠️ 표식을 단 것만 푼다. 같은 칸을 ComfyUI Bypass 잠금도 쓴다(`applyComfyUiFreeParamLock`) -
+    //    표식 없이 `disabled = false` 를 하면 남의 잠금을 연다.
+    const wasLocked = el.dataset.naiFixedLock === '1';
+    if (lock) {
+      el.value = String(fixed[key]);
+      el.disabled = true;
+      el.title = NAI_FIXED_PARAM_TITLE;
+      el.dataset.naiFixedLock = '1';
+    } else if (wasLocked) {
+      delete el.dataset.naiFixedLock;
+      el.disabled = false;
+      el.title = '';
+      // 모드가 바뀌어 풀린 것이면 되돌리지 않는다 - 그 값은 NAI 것이고, 새 모드의 값은 에코가 싣는다.
+      if (inNai && key in naiServerParamValues) el.value = String(naiServerParamValues[key]);
+    } else {
+      return;
+    }
+    if (NAI_FIXED_SELECT_KEYS.has(key)) {
+      el.dataset.customSelectTitle = lock ? NAI_FIXED_PARAM_TITLE : '';
+      selectsTouched = true;
+    }
+  });
+  if (selectsTouched && typeof customSelectsControl?.scan === 'function') customSelectsControl.scan();
+}
+
+function refreshNaiNegativeTab() {
+  const button = document.querySelector('.tab-btn[data-tab="negative"]');
+  if (!button) return;
+  const off = naiModelIgnoresNegative();
+  button.disabled = off;
+  button.title = off ? '이 모델은 네거티브 프롬프트를 받지 않습니다' : '';
+  // 그 탭을 보고 있었으면 프롬프트로 돌려보낸다 - 꺼진 단추의 탭에 남으면 나갈 길이 없어 보인다.
+  if (off && activePromptTab === 'negative') switchTab('prompt');
+}
+
+function refreshNaiModelLimits() {
+  applyNaiFixedParamLock();
+  refreshNaiNegativeTab();
+}
+
+// 캐릭터 '즉시 생성' 결과 창(지연 로드). 그 그림은 평소 생성이라 Results 에도 남는다 - 이 창은 방금 나온 한 장을
+// 띄울 뿐이다. (원래 V4.5 프리뷰의 창이었다 - 그 기능은 회수했다. 사용자 지시 2026-10-11)
+let naiPreviewWindow = null;
+const naiPreviewWindowReady = import('./js/features/naiPreviewWindow.mjs?v=20261011-nopv45')
+  .then(({createNaiPreviewWindow}) => {
+    naiPreviewWindow = createNaiPreviewWindow({document, window});
+  })
+  .catch(error => {
+    console.error('Failed to initialize the character result window', error);
+  });
+
+async function onNaiPreviewResult(message) {
+  // 캐릭터 테스트 생성은 자기 잠금을 쓴다(연타 방지) - 결과가 닿았으니 푼다.
+  characterPanel?.instantDone?.();
+  await naiPreviewWindowReady;
+  if (!naiPreviewWindow) { showToast('결과 창을 불러오지 못했습니다.', 'error'); return; }
+  naiPreviewWindow.show(message);
+}
+
+// V5 여부에 따라 달라지는 화면을 **함께** 갱신한다. 토큰 줄이 빠지면 모델을 바꿔도
+// 긴 이름이 남아 있다가 다음 타이핑에서야 짧아진다(사용자가 볼 때 어긋난 상태).
+function refreshV5DependentChrome() {
+  refreshTransparentBgPill();
+  // 프리셋 전환(서버 에코)도 여기를 지난다 - REF & VIBE 와 NAI 전용 도구 칩을 같이 맞춘다.
+  syncNaiReferenceToolChrome();
+  // 모델 · 모드가 바뀌는 자리마다 여기를 지난다 - Medium 의 칸 잠금 · Negative 탭도 함께 맞춘다.
+  refreshNaiModelLimits();
+  if (tokenDisplayControl) tokenDisplayControl.updatePromptTokenEstimate();
+}
+
 function refreshTransparentBgPill() {
   const pill = document.getElementById('transparentBgPill');
   if (!pill) return;
@@ -10216,13 +13784,91 @@ function refreshTransparentBgPill() {
 
 function toggleTransparentBackground() {
   transparentBgEnabled = !transparentBgEnabled;
-  refreshTransparentBgPill();
+  refreshV5DependentChrome();
   setParam('transparent_background', String(transparentBgEnabled));
 }
 
 function openModule(moduleId, options = {}) {
+  // 검색은 모듈 팝업이 아니라 리모컨 창이다. Prompt 단추·우클릭·/search 가 전부 여기를 지난다.
+  // 같은 층이 펼쳐져 있으면 닫는다(예전 토글 그대로), forceOpen 이면 펼치기만.
+  if (moduleId === 'search') {
+    searchQuickWindowReady.then(() => {
+      if (searchQuickWindow) searchQuickWindow.showSearch({toggle: !options.forceOpen});
+    });
+    return;
+  }
+  // 조건부 프롬프트도 떠 있는 창이다(사용자 지정 2026-09-26). 모듈 팝업을 거치지 않으므로
+  // 다른 모듈과 함께 열어 둘 수 있다. 상태는 창이 열릴 때 받는다(onShow).
+  if (moduleId === 'conditional_prompt') {
+    conditionalPromptWindowReady.then(() => {
+      if (!conditionalPromptWindow) return;
+      const wasOpen = conditionalPromptWindow.isOpen();
+      conditionalPromptWindow.show({toggle: !options.forceOpen});
+      // 이미 열려 있던 창을 다시 불렀으면(forceOpen) 최신 상태를 한 번 더 받는다 - 닫혀 있었으면 onShow 가 받는다.
+      if (wasOpen && options.forceOpen && !options.skipStateRequest) requestModuleState('conditional_prompt');
+    });
+    return;
+  }
+  // E621 연구모듈도 떠 있는 창이다(사용자 지정 2026-10-03). 떼어 낸 브라우저 창에서는 아래 모듈 팝업으로 연다.
+  if (moduleId === 'e621_event' && e621UsesWindow) {
+    Promise.all([e621WindowReady, e621EventPanelReady]).then(() => {
+      if (!e621Window) return;
+      const wasOpen = e621Window.isOpen();
+      // 떼어 낸 창을 다시 붙이면 그 창의 상태가 함께 온다 - 그대로 그리고 서버에 다시 묻지 않는다.
+      const initial = options.initialState && options.initialState.module_id === moduleId ? options.initialState : null;
+      if (initial) {
+        moduleStateCache.set(moduleId, initial);
+        renderModuleState(initial);
+        if (options.guardInitialState) guardTransferredModuleState(moduleId);
+      }
+      e621Window.show({toggle: !options.forceOpen && !initial, requestState: !initial && !options.skipStateRequest});
+      if (wasOpen && options.forceOpen && !initial && !options.skipStateRequest) requestModuleState(moduleId);
+    });
+    return;
+  }
+  // 프롬프트 엔지니어링도 떠 있는 창이다(사용자 지시 2026-10-15). 모듈 단추 · 우클릭 · /pe · 떼어 낸 창 붙이기가
+  // 전부 여기를 지난다. 모듈 팝업을 거치지 않으므로 다른 모듈과 함께 열어 둘 수 있다.
+  if (moduleId === 'prompt_engineering' && peUsesWindow) {
+    Promise.all([promptEngineeringWindowReady, promptEngineeringPanelReady]).then(() => {
+      if (!promptEngineeringWindow) return;
+      const wasOpen = promptEngineeringWindow.isOpen();
+      // 떼어 낸 창을 다시 붙이면 그 창의 상태가 함께 온다 - 그대로 그리고 서버에 다시 묻지 않는다.
+      const initial = options.initialState && options.initialState.module_id === moduleId ? options.initialState : null;
+      if (initial) {
+        moduleStateCache.set(moduleId, initial);
+        renderModuleState(initial);
+        if (options.guardInitialState) guardTransferredModuleState(moduleId);
+      }
+      promptEngineeringWindow.show({toggle: !options.forceOpen && !initial, requestState: !initial && !options.skipStateRequest});
+      if (wasOpen && options.forceOpen && !initial && !options.skipStateRequest) requestModuleState(moduleId);
+    });
+    return;
+  }
+  // Auto Save · Save Directory 도 떠 있는 창이다(사용자 지시 2026-11-18). 런처 · 상태 줄 칩 · 뷰어 설정 판의
+  // '저장 경로' 줄 · [Save Directory Settings] 단추가 전부 여기나 패널의 open() 을 지난다. 상태는 창이 열릴 때 받는다.
+  if ((moduleId === 'auto_save' || moduleId === 'save_directory') && saveUsesWindow) {
+    const ready = moduleId === 'auto_save' ? autoSavePanelReady : saveDirectoryPanelReady;
+    ready.then(() => {
+      const target = moduleId === 'auto_save' ? autoSavePanel : saveDirectoryPanel;
+      if (!target) return;
+      // 떼어 낸 창을 다시 붙이면 그 창의 상태가 함께 온다 - 토글로 닫지 말고 그 상태로 연다(PE 창과 같다).
+      const initial = options.initialState && options.initialState.module_id === moduleId ? options.initialState : null;
+      if (initial) {
+        moduleStateCache.set(moduleId, initial);
+        target.setState(initial);
+        if (options.guardInitialState) guardTransferredModuleState(moduleId);
+      }
+      target.open({
+        toggle: !options.forceOpen && !initial,
+        requestState: !initial && !options.skipStateRequest,
+      });
+      if (initial) target.render(initial);
+    });
+    return;
+  }
   // NAI 전용 모듈 가드
-  if (['character', 'character_reference', 'vibe_transfer'].includes(moduleId) && modeSelect.value !== 'NAI') {
+  if (['character', 'character_reference', 'vibe_transfer'].includes(moduleId) && modeSelect.value !== 'NAI'
+      && !(moduleId === 'character_reference' && isAnimaManagedMode())) {
     showToast('This module is only available in NAI mode', 'error');
     return;
   }
@@ -10231,11 +13877,35 @@ function openModule(moduleId, options = {}) {
     showToast('NAID3에서는 Character / Character Reference / Vibe Transfer를 지원하지 않습니다 (다른 사양)', 'error');
     return;
   }
+  // 모델이 못 쓰는 도구(예: V5 의 CR/VT)는 열지 않는다. 런처 회색 처리만 믿지
+  // 않는다 - 여기가 목이라 퀵 패널·복원 경로도 함께 막힌다.
+  if (naiModelToolUnsupported(moduleId)) {
+    showToast(`${NAI_TOOL_LABELS[moduleId] || moduleId}는 이 모델에서 지원하지 않습니다`, 'error');
+    return;
+  }
+  // 모바일 차단(사용자 지정 2026-09-03).
+  //
+  // ⚠️ 여기가 **목**이다. 캐릭터 모듈로 들어오는 길은 셋이다 - 런처 버튼
+  //    (`moduleLauncher.launchModule`), 퀵 패널의 Manage, 메타데이터 캐릭터 적용.
+  //    셋 다 이 함수를 지나므로 런처 쪽 회색 처리만 믿지 말고 여기서 한 번 더 막는다.
+  if (moduleId === 'character' && isNarrowViewport()) {
+    showToast('모바일에서는 캐릭터 프롬프트 모듈을 열 수 없습니다 (화면이 좁습니다)', 'error');
+    return;
+  }
+  // CR · VT 는 모듈 팝업이 아니라 REF & VIBE 창이다(사용자 지시 2026-10-23). 위의 모드 · 모델 가드를 지난 뒤에 돌린다.
+  // forceOpen 이 아니면 같은 탭으로 열려 있을 때 닫는다(런처 단추를 다시 누르는 손버릇).
+  if (moduleId === 'character_reference' || moduleId === 'vibe_transfer') {
+    if (currentModuleId === moduleId && modulePopup.classList.contains('open')) closeModule();
+    refVibeWindowReady.then(() => {
+      refVibeWindow?.show({tab: moduleId === 'vibe_transfer' ? 'vibe' : 'cr', toggle: !options.forceOpen});
+    });
+    return;
+  }
   if (imageModulePanels && moduleId !== 'vibe_transfer') {
     imageModulePanels.closeAllVibeClusterPanels();
   }
-  // Leaving (or re-clicking) any module exits refine-mode first.
-  if (refinePanelControl && refinePanelControl.isOpen()) refinePanelControl.close();
+  // Leaving (or re-clicking) any module exits refine-mode first. 창 층의 심층 검색은 모듈과 무관하다.
+  if (refinePanelControl && refinePanelControl.isOpen() && !refineInWindow()) refinePanelControl.close();
   // Toggle: same module clicked again → close
   if (currentModuleId === moduleId && modulePopup.classList.contains('open')) {
     if (options.forceOpen) {
@@ -10262,9 +13932,11 @@ function openModule(moduleId, options = {}) {
   // chunk 는 1차 모듈과 공존 — 닫지 않고 새 anchor 로 재정렬만
   closeAuxiliaryPopups(null, { keepChunk: moduleId !== 'chunk' });
   currentModuleId = moduleId;
+  refreshImg2ImgResumeDock();
   modulePopup.classList.toggle('module-popup-e621', moduleId === 'e621_event');
   modulePopup.classList.toggle('module-popup-img2img', moduleId === 'img2img');
   modulePopup.classList.toggle('module-popup-conditional', moduleId === 'conditional_prompt');
+  modulePopup.classList.toggle('module-popup-character', moduleId === 'character');
   modulePopup.classList.remove('module-popup-inpaint');
   modulePopup.classList.add('open');
   relayoutFloatingPanels();
@@ -10308,7 +13980,7 @@ function closeModule(options = {}) {
     if (window.opener) window.close();
     return;
   }
-  if (refinePanelControl && refinePanelControl.isOpen()) refinePanelControl.close();
+  if (refinePanelControl && refinePanelControl.isOpen() && !refineInWindow()) refinePanelControl.close();
   if (currentModuleId === 'img2img' && img2imgPanel) img2imgPanel.closeMaskEditor();
   if (currentModuleId === 'vibe_transfer' && imageModulePanels && !options.keepVibeCluster) {
     imageModulePanels.closeAllVibeClusterPanels();
@@ -10321,17 +13993,55 @@ function closeModule(options = {}) {
   modulePopup.classList.remove('module-popup-e621');
   modulePopup.classList.remove('module-popup-img2img');
   modulePopup.classList.remove('module-popup-conditional');
+  modulePopup.classList.remove('module-popup-character');
   modulePopup.classList.remove('module-popup-inpaint');
   closeAuxiliaryPopups(null, { keepChunk: options.keepChunk !== false });
   currentModuleId = null;
+  refreshImg2ImgResumeDock();
   if (chunkPanelControl) chunkPanelControl.clearTriggerInfo();
   updateModuleHeaderAction(null);
   updateModuleBtnState();
   if (chunkPanelControl) chunkPanelControl.relayout();
 }
 
+/** 모듈 팝업이 아니라 떠 있는 창으로 사는 모듈이 지금 열려 있나(단추 눌림 표시용). */
+function isWindowModuleOpen(moduleId) {
+  return (moduleId === 'conditional_prompt' && Boolean(conditionalPromptWindow && conditionalPromptWindow.isOpen()))
+    || (moduleId === 'e621_event' && Boolean(e621Window && e621Window.isOpen()))
+    || (moduleId === 'prompt_engineering' && Boolean(promptEngineeringWindow && promptEngineeringWindow.isOpen()));
+}
+
+/** PE 화면(떠 있는 창 · 떼어 낸 창에서는 모듈 팝업)이 지금 열려 있나. 칸의 글을 믿고 보낼지 · 읽을지 가른다.
+ *  ⚠️ 닫힌 창의 칸도 문서에 남아 있다 - 닫혀 있는 동안은 다시 그리지 않으므로 옛 글일 수 있다. */
+function isPromptEngineeringOpen() {
+  return peUsesWindow
+    ? Boolean(promptEngineeringWindow && promptEngineeringWindow.isOpen())
+    : currentModuleId === 'prompt_engineering';
+}
+
+/** PE 창의 ↗ - 별도 브라우저 창으로 뗀다(모듈 팝업의 ↗ 와 같은 일). 밀린 편집과 칸의 글을 먼저 보내고, 칸의 글로
+ *  사본을 만든 뒤 창을 닫는다(닫기가 한 번 더 보내는 것은 같은 글이다). */
+// Auto Save · Save Directory 창의 ↗ - 예전 모듈 팝업의 '떼어 내기' 와 같다(대기 중인 글을 먼저 보낸다).
+function detachSaveWindow(moduleId) {
+  flushPendingModuleEdit(moduleId);
+  const popup = openDetachedModule(moduleId);
+  const target = moduleId === 'auto_save' ? autoSavePanel : saveDirectoryPanel;
+  if (popup && target) target.closeWindow();
+}
+
+function detachPromptEngineeringWindow() {
+  flushPromptEngineeringEdits();
+  const popup = openDetachedModule('prompt_engineering');
+  if (popup && promptEngineeringWindow) promptEngineeringWindow.close();
+}
+
 function closeOpenModulesForModeSwitch() {
   if (isDetachedModule) return;
+  // 조건부 설정은 API 모드마다 따로다 - 창에 옛 모드의 규칙이 남아 있지 않게 닫는다
+  // (예전에는 모듈 팝업이라 아래 closeModule 로 함께 닫혔다). 닫기가 대기 중인 편집을 보낸다.
+  if (conditionalPromptWindow && conditionalPromptWindow.isOpen()) conditionalPromptWindow.close();
+  // PE 프리셋도 API 모드마다 따로다 - 예전 모듈 팝업처럼 닫는다(닫기가 대기 중인 편집을 지금 모드에서 보낸다).
+  if (promptEngineeringWindow && promptEngineeringWindow.isOpen()) promptEngineeringWindow.close();
   const hasPrimaryModule = Boolean(currentModuleId) || modulePopup.classList.contains('open');
   if (hasPrimaryModule) {
     closeModule({ keepChunk: false });
@@ -10345,10 +14055,16 @@ function closeOpenModulesForModeSwitch() {
 function updateModuleBtnState() {
   document.querySelectorAll('.module-btn[data-module]').forEach(btn => {
     const isChunkBtn = btn.dataset.module === 'chunk';
-    btn.classList.toggle('active', isChunkBtn ? isChunkOpen() : btn.dataset.module === currentModuleId);
+    btn.classList.toggle('active', isChunkBtn ? isChunkOpen() : (btn.dataset.module === currentModuleId
+      || isWindowModuleOpen(btn.dataset.module)));
   });
   const pb = document.querySelector('.module-prompt-btn');
-  if (pb) pb.classList.toggle('active', currentModuleId === 'search');
+  if (pb) pb.classList.toggle('active', Boolean(searchQuickWindow && searchQuickWindow.isSearchShown()));
+  // Quick 단추 = Tag Filter 층이 보이거나 필터가 걸려 있을 때(예전 팝업 규칙과 같다).
+  const quickBtn = document.getElementById('tagFilterToggle');
+  if (quickBtn && searchQuickWindow) {
+    quickBtn.classList.toggle('active', searchQuickWindow.isTagFilterShown() || Boolean(quickFilter && quickFilter.isActive()));
+  }
   if (moduleLauncherControl) moduleLauncherControl.updateState();
   // Reflect the busy overlay whenever the active module changes (the search-side
   // lock only applies while the Search module is the one on screen).
@@ -10361,13 +14077,30 @@ const pePresetManagePanel = $('pePresetManagePanel');
 const peDanbooruPanel = $('peDanbooruPanel');
 const peOllamaBoostPanel = $('peOllamaBoostPanel');
 const peDebugPanel = $('peDebugPanel');
-const promptEngineeringPopupRenderersReady = import('./js/features/promptEngineeringPopupRenderers.mjs?v=20260831-cathide1')
+// Boost v2(llama.cpp) 설정 영역 — Auto Boost Settings 팝업에서 백엔드가 llama.cpp 일 때 그린다.
+let boostV2Panel = null;
+const boostV2PanelReady = import('./js/features/boostV2Panel.mjs?v=20261017-auxfoot1')
+  .then(({createBoostV2Panel}) => {
+    boostV2Panel = createBoostV2Panel({
+      document, escHtml, setModuleParam, showToast, openLlmSetup: () => window.openAiModelSetup(),
+    });
+  })
+  .catch(error => {
+    console.error('Failed to initialize Boost v2 panel module', error);
+  });
+const promptEngineeringPopupRenderersReady = import('./js/features/promptEngineeringPopupRenderers.mjs?v=20261023-peqrev1')
   .then(({createPromptEngineeringPopupRenderers}) => {
     promptEngineeringPopupRenderers = createPromptEngineeringPopupRenderers({
+      renderBoostV2: (host, m) => { if (boostV2Panel) boostV2Panel.render(host, m); },
       document,
       requestAnimationFrame: window.requestAnimationFrame.bind(window),
       escHtml,
       createPromptPreset,
+      renamePromptPreset,
+      // Manage Preset [썸네일 편집](사용자 지시 2026-10-23) - 지금 프리셋의 썸네일.
+      presetThumbnailAction,
+      presetThumbnailTarget,
+      applyPromptPreset: onPromptPresetChange,
       addRandomizedPreset: addRandomizedPromptPreset,
       removeRandomizedPreset: removeRandomizedPromptPreset,
       switchRandomizedPreset: switchRandomizedPromptPreset,
@@ -10395,7 +14128,7 @@ const promptEngineeringPopupRenderersReady = import('./js/features/promptEnginee
   .catch(error => {
     console.error('Failed to initialize Prompt Engineering popup renderers module', error);
   });
-const promptEngineeringPopupsReady = import('./js/features/promptEngineeringPopups.mjs?v=20260620-emphframing1')
+const promptEngineeringPopupsReady = import('./js/features/promptEngineeringPopups.mjs?v=20261015-peaux1')
   .then(({createPromptEngineeringPopups}) => {
     promptEngineeringPopups = createPromptEngineeringPopups({
       getWs: () => ws,
@@ -10409,7 +14142,10 @@ const promptEngineeringPopupsReady = import('./js/features/promptEngineeringPopu
         ollamaBoost: peOllamaBoostPanel,
         debug: peDebugPanel,
       },
-      positionFloatingPanel,
+      // 떼어 낸 창(모듈 팝업)에서만 붙는 팝업이다 - PE 창이 있으면 떠 있는 창으로 연다(openPeAuxWindow).
+      positionFloatingPanel: panel => { if (!peAuxInWindow(panel)) positionFloatingPanel(panel, peAuxAnchor()); },
+      openWindow: (key, panel) => openPeAuxWindow(key, panel),
+      closeWindow: key => { if (promptEngineeringWindow) promptEngineeringWindow.closeAux(key); },
       relayoutFloatingPanels,
       closeAuxiliaryPopups,
       refreshDebug: refreshPromptEngineeringDebug,
@@ -10485,6 +14221,34 @@ function closeNaiModelManager() {
   if (naiModelManagerPanel) naiModelManagerPanel.close();
 }
 
+/** ANIMA Model 줄 [Manage] 를 관리형 ANIMA 일 때만 보인다 — 아니게 되면 열린 창도 닫는다 */
+function syncAnimaModelManageButton() {
+  const btn = document.getElementById('animaModelManageBtn');
+  if (!btn) return;
+  const on = !!animaLoraPanel?.isManaged?.();
+  btn.hidden = !on;
+  if (!on && animaModelManage?.isOpen()) animaModelManage.close();
+}
+
+function openAnimaModelManage(event) {
+  if (!animaModelManage || !animaLoraPanel?.isManaged?.()) return;
+  if (!animaModelManage.isOpen()) closeAuxiliaryPopups(null);
+  animaModelManage.open(event?.currentTarget || document.getElementById('animaModelManageBtn'));
+}
+
+// ---- 샘플러 칸 ------------------------------------------------------------
+//
+// 관리형 ANIMA 도 샘플러 · 스케줄러를 고른다(사용자 지정 2026-10-01 핫픽스). 예전에는 SPD 가 Euler 전용이라 Euler 밖으로
+// 바꿀 때 확인 창으로 물었다 - 11-05 부터 SPD 를 쓰지 않으므로(Spectrum 만, core/anima_engine/profile.py) 조건 없이 바꾼다.
+
+/** PARAMS 의 Sampler 칸 · /sampler 가 부른다. */
+function onSamplerSelectChange(value, {announce = ''} = {}) {
+  const next = String(value || '');
+  setParam('sampler', next);
+  if (announce) showToast(`${announce} ${next}`, 'success');
+  return true;
+}
+
 // ---- 모델 변경 시 프리셋 보호 ----------------------------------------------
 //
 // 파라미터를 바꾸면 선택된 프리셋에 **즉시 반영된다**(A안). 모델은 그 중에서도
@@ -10498,8 +14262,10 @@ let pendingModelForNewPreset = '';
 function currentPresetNameForModelGuard() {
   const select = document.getElementById('modPreset');
   const name = select ? String(select.value || '') : '';
-  // 실제 프리셋일 때만 묻는다 - 랜덤 슬롯/미선택은 고칠 대상이 없다.
-  if (!name || name === '*randomized' || name === '(프리셋 없음)') return '';
+  // 실제 프리셋일 때만 묻는다 - 미선택은 고칠 대상이 없고, 랜덤 칸은 '복제' 할 것이 아니다
+  // (더한 랜덤 칸은 묻지 않고 그 칸이 기억하는 모델을 바로 고친다 - 서버의 파라미터 반영이 맡는다).
+  // `*snapshot` 도 묻지 않는다 - 임시 작업본이라 '복제' 할 것이 아니고, 모델 변경은 그 작업본에 바로 실린다.
+  if (!name || isRandomizedPresetName(name) || isSnapshotPresetName(name) || name === '(프리셋 없음)') return '';
   return name;
 }
 
@@ -10521,7 +14287,7 @@ async function onModelSelectChange(value) {
   if (modelRevertInFlight) return;
   // 모델이 V5 를 벗어나면 캔버스 자체가 성립하지 않는다 - 세션을 닫기 전에는 막는다.
   if (virtualCharacterSession()) {
-    showToast('V5 인페인트 세션 중에는 모델을 바꿀 수 없습니다 (세션 닫기 후 변경)', 'error');
+    showToast('인페인트 세션 중에는 모델을 바꿀 수 없습니다 (세션 닫기 후 변경)', 'error');
     const back = String(lastBackendModel || '');
     if (paramEls?.model && back) paramEls.model.value = back;
     return;
@@ -10654,10 +14420,24 @@ function guideModelReselect() {
 function onModuleState(m) {
   if (seamObserver) seamObserver.watch('module_state', m && m.module_id);
   if (isModuleStateGuarded(m.module_id)) return;
+  if (m.module_id === 'img2img' && isStaleImg2ImgState(m)) return;
+  if (m.module_id === 'prompt_engineering') {
+    _presetStampStale = false;      // 새 프리셋 이름이 왔다
+    // Draft 의 저장 확인은 **서버가 보낸 그대로**의 글로 한다 - 아래 reconcileIncoming 이 '더 새 로컬 글' 로 바꾼 뒤의
+    // 값으로 확인하면 아직 서버에 없는 글을 저장됐다고 본다(Codex 리뷰 2026-11-12 3차 #1).
+    try { window.draftMode?.notePeServer?.({pre_prompt: m.pre_prompt, post_prompt: m.post_prompt}); } catch (_) {}
+    // 보냈지만 아직 답이 안 온 **더 새** PE 글이 있으면 그것을 지킨다 - 앞서 보낸 글의 답이 먼저 와서
+    // 방금 보낸 글을 되돌리지 않게(`peFieldHub.reconcileIncoming`).
+    m = peFieldHub?.reconcileIncoming(m) || m;
+  }
   if (m.module_id) moduleStateCache.set(m.module_id, m);
+  // 캐릭터 · PE 칸이 화면 밖에서 바뀌어도(다른 창 · 씬 불러오기 · 서버) bypass 체크박스가 따라간다 - input 만 보면 남는다
+  if (m.module_id === 'character' || m.module_id === 'prompt_engineering' || m.module_id === 'img2img') syncRefBypassVisibility();
   // Update status badges regardless of panel open state
   if (m.module_id === 'automation') updateAutoBadge(m);
   else if (m.module_id === 'auto_save' && autoSavePanel) autoSavePanel.setState(m);
+  // Sequence 런 상태 - Auto Gen 이 다음 라운드로 넘어가면 그 그룹이 '방금 생성' 칸에 뜬다(사용자 2026-10-18).
+  else if (m.module_id === 'sequence_run') sequencePresetControl?.onRunState?.(m);
   else if (m.module_id === 'character') {
     updateCharBadge(m);
     // 결과 화면 위 빠른 캐릭터 패널. 팝업이 열려 있든 말든 상태는 늘 최신이어야
@@ -10671,6 +14451,7 @@ function onModuleState(m) {
   }
   else if (m.module_id === 'character_reference') {
     updateCharRefBadge(m);
+    refVibeWindow?.render('character_reference');
     syncReferenceInsetWithCharRef(m);
     // Interactive 캐릭터 헤더의 [Reference] 배지도 이 상태를 쓴다.
     if (interactivePanel && typeof interactivePanel.refreshCharReference === 'function') {
@@ -10685,11 +14466,21 @@ function onModuleState(m) {
     // Fn > V5 Scene 은 탭 페이지라 팝업 배선을 타지 않는다 - 여기서 직접 그린다.
     if (v5SceneControl) v5SceneControl.render(m);
   }
+  else if (m.module_id === 'snapshot') {
+    // Fn > Snapshot 은 제 창을 가진다(모듈 팝업 배선을 타지 않는다). 닫혀 있어도 상태는 받아 둔다.
+    // ⚠️ 저장 창이 **먼저** 받는다 - 거기서 만든 카테고리의 `created_folder` 를 가져가야
+    //    Snapshot 창의 선택이 엉뚱하게 옮겨 가지 않는다.
+    if (snapshotSaveControl) snapshotSaveControl.render(m);
+    if (snapshotControl) snapshotControl.render(m);
+  }
   else if (m.module_id === 'memo') {
     // 창이 닫혀 있어도 목록은 받아 둔다 - 다음에 열 때 곧바로 보인다.
     if (memoPopup) memoPopup.onState(m);
   }
-  else if (m.module_id === 'vibe_transfer') updateVibeBadge(m);
+  else if (m.module_id === 'vibe_transfer') {
+    updateVibeBadge(m);
+    refVibeWindow?.render('vibe_transfer');
+  }
   else if (m.module_id === 'save_directory') {
     if (saveDirectoryPanel) saveDirectoryPanel.setState(m);
     // 뷰어 설정 판의 '저장 경로' 한 줄도 이 값을 쓴다. renderModuleState 쪽에
@@ -10728,6 +14519,16 @@ function onModuleState(m) {
   if (m.module_id === 'prompt_engineering') {
     lastPromptEngineeringState = m;
     syncPromptEngineeringPopups();
+    try { inpaintPromptSwap?.syncPresets(); } catch (_) {}
+    // 리모컨의 빠른 수정도 같은 값을 비춘다 - 안 걸면 프리셋을 바꾼 뒤 옛 글에
+    // 도장만 새로 찍혀 나간다.
+    try { artistThumbControl?.syncPromptEngineering?.(); } catch (_) {}
+    // 메인 칸의 [prefix] [postfix] 창도 같은 값을 비춘다.
+    try { mainPeQuick?.sync(); } catch (_) {}
+    try { window.draftMode?.syncPe?.(true); } catch (_) {}   // 서버 상태가 반영됐다 - 보낸 글이 다 확인됐으면 Draft 가 다시 조립한다
+    try { peQuickSwitch?.sync(); } catch (_) {}
+    // 삽입 그룹 판 - 손으로 고친 글 · 프리셋 전환(= 확정)을 맞춘다.
+    try { artistInsertTray?.reconcile(); } catch (_) {}
     refreshHiresPresetSwapOptions(m);
   }
   if (m.module_id === 'chunk' && isChunkOpen()) {
@@ -10735,7 +14536,16 @@ function onModuleState(m) {
   }
   // Frozen wildcard bar must stay live even when the wildcard panel isn't the
   // open module — freeze/unfreeze/reroll all broadcast a fresh wildcard state.
-  if (m.module_id === 'wildcard') updateFrozenWildcardBar(m.frozen);
+  if (m.module_id === 'wildcard') {
+    updateFrozenWildcardBar(m.frozen);
+    // 📌 캐릭터 고정 · 해제 · 다시 굴림은 다음 Generate 의 캐릭터를 바꾼다 - 와일드카드 상태만 오므로 캐릭터 상태를
+    // 청한다(처음 한 번은 접속 때 이미 청했다).
+    const pins = JSON.stringify((m.frozen && m.frozen.characters) || []);
+    if (pins !== lastFrozenCharacterPins) {
+      if (lastFrozenCharacterPins !== null) scheduleCharacterStateRefresh();
+      lastFrozenCharacterPins = pins;
+    }
+  }
 
   // ⚠️ **이 게이트 앞이어야 한다.** 아래 `currentModuleId` 검사는 '지금 열려 있는
   //    모듈' 만 렌더하는데, V5 가상 캔버스는 모듈 팝업이 아니라 **Result 안에** 산다.
@@ -10754,7 +14564,7 @@ function onModuleState(m) {
       pendingImg2ImgSurface = false;
       pendingImg2ImgSurfaceFromWindow = -1;
       clearTimeout(pendingImg2ImgSurfaceTimer);
-      if (m.canvas_supported) inpaintCanvasControl?.revealForSession?.();
+      if (m.canvas_supported && !inpaintCanvasFailed) inpaintCanvasControl?.revealForSession?.();
       else openImg2ImgSessionSurface();
     }
     inpaintCanvasControl?.handleModuleState?.(m);
@@ -10762,17 +14572,59 @@ function onModuleState(m) {
     //    페이로드로만 갱신되는데 캔버스 해상도는 이 메시지로 바뀐다 - 여기서 값을
     //    받아 다시 그리지 않으면, 유료권(Large/Wallpaper)으로 바꿔 놓고도 화면이
     //    옛 금액을 말하거나 아예 "무료" 로 보인다(실측 2026-08-28).
-    if ('nai_anlas_cost' in m) naiAnlasCost = Number(m.nai_anlas_cost) || 0;
-    if ('nai_anlas_cost_if_paid' in m) naiAnlasCostIfPaid = Number(m.nai_anlas_cost_if_paid) || 0;
+    //    금액은 다른 길로도 온다(파라미터 메시지 · 레퍼런스 인셋의 상태) - 같은 문(`applyNaiCost`)으로 받아 서버의
+    //    차례 번호로 옛 금액을 버린다. 여기서만 바로 적으면 늦게 온 옛 답이 방금 받은 금액을 덮는다.
+    applyNaiCost(m);
     updateAnlasPaidIndicator();
     // 가상 캐릭터 프롬프트: 세션이 살아 있으면 퀵 패널이 **세션 캐릭터**를 그린다.
     // 세션이 끝나면 원래 캐릭터 모듈 상태로 돌아간다.
     renderCharacterQuickPanel();
     applyInpaintSessionLock();
     applyVirtualMainPrompt();
+    // 프롬프트 스왑 칩 줄. V5 캔버스는 왼쪽 메인 칸에, V4.5 팝업은 패널이 자기 메인 칸에 그린다.
+    inpaintPromptSwap?.noteState(m);
+    inpaintPromptSwap?.renderInto($('inpaintSwapRow'), virtualCharacterSession());
     // 캔버스에서 부르는 마스크 편집기는 img2img 패널의 상태를 본다. 팝업이 닫혀
     // 있어도 상태만은 최신으로 흘려 넣는다 - `isOpen` 가드가 DOM 은 안 건드린다.
     if (m.module_id !== currentModuleId) img2imgPanel?.render?.(m);
+  }
+
+  // 청크 창은 **모듈 팝업이 아니다**(Memo 자리에 뜬다). 아래 관문은 '지금 열린 모듈'
+  // 것만 통과시키므로, 여기서 먼저 넣어 주지 않으면 상태가 영영 안 온다 - 옛 Instant
+  // 패널이 죽어 있던 이유의 절반이 이것이었다(나머지 절반은 여는 길이 없던 것).
+  // 창이 닫혀 있어도 흘려 넣는다: 다음에 열 때 이미 최신이다(img2img 와 같은 선례).
+  if (m.module_id === 'instant_wildcard' && wildcardChunkPopup) {
+    wildcardChunkPopup.onState(m);
+  }
+
+  // 프롬프트 엔지니어링도 떠 있는 창이다(떼어 낸 브라우저 창에서는 예전 모듈 팝업이라 아래 관문을 탄다).
+  // ⚠️ 닫혀 있으면 그리지 않는다 - 본문이 문서에 붙어 있어서, 그리면 Auto Boost 준비 확인(5초 폴링)이 닫힌 창에서
+  //    계속 돈다. 다음에 열 때 받아 둔 상태로 그린다(창의 onShow).
+  if (m.module_id === 'prompt_engineering' && peUsesWindow) {
+    if (promptEngineeringWindow && promptEngineeringWindow.isOpen()) renderPromptEngineering(m);
+    return;
+  }
+
+  // E621 연구모듈도 떠 있는 창이다(떼어 낸 브라우저 창에서는 예전 모듈 팝업이라 아래 관문을 탄다).
+  // 창이 닫혀 있어도 흘려 넣는다 - 다음에 열 때 이미 최신이다(조건부 창과 같은 원칙).
+  if (m.module_id === 'e621_event' && e621UsesWindow) {
+    renderE621Event(m);
+    return;
+  }
+
+  // 조건부 프롬프트도 모듈 팝업이 아니다(떠 있는 창). 아래 관문은 '지금 열린 모듈' 만 통과시키므로
+  // 여기서 넘긴다. 창이 닫혀 있어도 흘려 넣는다(Search 창과 같은 원칙 - 다음에 열 때 이미 최신).
+  if (m.module_id === 'conditional_prompt') {
+    renderConditionalPrompt(m);
+    return;
+  }
+
+  // Auto Save · Save Directory 도 떠 있는 창이다(떼어 낸 브라우저 창에서는 예전 모듈 팝업이라 아래 관문을 탄다).
+  // 열려 있을 때만 그린다 - 닫혀 있으면 위에서 setState 로 받아 두고, 열 때 그것으로 그린다.
+  if ((m.module_id === 'auto_save' || m.module_id === 'save_directory') && saveUsesWindow) {
+    const target = m.module_id === 'auto_save' ? autoSavePanel : saveDirectoryPanel;
+    if (target && target.isWindowOpen()) renderModuleState(m);
+    return;
   }
 
   if (m.module_id !== currentModuleId) return;
@@ -10782,6 +14634,92 @@ function onModuleState(m) {
 function onPromptEngineeringPresetThumbnailUpdated(m) {
   document.dispatchEvent(new CustomEvent('prompt-engineering-thumbnail-updated', { detail: m || {} }));
   if (m?.message) showToast(m.message, 'success');
+  // 메인 [Quick] 의 미니 썸네일도 PE 상태(quick_favorites.thumbnail_url)에서 온다 - 다시 받아 둔다.
+  try { requestModuleState('prompt_engineering'); } catch (_) {}
+}
+
+// 결과 그림 우클릭 > [프리셋 썸네일로 등록](사용자 지시 2026-10-23). 지금 PE 프리셋의 썸네일을 이 그림으로 바꾼다 -
+// PE 콤보 미리보기의 [썸네일 업로드] 와 같은 라우트(저장 뒤 서버가 prompt_engineering_preset_thumbnail_updated 를 쏜다).
+async function setResultAsPresetThumbnail(context) {
+  const path = String(context?.path || '');
+  const src = String(context?.imageSrc || '') || (path ? '/api/viewer/image/' + encodeURI(path) : '');
+  if (!src) {
+    showToast('썸네일로 쓸 그림을 찾지 못했습니다', 'error');
+    return;
+  }
+  await presetThumbnailAction('image', async () => {
+    const image = await fetch(src, {cache: 'no-store'});
+    if (!image.ok) throw new Error(`그림을 읽지 못했습니다 (HTTP ${image.status})`);
+    return image.blob();
+  }, presetThumbnailTarget());
+}
+
+/** 누른 순간의 프리셋 = 썸네일을 쓸 곳. 고르는 사이(파일 창 · 클립보드 읽기) 프리셋이 바뀌어도 이 대상에 쓴다(Codex 리뷰 2026-10-23). */
+function presetThumbnailTarget() {
+  const s = lastPromptEngineeringState || {};
+  return {name: String(s.preset || ''), mode: String(s.api_mode || '')};
+}
+
+/** 지금 PE 프리셋의 썸네일 고치기 한 벌(우클릭 등록 · Manage Preset [썸네일 편집] - 사용자 지시 2026-10-23).
+ *  kind: 'image'(getBlob 이 준 그림) · 'paste'(클립보드) · 'generate'(임시 썸네일 생성 - PE 콤보 미리보기와 같은 라우트).
+ *  저장이 끝나면 서버가 prompt_engineering_preset_thumbnail_updated 를 쏘고, 그 처리기가 PE 상태를 다시 받는다. */
+async function presetThumbnailAction(kind, getBlob = null, target = null) {
+  const {name, mode} = target && target.name ? target : presetThumbnailTarget();
+  if (!name || name.startsWith('*')) {
+    showToast('랜덤 칸 · 스냅샷에는 썸네일을 둘 수 없습니다 - 파일 프리셋을 고른 뒤 다시 하세요', 'error');
+    return false;
+  }
+  try {
+    if (kind === 'generate') {
+      const response = await fetch('/api/prompt-engineering/preset-thumbnail/generate', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name, mode}),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.ok === false) throw new Error(data.error || data.message || `HTTP ${response.status}`);
+      showToast(data.message || '임시 썸네일 생성을 요청했습니다', 'success');
+      return true;
+    }
+    const blob = kind === 'paste' ? await readClipboardImageForThumbnail() : await getBlob();
+    if (!blob) throw new Error('그림이 없습니다');
+    const params = new URLSearchParams({name, mode});
+    const response = await fetch(`/api/prompt-engineering/preset-thumbnail/upload?${params}`, {
+      method: 'POST',
+      headers: {'Content-Type': blob.type || 'application/octet-stream'},
+      body: blob,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
+    showToast(`'${name}' 프리셋 썸네일을 바꿨습니다`, 'success');
+    return true;
+  } catch (error) {
+    showToast(`프리셋 썸네일 저장 실패: ${error.message || error}`, 'error');
+    return false;
+  }
+}
+
+/** 클립보드 그림 - 데스크톱 셸 · 로컬이면 앱의 클립보드 다리를 먼저(customSelects 의 [썸네일 붙여넣기] 와 같은 순서). */
+async function readClipboardImageForThumbnail() {
+  let failure = null;
+  if (canUseHostClipboardBridge) {
+    try {
+      const response = await fetch('/api/clipboard/png', {cache: 'no-store'});
+      if (response.ok) return await response.blob();
+      const data = await response.json().catch(() => ({}));
+      failure = new Error(data.error || `클립보드 이미지 읽기 실패: HTTP ${response.status}`);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  try {
+    if (!navigator.clipboard?.read) throw new Error('이 브라우저는 이미지 붙여넣기를 지원하지 않습니다');
+    for (const item of await navigator.clipboard.read()) {
+      const type = item.types.find(candidate => candidate.startsWith('image/'));
+      if (type) return await item.getType(type);
+    }
+    throw new Error('클립보드에 이미지가 없습니다');
+  } catch (error) {
+    throw failure || error;
+  }
 }
 
 function renderModuleState(m) {
@@ -10901,11 +14839,36 @@ function updateCharBadge(m) {
 }
 
 function updateCharRefBadge(m) {
-  if (moduleBadges) moduleBadges.updateCharacterReference(m);
+  if (moduleBadges) moduleBadges.updateCharacterReference(naiToolShownState('character_reference', m));
 }
 
 function updateVibeBadge(m) {
-  if (moduleBadges) moduleBadges.updateVibe(m);
+  if (moduleBadges) moduleBadges.updateVibe(naiToolShownState('vibe_transfer', m));
+}
+
+/** 모델이 못 쓰는 CR · VT 는 켜진 프레임이 있어도 **0 으로 보인다**(사용자 제보 2026-10-23: V4.5 -> V5 프리셋으로 넘어가도
+ *  NAI 전용 도구의 V2 칩 · Activated 요약이 그대로 남았다 - 생성 페이로드에는 안 실리는데 화면만 켜진 것처럼). */
+function naiToolShownState(moduleId, m) {
+  // 내장 ANIMA 는 Char Ref 만 살아 있다(Ref Adapter v2)
+  const off = isAnimaManagedMode() ? moduleId !== 'character_reference'
+    : (String(currentMode || modeSelect?.value || 'NAI').toUpperCase() !== 'NAI'
+      || naiModelBlocksReference() || naiModelToolUnsupported(moduleId));
+  return off ? {...(m || {}), frames: []} : (m || {});
+}
+
+/** 모델 · 모드가 바뀐 그 자리에서 CR · VT 표시를 맞춘다 - 배지 · 런처 칩 · REF & VIBE 알약과 창.
+ *  ⚠️ 창(목록 다시 받기)은 모드 · 모델이 **실제로 바뀔 때만** - 시작 중엔 같은 모델 에코가 여러 번 와서 목록을 다섯 번 받았다. */
+let naiReferenceToolChromeKey = '';
+function syncNaiReferenceToolChrome() {
+  updateVibeBadge(moduleStateCache.get('vibe_transfer'));
+  updateCharRefBadge(moduleStateCache.get('character_reference'));
+  if (moduleLauncherControl) moduleLauncherControl.updateState();
+  syncRefVibePillVisibility();
+  // 엔진도 열쇠에 - COMFYUI 의 외부 · 내장(ANIMA)은 창에 보이는 것이 다르다
+  const key = `${String(currentMode || modeSelect?.value || '')}|${comfyEngine()}|${document.getElementById('pModel')?.value || ''}`;
+  if (key === naiReferenceToolChromeKey) { refVibeWindow?.paintPill(); return; }
+  naiReferenceToolChromeKey = key;
+  refVibeWindow?.refresh();
 }
 
 // 런처 render 직후, render 이전에 도착해 leaf 버튼 부재로 흘려보낸 module_state 들을 다시 흘려
@@ -10927,6 +14890,11 @@ function replayLauncherModuleStates() {
   const stream = moduleStateCache.get('event_stream');
   if (stream && moduleLauncherControl) {
     try { moduleLauncherControl.updateEventStreamState(stream); } catch (_) {}
+  }
+  // ANIMA 전용 도구의 LoRA 배지(L{n}) - 확장 목록을 다시 받으면([설정] 탭) 런처가 통째로 다시 그려져 배지가
+  // 비었다(사용자 제보 09-29). 체인은 LoRA 창이 쥐고 있다 - 서버를 다시 묻지 않고 그대로 칠한다.
+  if (animaLoraPanel) {
+    try { animaLoraPanel.paintBadge(); } catch (error) { console.warn('Failed to replay LoRA badge', error); }
   }
 }
 
@@ -10978,19 +14946,27 @@ function renderPeDebugPanel(m) {
   if (promptEngineeringPopupRenderers) promptEngineeringPopupRenderers.renderDebugPanel(m);
 }
 
-function flushPromptEngineeringEdits() {
+function flushPromptEngineeringEdits({force = false} = {}) {
   // ⚠️ **밀린 편집은 화면이 어느 모듈이든 먼저 내보낸다.** 예전에는 아래 조기 반환이
   //    이 줄까지 건너뛰어, 다른 모듈을 보는 동안 걸려 있던 500ms 타이머가 프리셋을
   //    바꾼 **뒤에** 터졌다 - 앞 프리셋의 글이 새 프리셋에 얹혔다.
   flushPendingModuleEdit('prompt_engineering');
-  if (currentModuleId !== 'prompt_engineering') return;
+  // 칸의 글은 PE 화면이 열려 있을 때만 믿는다 - 닫힌 창의 칸은 다시 그려지지 않아 옛 글일 수 있다.
+  // `force` = PE 창이 방금 닫혔다(닫기 신호는 창이 닫힌 뒤에 온다 - 그 순간의 칸은 아직 최신이다).
+  if (!force && !isPromptEngineeringOpen()) return;
   const pre = document.getElementById('modPrePrompt');
   const post = document.getElementById('modPostPrompt');
   const autoHide = document.getElementById('modAutoHide');
   // 칸에 박힌 `data-preset` = 이 칸을 그릴 때의 프리셋. 화면이 아직 앞 프리셋을
   // 들고 있으면 그 표식이 따라가고 백엔드가 버린다.
-  const send = (key, el) => setModuleParam(
-    'prompt_engineering', key, stampedEdit(el.value, el.dataset.preset), {skipPendingFlush: true});
+  // 서버가 이미 같은 글을 들고 있는 칸은 보내지 않는다. 보내면 칸마다 PE 상태 전체가 되돌아와 창을 통째로
+  // 다시 그린다 - PE 창을 열어 둔 채 Random 을 누르면 매번 세 번씩 그려 단추가 1초 넘게 잠겼다(사용자 제보
+  // 2026-10-17). 밀린 편집은 위에서 이미 나갔으므로 여기서 같다는 것은 '바뀐 것이 없다' 이다.
+  const known = moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState;
+  const send = (key, el) => {
+    if (known && known.preset === el.dataset.preset && String(known[key] ?? '') === el.value) return;
+    setModuleParam('prompt_engineering', key, stampedEdit(el.value, el.dataset.preset), {skipPendingFlush: true});
+  };
   if (pre) send('pre_prompt', pre);
   if (post) send('post_prompt', post);
   if (autoHide) send('auto_hide', autoHide);
@@ -11022,8 +14998,15 @@ function flushMainPromptAndParams() {
       type: 'set_prompt',
       prompt: sentPrompt,
       negative_prompt: negEdit.value,
-      ...(negativeWasEdited ? {origin: 'edit'} : {}),
-      ...(promptWasEdited ? {prompt_origin: 'edit', prompt_preset: _promptDirtyPreset} : {}),
+      ...(negativeWasEdited ? {origin: 'edit', negative_preset: _negativeDirtyPreset} : {}),
+      // ⚠️ 이 길목(프리셋 전환 · 저장 · 만들기 - 모두 **지금 프리셋을 떠나거나 저장하는** 자리)에서는 칸에 보이는
+      //    마지막 메인 프롬프트를 **누가 썼든** 지금 프리셋에 남긴다. 사람이 친 글만 남기던 때는 Random 결과가
+      //    빠져, 돌아오면 Random 이전 값이 실렸다(사용자 제보 2026-09-25: "마지막 메인 프롬프트 값을 기억해야").
+      //    디바운스 경로는 그대로 '사람이 친 글만' 이다 - 치는 도중 도착한 Random 이 프리셋에 새지 않게.
+      //    표식(prompt_preset)은 친 글이면 **치기 시작한** 프리셋, 아니면 지금 화면이 믿는 프리셋 - 스왑 뒤 늦게
+      //    도착한 글은 백엔드가 여전히 버린다.
+      prompt_origin: 'edit',
+      prompt_preset: promptWasEdited ? _promptDirtyPreset : _currentPresetStamp(),
     }));
     // 기록은 **실제로 보낸 값**으로. 표시값을 적어 두면 Interactive 에서 둘이 달라
     // 정정 판정이 어긋난다(Codex 리뷰 2026-08-27).
@@ -11053,12 +15036,32 @@ function createPromptPreset() {
   if (promptEngineeringActions) promptEngineeringActions.createPreset();
 }
 
+function createRandomizedSlot() {
+  if (promptEngineeringActions) promptEngineeringActions.createRandomizedSlot();
+}
+
+/** 랜덤 칸의 이름인가(`*randomized` · `*randomized:이름`). `*` 로 시작하는 이름은 프리셋 파일이 될 수 없어
+ *  진짜 프리셋과 겹치지 않는다. ⚠️ `=== '*randomized'` 로 묻지 않는다 - 그건 기본 칸 하나만 맞는다. */
+function isRandomizedPresetName(name) {
+  return String(name || '').startsWith('*randomized');
+}
+
+/** 스냅샷을 불러온 뒤의 임시 프리셋(`*snapshot`)인가. 파일 프리셋이 아니라 작업본 하나다. */
+function isSnapshotPresetName(name) {
+  return String(name || '') === '*snapshot';
+}
+
 function applyRecommendedPromptPreset() {
   if (promptEngineeringActions) promptEngineeringActions.applyRecommendedPreset();
 }
 
 function deleteCurrentPromptPreset() {
   if (promptEngineeringActions) promptEngineeringActions.deleteCurrentPreset();
+}
+
+/** Manage Preset 의 [이름 바꾸기](사용자 요청 2026-10-17). 반환: 보냈는가. */
+function renamePromptPreset(from, to) {
+  return promptEngineeringActions ? promptEngineeringActions.renamePreset(from, to) : false;
 }
 
 function addRandomizedPromptPreset() {
@@ -11089,10 +15092,6 @@ function savePromptEngineeringDanbooruSettings() {
   if (promptEngineeringActions) promptEngineeringActions.saveDanbooruSettings();
 }
 
-function savePromptEngineeringOllamaBoostSettings() {
-  if (promptEngineeringActions) promptEngineeringActions.saveOllamaBoostSettings();
-}
-
 function refreshPromptEngineeringDebug() {
   if (promptEngineeringActions) promptEngineeringActions.refreshDebug();
 }
@@ -11111,6 +15110,23 @@ function stampedEdit(value, stamp) {
   return preset ? {text: String(value ?? ''), preset} : value;
 }
 
+/** 쥐고 있던 모듈 글 편집 하나를 보낸다(0.5초 뒤 · 앞당겨 보낼 때 - 두 자리가 같은 일을 한다).
+ *
+ *  ⚠️ PE 글칸이면 **보낸 글을 '같은 글 비추기' 의 상태에도 적는다.** 보내는 순간 대기 자리는 비고, 초점도 이미
+ *     다른 데 있으면 그 칸은 더 이상 "안 보낸 글" 이 아니다 - 서버의 답이 오기 전까지 비추는 창들(메인의 작은 창 ·
+ *     리모컨)이 **옛 상태**를 읽고, 그 위에 친 글이 방금 보낸 수정을 덮는다(Codex 리뷰 2026-10-10).
+ *     앞 프리셋을 보고 친 글(도장이 지금 프리셋과 다르다)은 `noteLocalWrite` 가 적지 않는다 - 서버도 버린다. */
+function sendPendingModuleEdit(pending) {
+  const sent = setModuleParam(pending.moduleId, pending.key, pending.value,
+    {skipPendingFlush: true, slotUuid: pending.slotUuid});
+  if (sent && pending.moduleId === 'prompt_engineering' && Object.hasOwn(PE_FIELD_ELEMENTS, pending.key)) {
+    const stamped = pending.value !== null && typeof pending.value === 'object';
+    peFieldHub?.noteLocalWrite(pending.key, stamped ? pending.value.text : pending.value,
+      {seenPreset: stamped ? pending.value.preset : null, origin: 'module'});
+  }
+  return sent;
+}
+
 function flushPendingModuleEdit(moduleId = null) {
   if (!pendingModuleEdit) return;
   if (moduleId && pendingModuleEdit.moduleId !== moduleId) return;
@@ -11120,7 +15136,7 @@ function flushPendingModuleEdit(moduleId = null) {
   }
   const pending = pendingModuleEdit;
   pendingModuleEdit = null;
-  setModuleParam(pending.moduleId, pending.key, pending.value, {skipPendingFlush: true});
+  sendPendingModuleEdit(pending);
 }
 
 function discardPendingModuleEdit(moduleId = null) {
@@ -11135,6 +15151,8 @@ function discardPendingModuleEdit(moduleId = null) {
 
 function setPromptEngineeringOption(key, checked) {
   if (promptEngineeringActions) promptEngineeringActions.setOption(key, checked);
+  // 이벤트 압축의 같음 기준이 바뀐다 - 열린 이벤트 창이 다시 묻는다(서버가 바꾼 뒤).
+  if (eventCompressWindow && eventCompressWindow.isOpen()) setTimeout(() => eventCompressWindow.refresh(), 400);
 }
 
 function setPromptEngineeringOllamaAutoBoost(checked) {
@@ -11147,7 +15165,11 @@ function setModuleParam(moduleId, key, value, options = {}) {
   // dirty 를 유지하고 사용자에게 실패를 알릴 수 있어야 한다(Codex 리뷰 반영).
   if (ws && ws.readyState === WebSocket.OPEN) {
     try {
-      ws.send(JSON.stringify({type: 'set_module_param', module_id: moduleId, key, value}));
+      const message = {type: 'set_module_param', module_id: moduleId, key, value};
+      // 캐릭터 칸은 번호(인덱스)로 주소를 매긴다. 그 칸의 uuid 를 함께 보내면 서버가 번호가 낡았어도 그 칸을
+      // 찾아가고, 칸이 사라졌으면 버린다. 옛 서버는 이 필드를 그냥 지나친다.
+      if (options.slotUuid) message.slot_uuid = String(options.slotUuid);
+      ws.send(JSON.stringify(message));
       return true;
     } catch (error) {
       return false;
@@ -11159,32 +15181,39 @@ function setModuleParam(moduleId, key, value, options = {}) {
 // `stamp` = 이 글을 칠 때 화면이 들고 있던 프리셋 이름(프롬프트 엔지니어링 전용).
 // 500ms 디바운스라 **프리셋을 바꾼 뒤에 도착할 수 있고**, 그러면 앞 프리셋의 글이
 // 새 프리셋에 얹힌다 — 백엔드가 표식을 보고 그런 글을 버린다(사용자 제보 2026-08-25).
-function onModTextEdit(moduleId, key, value, stamp) {
+// `slotUuid` = 이 글을 친 캐릭터 칸의 uuid(그 칸을 **그릴 때** 적어 둔 값). 묵히는 동안 배열이 바뀌어도
+// 서버가 그 칸을 찾아가게 한다 - 번호만 보내면 낡은 번호가 남의 칸(보관해 둔 캐릭터)을 덮는다.
+function onModTextEdit(moduleId, key, value, stamp, slotUuid) {
+  if (swapHeldEdit && moduleId === 'img2img' && key === swapHeldEdit.key) swapHeldEdit.typed = true;
+  // 모듈 창의 PE 글칸에 글자가 쳐졌다 - 같은 값을 비추는 창들(리모컨 · 메인의 작은 창)이 **묶어 보내기 전의**
+  // 그 글을 곧바로 따라온다. 안 알리면 0.5초 + 왕복 동안 옛 글을 보여 주고, 그 위에 친 것이 이 수정을 덮는다.
+  if (moduleId === 'prompt_engineering' && Object.hasOwn(PE_FIELD_ELEMENTS, key)) {
+    peFieldHub?.noteLiveInput(key, {origin: 'module'});
+  }
+  // 대기 자리는 하나다. 조건부 창(떠 있는 창)과 모듈 팝업은 함께 열려 있을 수 있어서, 한쪽에서 치고
+  // 0.5초 안에 다른 칸을 치면 앞 칸의 대기분이 **덮여 사라진다** - 다른 칸의 것은 먼저 보낸다.
+  // ⚠️ **칸(uuid)** 까지 견준다. 번호만 보면, 그 자리에 다른 캐릭터가 온 뒤의 편집이 앞 캐릭터의 대기분을
+  //    지운다 - 키는 둘 다 `char_prompt_0` 이다(Codex 리뷰 2026-10-05).
+  if (pendingModuleEdit && (pendingModuleEdit.moduleId !== moduleId || pendingModuleEdit.key !== key
+      || pendingModuleEdit.slotUuid !== String(slotUuid || ''))) {
+    flushPendingModuleEdit();
+  }
   if (moduleSendTimer) clearTimeout(moduleSendTimer);
-  pendingModuleEdit = {moduleId, key, value: stampedEdit(value, stamp)};
+  pendingModuleEdit = {moduleId, key, value: stampedEdit(value, stamp), slotUuid: String(slotUuid || '')};
   moduleSendTimer = setTimeout(() => {
     const pending = pendingModuleEdit;
     pendingModuleEdit = null;
     moduleSendTimer = null;
-    if (pending) setModuleParam(pending.moduleId, pending.key, pending.value, {skipPendingFlush: true});
+    if (pending) sendPendingModuleEdit(pending);
   }, 500);
 }
 
 function flushCharacterEdits() {
-  if (currentModuleId !== 'character') return;
-  if (moduleSendTimer) {
-    clearTimeout(moduleSendTimer);
-    moduleSendTimer = null;
-  }
-  pendingModuleEdit = null;
-  const chars = document.querySelectorAll('[data-char-index]');
-  chars.forEach((block) => {
-    const idx = block.dataset.charIndex;
-    const prompt = block.querySelector('.mod-char-prompt');
-    const uc = block.querySelector('.mod-char-uc');
-    if (prompt) setModuleParam('character', `char_prompt_${idx}`, prompt.value);
-    if (uc) setModuleParam('character', `char_uc_${idx}`, uc.value);
-  });
+  // ⚠️ 대기 중인 글 편집을 **보내고** 비운다. 예전에는 대기분을 먼저 지운 뒤 옛 모듈 창의 칸
+  //    (`[data-char-index]`)에서 다시 모아 보냈는데, 그 칸은 워크스페이스로 바뀌며 없어졌다 - 퀵 패널에 치고
+  //    0.5초 안에 모듈 창의 [+ Add] · [Refresh Preview] · 분리를 누르면 친 글이 그대로 버려졌다
+  //    (Codex 리뷰 2026-10-05). 모듈 창의 칸은 칠 때마다 바로 보내므로 따로 모을 것이 없다.
+  flushPendingModuleEdit('character');
 }
 
 function addCharacterSlot() {
@@ -11260,6 +15289,7 @@ let lastGenerationOk = false;
 // 직전 완료 알림이 달고 온 V5 연속 생성 런 표(없으면 빈 문자열).
 let lastGenerationRunTag = '';
 let lastGenerationQuotaStop = false;
+let lastGenerationHistoryStop = false;
 // Automation 미지원 안내는 한 번만 띄운다.
 let interactiveAutomationWarned = false;
 
@@ -11283,7 +15313,7 @@ function scheduleInteractiveAutoGen() {
   cancelInteractiveAutoGen();
   if (!interactivePanel?.isActive?.()) return;
   if (!getOptionChecked('auto_generate')) return;
-  if (generating) return;
+  if (busyForLoops()) return;
   // **성공한 생성 뒤에만 잇는다.** 실패·큐잉도 `is_generating:false` 로 오므로,
   // 가르지 않으면 실패한 요청을 딜레이마다 영원히 다시 보낸다(Codex 리뷰).
   if (!lastGenerationOk) return;
@@ -11304,7 +15334,7 @@ function scheduleInteractiveAutoGen() {
     // 사용자가 멈추라고 한 뒤에 한 장 더 나가면 그게 제일 놀랍다.
     if (!interactivePanel?.isActive?.()) return;
     if (!getOptionChecked('auto_generate')) return;
-    if (generating) return;
+    if (busyForLoops()) return;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     // 수동 Generate 와 **같은 방식**으로 조립한다(app.js 의 cmd === 'generate' 분기).
     // rollComposition() 이 프롬프트를 다시 쓰면 그 안에서 overrides 를 다시 만든다.
@@ -11393,6 +15423,13 @@ function openCharacterAssetTab() {
   switchRightTab('charAssets');
 }
 
+// 캐릭터 워크스페이스의 [검색] 탭에서 부른다 - Danbooru 캐릭터 열람은 이미
+// Characters 탭에 있다(사용자 지정: 기존 기능을 옮기지 않는다).
+function openCharacterViewerTab() {
+  closeModule();
+  switchRightTab('characters');
+}
+
 // ---- Conditional Prompt module ----
 function formatCondLog(log) {
   return conditionalPromptPanel ? conditionalPromptPanel.formatLog(log) : '';
@@ -11411,7 +15448,29 @@ function syncCondScroll(el) {
 }
 
 function renderConditionalPrompt(m) {
-  if (conditionalPromptPanel) conditionalPromptPanel.render(m);
+  if (!conditionalPromptPanel) return;
+  // 떠 있는 창은 그리다 죽으면 **빈 창**으로 남는다(사용자 제보 2026-09-26 - 원인을 볼 길이 없었다).
+  // 오류를 창 안에 보여 준다 - 다음에 같은 일이 나면 그 글 한 줄로 원인을 잡는다.
+  try {
+    conditionalPromptPanel.render(m);
+  } catch (error) {
+    console.error('conditional prompt render failed', error);
+    conditionalHost.innerHTML = `<div class="cond-empty cond-load-error">조건부 화면을 그리지 못했습니다: ${escHtml(String(error && error.message || error))}</div>`;
+  }
+}
+
+// 창을 열었는데 상태가 안 오면(연결 전·재연결 중에 열었거나 응답을 놓쳤으면) 한 번 더 받는다.
+let conditionalStateRetryTimer = null;
+function requestConditionalWindowState() {
+  requestModuleState('conditional_prompt');
+  clearTimeout(conditionalStateRetryTimer);
+  conditionalStateRetryTimer = setTimeout(() => {
+    if (!conditionalPromptWindow || !conditionalPromptWindow.isOpen()) return;
+    if (!conditionalHost.querySelector('.cond-loading')) return;
+    if (!requestModuleState('conditional_prompt')) {
+      conditionalHost.innerHTML = '<div class="cond-empty cond-loading">서버 연결을 기다리는 중… 연결되면 자동으로 불러옵니다.</div>';
+    }
+  }, 3000);
 }
 
 // ---- Event Stream module ----
@@ -11441,6 +15500,8 @@ function renderWildcard(m) {
 }
 
 // ---- Instant Wildcard editor ----
+// ⚠️ 새 청크 창은 여기로 오지 않는다 - `onModuleState` 의 관문 **앞에서** 이미 받았다
+//    (이 함수는 '지금 열린 모듈' 일 때만 불린다). 옛 모듈 패널만 남는다.
 function renderInstantWildcard(m) {
   if (instantWildcardPanel) instantWildcardPanel.render(m);
 }
@@ -11474,52 +15535,9 @@ function instantWildcardDelete() {
 }
 
 // ---- E621 Event module ----
+// 패널은 클릭을 data-e621-act 위임으로 직접 받는다 - 여기에는 상태를 넘기는 길 하나만 둔다.
 function renderE621Event(m) {
   if (e621EventPanel) e621EventPanel.render(m);
-}
-
-function e621Search() {
-  if (e621EventPanel) e621EventPanel.search();
-}
-
-function e621Reset() {
-  if (e621EventPanel) e621EventPanel.reset();
-}
-
-function e621SetViewMode(value) {
-  if (e621EventPanel) e621EventPanel.setViewMode(value);
-}
-
-function e621SelectCategory(element) {
-  if (e621EventPanel) e621EventPanel.selectCategory(element);
-}
-
-function e621SelectFolder(element) {
-  if (e621EventPanel) e621EventPanel.selectFolder(element);
-}
-
-function e621SelectTag(element) {
-  if (e621EventPanel) e621EventPanel.selectTag(element);
-}
-
-function e621ToggleStar() {
-  if (e621EventPanel) e621EventPanel.toggleStar();
-}
-
-function e621HideSelected() {
-  if (e621EventPanel) e621EventPanel.hideSelected();
-}
-
-function e621RestoreHidden(element) {
-  if (e621EventPanel) e621EventPanel.restoreHidden(element);
-}
-
-function e621OnTestbenchInput(element) {
-  if (e621EventPanel) e621EventPanel.onTestbenchInput(element);
-}
-
-function e621Generate() {
-  if (e621EventPanel) e621EventPanel.generate();
 }
 
 // ---- Chunk Module (instant wildcard tree browser) ----
@@ -11864,8 +15882,14 @@ function updateImg2ImgResumeButton(state) {
   //    해당 연결을 단선"). 캔버스 도크에 편집/결과 보기/세션 닫기가 이미 있고, 이 알약은
   //    **뷰어 아래 가운데** - 캔버스 도크와 같은 자리다. 게다가 누르면 옛 img2img 팝업이
   //    열려 인페인트 경로가 둘로 갈린다.
-  const canvasPath = !!state?.canvas_supported;
-  if (dock) dock.hidden = canvasPath || !(retryable && hasSubmission);
+  const canvasPath = !!state?.canvas_supported && !inpaintCanvasFailed;
+  // ⚠️ 제출 전이어도 **팝업이 닫혀 있으면** 띄운다. 예전에는 생성을 한 번 보낸 뒤에만 떠서,
+  //    마스크를 그리거나 값을 바꾼 뒤 팝업 X 로 닫으면 세션은 서버에 살아 있는데 다시 열
+  //    길도 닫을 길도 화면에 없었다 - 새 인페인트는 "먼저 [세션 닫기]" 로 거절돼 NAIA 를
+  //    껐다 켜야 풀렸다(사용자 제보 2026-11-14: 4.5 인페인트 → 마스크 → 우상단 X).
+  const surfaceOpen = currentModuleId === 'img2img'
+    || (isDetachedModule && detachedModuleId === 'img2img');
+  if (dock) dock.hidden = canvasPath || !((retryable && hasSubmission) || (!!state?.active && !surfaceOpen));
   const label = mode === 'inpaint' ? 'Inpaint' : 'Img2Img';
   const ico = document.createElement('span');
   ico.className = 'img2img-resume-ico';
@@ -11875,7 +15899,8 @@ function updateImg2ImgResumeButton(state) {
     status === 'queued' || status === 'running' ? `${label} 생성 중…`
     : status === 'completed_with_errors' ? `${label} 일부 실패 · 재시도`
     : status === 'error' ? `${label} 실패 · 재시도`
-    : `${label} 재시도`;
+    : hasSubmission ? `${label} 재시도`
+    : `${label} 이어서`;
   button.replaceChildren(ico, txt);
   button.dataset.status = status;
   button.title = status === 'running' || status === 'queued'
@@ -11884,8 +15909,24 @@ function updateImg2ImgResumeButton(state) {
   if (!state?.active) lastAutoHiddenImg2ImgSubmission = '';
 }
 
+/** 팝업이 열리고 닫힐 때 재개 dock 을 캐시된 세션으로 다시 판정한다. */
+function refreshImg2ImgResumeDock() {
+  const cached = moduleStateCache.get('img2img');
+  if (cached) updateImg2ImgResumeButton(cached);
+}
+
+/** 이미 받은 것보다 낮은 순번의 img2img 상태인가. 옛 서버(순번 없음)의 상태는 늘 받는다. */
+function isStaleImg2ImgState(message) {
+  const revision = Number(message?.session_revision);
+  if (!Number.isFinite(revision) || revision <= 0) return false;
+  if (revision < img2imgRevisionSeen) return true;
+  img2imgRevisionSeen = revision;
+  return false;
+}
+
 function onImg2ImgGenerationState(message) {
   if (!message) return;
+  if (isStaleImg2ImgState(message)) return;
   const cached = moduleStateCache.get('img2img');
   const sameSession = cached
     && (!message.window_id || Number(cached.window_id) === Number(message.window_id));
@@ -11922,7 +15963,7 @@ function resumeImg2ImgSession() {
   // V5 는 팝업이 아니라 Result 안 캔버스다 - 여기로 들어오는 길이 남아 있더라도
   // 옛 팝업을 열지 않는다.
   const cached = moduleStateCache.get('img2img');
-  if (cached?.canvas_supported) { inpaintCanvasControl?.revealForSession?.(); return; }
+  if (cached?.canvas_supported && inpaintCanvasControl) { inpaintCanvasControl.revealForSession?.(); return; }
   openModule('img2img', {forceOpen: true});
 }
 
@@ -11932,7 +15973,7 @@ function dismissImg2ImgResume() {
   const dock = document.getElementById('img2imgResumeDock');
   if (dock) dock.hidden = true;
   lastAutoHiddenImg2ImgSubmission = '';
-  img2imgClose();
+  if (!img2imgClose()) refreshImg2ImgResumeDock();
 }
 
 function img2imgSlider(key, value) {
@@ -11968,7 +16009,7 @@ function img2imgGenerate() {
 }
 
 function img2imgClose() {
-  if (img2imgPanel) img2imgPanel.close();
+  return img2imgPanel ? img2imgPanel.close() !== false : false;
 }
 
 function img2imgOpenMaskEditor() {
@@ -12093,14 +16134,26 @@ function noticeTagDatasetUpdateOnce() {
   }, 1500);
 }
 
+// 첫 설치의 첫 풀에 Tag Filter "1girl, solo" 가 걸렸다(백엔드 core/first_run_state) - 그 창을 한 번 연다
+// (사용자 지정 2026-09-27). 풀을 다 읽은 뒤의 get_search_state 답에만 실려 온다.
+function openFirstRunTagFilter() {
+  searchQuickWindowReady.then(() => {
+    if (searchQuickWindow) searchQuickWindow.showTagFilter({toggle: false});
+  });
+}
+
 function onSearchState(m) {
+  veilSearchState();
+  if (m.workspace_changed && temporarySearchPreview?.hasPendingRestore()) m.preserve_local_workspace = true;
   // stale/superseded search_state(revision 가드 거부)는 pool 준비 완료가 아니므로 pool 잠금/
   // Random 게이트를 조기 해제하지 않는다 — newer 작업이 아직 진행 중(Codex NEW 선재 결함).
   const authoritative = searchPanelControl ? searchPanelControl.onSearchState(m) : true;
   if (authoritative === false) return;
+  temporarySearchPreview?.afterSearchState(m);
   tagSurfaceLock.end('pool');   // completion of search / parquet load-merge / rating recompute / restore
   poolLoad.stop();              // authoritative 'pool ready' — clears load/reconstruct/filter gate + toast
   noticeTagDatasetUpdateOnce();
+  if (m.first_run_tag_filter) openFirstRunTagFilter();
 }
 
 function onSearchProgress(m) {
@@ -12199,6 +16252,7 @@ const refineView = $('refineView');
 function getFloatingPanelWidth(panel) {
   if (panel === chunkPanel) return 420;
   if (panel === peDebugPanel) return 520;
+  if (panel === pePresetManagePanel) return 520;
   if (panel?.classList?.contains('vibe-cluster-popover')) return 560;
   if (panel?.classList?.contains('vibe-cluster-save-popover')) return 560;
   if (panel?.classList?.contains('wc-editor-popup')) return 560;
@@ -12232,9 +16286,10 @@ function positionFloatingPanel(panel, anchorEl = modulePopup) {
     return;
   }
 
-  const anchorRect = anchorEl && anchorEl.classList.contains('open')
-    ? anchorEl.getBoundingClientRect()
-    : null;
+  // 기준은 모듈 팝업(.open) 이거나 떠 있는 창(.dragpanel - hidden 으로 여닫는다, PE 창)이다.
+  const anchorShown = anchorEl && (anchorEl.classList.contains('open')
+    || (anchorEl.classList.contains('dragpanel') && !anchorEl.hidden));
+  const anchorRect = anchorShown ? anchorEl.getBoundingClientRect() : null;
   const fallbackWidth = Math.min(preferredWidth, viewportWidth - sideMargin * 2);
 
   if (!anchorRect) {
@@ -12266,29 +16321,82 @@ function positionFloatingPanel(panel, anchorEl = modulePopup) {
   panel.style.maxHeight = `${Math.max(220, viewportHeight - (top - viewportTop) - sideMargin)}px`;
 }
 
+/** PE 보조 창 여섯이 붙는 자리 - PE 창(떠 있는 창, 결정 D4 = A). 떼어 낸 창에서는 예전처럼 모듈 팝업. */
+function peAuxAnchor() {
+  return peUsesWindow && promptEngineeringWindow ? promptEngineeringWindow.el : modulePopup;
+}
+
+/** PE 보조 창 여섯을 기준 옆에 다시 앉힌다(열린 것만 - 닫힌 것은 positionFloatingPanel 이 건너뛴다).
+ *  떠 있는 창에 담긴 것은 건너뛴다 - 그 창이 PE 창을 스스로 따라간다(draggablePanel 의 부모 따라가기). */
+function relayoutPromptEngineeringPopups() {
+  const anchor = peAuxAnchor();
+  [pePresetAddPanel, pePresetManagePanel, peE621Panel, peDanbooruPanel, peOllamaBoostPanel, peDebugPanel]
+    .forEach(panel => { if (!peAuxInWindow(panel)) positionFloatingPanel(panel, anchor); });
+}
+
+/** 이 보조 팝업이 떠 있는 창에 담겨 있나(openPeAuxWindow 가 옮겨 담는다). */
+function peAuxInWindow(panel) {
+  return Boolean(panel && panel.closest && panel.closest('.dragpanel'));
+}
+
+// 보조 창의 처음 높이 - 내용 높이(실측 2026-10-15: Add 251 · e621 344 · AI 부스트 439 · Danbooru 515)에 맞춘다.
+// Setting & Preview · Manage 는 내용이 길어(879 · 972) 창 안에서 구른다. 크기는 사용자가 잡을 수 있다.
+const PE_AUX_HEIGHTS = {presetAdd: 300, e621: 400, ollamaBoost: 480, danbooru: 560, presetManage: 620, debug: 620};
+// 처음 너비 - 다른 창은 420. Setting & Preview 도 420(사용자 지시 2026-10-15 "너무 넓다" - 붙는 팝업 시절 520 은 행 오른쪽이
+// 비었다. 420 아래로는 Auto Hide 칩 줄이 한 줄 더 접힌다 - 실측). Manage 는 프리셋 표라 520 그대로.
+const PE_AUX_WIDTHS = {presetManage: 520};
+
+// 보조 창의 × = 그 창의 닫기 함수(상태 정리 - 프리셋 추가는 보류해 둔 모델 변경도 버린다).
+const PE_AUX_CLOSERS = {
+  presetAdd: () => closePePresetAddPanel(),
+  presetManage: () => closePePresetManagePanel(),
+  e621: () => closePeE621Panel(),
+  danbooru: () => closePeDanbooruPanel(),
+  ollamaBoost: () => closePeOllamaBoostPanel(),
+  debug: () => closePeDebugPanel(),
+};
+
+/** PE 보조 창을 떠 있는 창으로 연다(사용자 지시 2026-10-15 - 이벤트 맵 창과 같은 껍데기 · PE 창을 따라간다).
+ *  떼어 낸 창(peUsesWindow = false)이나 PE 창이 아직 없으면 false - 예전 붙는 팝업으로 간다. */
+function openPeAuxWindow(key, panel) {
+  if (!peUsesWindow || !promptEngineeringWindow || !panel) return false;
+  const title = panel.querySelector('.module-popup-title')?.textContent?.trim() || '';
+  return promptEngineeringWindow.openAux(key, panel, {
+    title,
+    width: PE_AUX_WIDTHS[key] || 420,
+    height: PE_AUX_HEIGHTS[key] || 620,
+    onClose: () => { if (promptEngineeringPopups?.isOpen(key)) PE_AUX_CLOSERS[key]?.(); },
+  });
+}
+
 function relayoutFloatingPanels() {
   if (chunkPanelControl) chunkPanelControl.relayout();
-  positionFloatingPanel(pePresetAddPanel, modulePopup);
-  positionFloatingPanel(pePresetManagePanel, modulePopup);
-  positionFloatingPanel(peE621Panel, modulePopup);
-  positionFloatingPanel(peDanbooruPanel, modulePopup);
-  positionFloatingPanel(peOllamaBoostPanel, modulePopup);
-  positionFloatingPanel(peDebugPanel, modulePopup);
+  relayoutPromptEngineeringPopups();
   if (wildcardManagerPanel) wildcardManagerPanel.relayout();
   if (imageModulePanels) imageModulePanels.relayoutVibeClusterPanel();
 }
 
+// 심층 검색 화면이 Search 창의 층으로 옮겨졌나(창 모듈이 #refineView 를 가져간다). 옮겨졌으면 모듈
+// 팝업을 건드리지 않는다 - 예전 refine-mode(팝업을 통째로 심층검색으로 바꾸던 방식)는 창이 없을 때만.
+function refineInWindow() {
+  return Boolean(refineView && refineView.closest('.dragpanel'));
+}
+
 function refineEnterMode() {
-  modulePopup.classList.add('refine-mode');
+  if (refineInWindow()) return;
+  // 검색이 창으로 떠난 뒤로 심층검색은 모듈이 없어도 팝업을 직접 연다.
+  modulePopup.classList.add('open', 'refine-mode');
 }
 
 function refineExitMode() {
+  if (refineInWindow()) return;
   modulePopup.classList.remove('refine-mode');
+  if (!currentModuleId) modulePopup.classList.remove('open');
 }
 
 function openRefine() {
-  // Refine is a tab of the Search surface — only enter from the search module.
-  if (currentModuleId !== 'search') return;
+  // 심층 검색 = Search 창의 세 번째 층. 창을 그 층으로 연다(층이 보이면 onLayerShown 이 준비한다).
+  if (searchQuickWindow) { searchQuickWindow.showRefine(); return; }
   if (refinePanelControl) refinePanelControl.open();
 }
 
@@ -12297,6 +16405,7 @@ function closeRefine() {
 }
 
 function refineBack() {
+  if (refineInWindow() && searchQuickWindow) { searchQuickWindow.showSearch(); return; }
   closeRefine();
 }
 
@@ -12367,9 +16476,40 @@ function insertTag(tag) {
   if (tagSearchController) tagSearchController.insertTag(tag);
 }
 
+// 이벤트 맵 단순 검색 모드의 [삽입](사용자 지시 2026-10-14): **마지막으로 초점이 있던 프롬프트 칸**(메인 · 캐릭터 · 네거티브
+// 같은 글 칸)의 커서 자리에 ', 태그'. 이벤트 맵 · S 창 안의 칸(검색 · 영구 제외)은 세지 않는다 - 단추를 누르면 초점이
+// 그쪽으로 가기 때문에 '지금 초점' 이 아니라 '마지막 프롬프트 칸' 을 쓴다.
+let lastPromptField = null;
+document.addEventListener('focusin', event => {
+  const el = event.target;
+  if (el instanceof HTMLTextAreaElement && !el.readOnly && !el.closest('.em-window, .st-window, .em-overlay')) lastPromptField = el;
+}, true);
+function insertTagAtLastPromptCursor(tag) {
+  const clean = String(tag || '').trim();
+  const field = lastPromptField && document.body.contains(lastPromptField) ? lastPromptField : promptEdit;
+  if (!clean || !field) return false;
+  const value = field.value;
+  const start = field.selectionStart != null ? field.selectionStart : value.length;
+  const end = field.selectionEnd != null ? field.selectionEnd : start;
+  const before = value.slice(0, start), after = value.slice(end);
+  const head = before.trim() && !/,\s*$/.test(before) ? `${before.replace(/\s+$/, '')}, ` : before;
+  const tail = after.trim() && !/^\s*,/.test(after) ? `, ${after.replace(/^\s+/, '')}` : after;
+  const st = field.scrollTop;
+  field.value = head + clean + tail;
+  const pos = head.length + clean.length;
+  field.focus({ preventScroll: true });
+  field.selectionStart = field.selectionEnd = pos;
+  field.scrollTop = st;
+  // 메인 칸은 insertTagIntoPrompt 와 같은 길(onPromptAuthoredEdit), 다른 칸은 input 이벤트로 제 상태를 고치게 한다.
+  if (field === promptEdit) onPromptAuthoredEdit();
+  else field.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
 // ---- Tag tooltip + Autocomplete system ----
 const fmtCount = n => n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(0)+'k' : String(n);
-const CAT_COLORS = { artist: '#d4736a', copyright: '#a87fd4', character: '#6abf7b', e621: '#d4c36a', wildcard: '#6ac4d4', vibe_cluster: '#9d8bff' };
+const CAT_COLORS = { artist: '#d4736a', copyright: '#a87fd4', character: '#6abf7b', e621: '#d4c36a', wildcard: '#6ac4d4', vibe_cluster: '#9d8bff',
+  ref_folder: '#e0a96d', ref_wild: '#e0a96d', ref_item: '#f0c38e' };
 function catStyle(cat) { return cat && CAT_COLORS[cat] ? ` style="color:${CAT_COLORS[cat]}"` : ''; }
 
 let tagAssist = null;
@@ -12429,7 +16569,437 @@ function _fireModuleOninput(el) {
   el.dispatchEvent(new Event('input', {bubbles: true}));
 }
 
-const tagAssistReady = import('./js/features/tagAssist.mjs?v=20260831-tagfilter')
+// ---- 슬래시 명령 레지스트리 (사용자 지정 2026-09-13) ----
+//
+// 메인 프롬프트에서 `/` 를 치면 뜨는 인라인 엔트리가 **호출 시점에** 이 목록을 읽는다.
+// 사람이 마우스로 하던 일(샘플러·해상도·토글)을 타이핑으로 한다. 나중에 에이전트도 같은
+// 표면을 쓴다 - `window.naia.commands.run('sampler', 'euler_a')`. 그래서 실행은 전부 기존
+// 손잡이(setParam · setOption · setResFlag · 밴드/프리셋 세터)를 부르지 화면을 흉내 내지 않는다.
+//
+// 명령 꼴: {name, aliases?, desc, run?() | choices?() → [{label, desc?, current?, run()}]}
+//   choice.run() 이 {next: [...]} 를 돌려주면 엔트리가 안 닫히고 그 목록으로 이어진다.
+function slashResolutionListChoices(resolutions) {
+  const currentLabel = String(qResolution?.value || '');
+  return (resolutions || []).map(label => ({
+    label,
+    current: label === currentLabel,
+    run: () => {
+      // 지정 해상도를 고르면 랜덤·자동 해상도는 **끈다**(사용자 지정) - 안 그러면 다음 생성이 덮어쓴다.
+      setResFlag('random_resolution', false);
+      setResFlag('auto_fit_resolution', false);
+      setParam('resolution', label);
+      showToast(`해상도 ${label}`, 'success');
+    },
+  }));
+}
+
+function slashResolutionChoices() {
+  const mode = String(currentMode || modeSelect?.value || 'NAI').toUpperCase();
+  const rnd = !!qRndRes?.classList.contains('on');
+  const auto = !!qAutoRes?.classList.contains('on');
+  const rows = [
+    {label: 'rand+auto', desc: '랜덤 해상도 + 자동 해상도', current: rnd && auto,
+      run: () => { setResFlag('random_resolution', true); setResFlag('auto_fit_resolution', true); showToast('Rnd Res + Auto Res', 'success'); }},
+    {label: 'auto', desc: '자동 해상도(Auto Res)만', current: auto && !rnd,
+      run: () => { setResFlag('random_resolution', false); setResFlag('auto_fit_resolution', true); showToast('Auto Res', 'success'); }},
+    {label: 'random', desc: '랜덤 해상도(Rnd Res)만', current: rnd && !auto,
+      run: () => { setResFlag('random_resolution', true); setResFlag('auto_fit_resolution', false); showToast('Rnd Res', 'success'); }},
+  ];
+  if (mode === 'NAI') {
+    if (naiResolutionBands.length) {
+      rows.push({label: 'Preset ▸', desc: naiResolutionBands.map(b => b.label).join(' · '),
+        run: () => ({next: naiResolutionBands.map(band => ({
+          label: band.label, desc: '',
+          current: !!naiBandState.enabled && naiBandState.id === band.id,
+          // 고르면 안 닫힌다: 밴드를 켜고 **그 밴드의 해상도 목록**으로 이어진다(사용자 지정).
+          run: () => { setNaiResolutionBand(band.id); return {next: slashResolutionListChoices(band.resolutions)}; },
+        }))}),
+      });
+    }
+  } else {
+    rows.push({label: 'Preset ▸', desc: RESOLUTION_PRESET_DEFS.map(p => p.label).join(' · '),
+      run: () => ({next: RESOLUTION_PRESET_DEFS.map(preset => ({
+        label: preset.label, desc: '',
+        current: isResolutionPresetEnabled(mode) && activeResolutionPresetState(mode)?.preset === preset.id,
+        run: () => { setResolutionPreset(mode, preset.id); return {next: slashResolutionListChoices(preset.resolutions)}; },
+      }))}),
+    });
+  }
+  rows.push(...slashResolutionListChoices(Array.from(qResolution?.options || []).map(o => o.value)));
+  return rows;
+}
+
+function slashToggleCommand(name, key, title) {
+  return {
+    name, desc: () => `${title} ${getOptionChecked(key) ? '끄기' : '켜기'} (지금 ${getOptionChecked(key) ? 'ON' : 'OFF'})`,
+    run: () => { const next = !getOptionChecked(key); setOption(key, next); showToast(`${title} ${next ? 'ON' : 'OFF'}`, 'success'); },
+  };
+}
+
+// 셀렉트 하나를 그대로 선택지로(샘플러·스케줄러). ⚠️ **모델은 여기에 넣지 않는다**(사용자 지정) -
+// 세션 중 모델 교체는 유료 인페인트를 엉뚱한 모델로 보낼 수 있어 setParam 도 목에서 막고 있다.
+function slashSelectCommand(name, key, title) {
+  const select = paramEls[key];
+  return {
+    name, desc: `${title} 바꾸기 (지금 ${select?.value || '-'})`,
+    choices: () => Array.from(select?.options || []).map(o => ({
+      label: o.value, desc: o.textContent !== o.value ? o.textContent : '', current: o.value === select.value,
+      run: () => {
+        select.value = o.value;
+        // 샘플러는 PARAMS 칸과 같은 길
+        if (key === 'sampler') { onSamplerSelectChange(o.value, {announce: title}); return; }
+        setParam(key, o.value); showToast(`${title} ${o.value}`, 'success');
+      },
+    })),
+  };
+}
+
+// 숫자 하나를 받는 명령(/step 23 · /cfg_scale 6.8 · /cfg_rescale 0.25). 범위는 PARAMS 탭 입력칸과 같다.
+function slashNumberCommand(name, key, title, {min, max, integer = false, aliases = []} = {}) {
+  const el = paramEls[key];
+  const hint = `${min}~${max}${integer ? ' 정수' : ''} (지금 ${el?.value ?? '-'})`;
+  return {
+    name, aliases, desc: `${title} 값 지정 — /${name} 23 처럼 (지금 ${el?.value ?? '-'})`,
+    arg: {type: 'number', min, max, integer, hint},
+    run: value => { if (el) el.value = String(value); setParam(key, String(value)); showToast(`${title} ${value}`, 'success'); },
+  };
+}
+
+// ---- /preset · /pe (사용자 지정 2026-09-13 2차) ----
+function slashPeState() {
+  return moduleStateCache.get('prompt_engineering') || lastPromptEngineeringState || {};
+}
+/** PE 모듈을 열고(이미 열려 있으면 그대로) 렌더가 끝난 뒤 그 칸에 초점을 준다. */
+function slashFocusPeBox(id, after = null) {
+  openModule('prompt_engineering', {forceOpen: true});
+  let tries = 0;
+  const tick = () => {
+    const el = document.getElementById(id);
+    if (el) {
+      if (typeof after === 'function') { after(el); return; }
+      el.focus();
+      try { el.setSelectionRange(el.value.length, el.value.length); } catch (_) {}
+      el.scrollIntoView({block: 'center'});
+      return;
+    }
+    if (tries++ < 30) setTimeout(tick, 50);
+  };
+  tick();
+}
+// PE 의 Preprocessing 옵션 키·이름. ⚠️ `promptEngineeringPanel.mjs` 의 PP_OPTIONS 와 같은 목록이다 -
+//    거기 항목이 늘면 여기도 늘려야 슬래시에서 보인다(패널이 내보내지 않아 복사해 둔다).
+const SLASH_PE_OPTIONS = [
+  ['remove_author', 'Remove Artist'], ['remove_work_title', 'Remove Work Title'],
+  ['remove_character_name', 'Remove Character Name'], ['remove_character_features', 'Remove Char Features'],
+  ['remove_clothes', 'Remove Clothing'], ['remove_clothing_event', 'Remove Clothing Events'],
+  ['remove_color', 'Remove Color Tags'], ['remove_location_and_background_color', 'Remove Location/BG'],
+  ['remove_expression', 'Remove Expression'], ['remove_pose_action', 'Remove Pose/Action'],
+  ['remove_meta_tags', 'Remove Meta Tags'], ['remove_object_tags', 'Remove Object Tags'],
+  ['remove_noise_tags', 'Remove Low-freq Tags'], ['closed_eyes_sync', 'Closed Eyes Sync'],
+  ['tag_implication_compression', 'Tag Implication'], ['category_annotation', 'Category Annotation'],
+];
+function slashPeOptionChoice(key, title) {
+  const on = !!(slashPeState().preprocessing || {})[key];
+  // 토글: 창이 안 닫히고 배경색이 바뀐다(사용자 지정) - 토스트는 안 띄운다.
+  return {label: title, desc: '', current: on, toggle: true,
+    run: () => { setPromptEngineeringOption(key, !on); return {stay: true}; }};
+}
+/** PE 칸 하나를 고치는 **유일한 길**. `/pe` 임시 편집창과 리모컨의 빠른 수정이 함께 쓴다.
+ *  ⚠️ `stampedEdit` 는 낡은 편집 방지 도장이다 - 편집을 시작한 뒤 프리셋이 바뀌면 서버가
+ *     그 값을 버릴 수 있게 한다. 이 규칙이 두 곳에 있으면 한쪽이 엉뚱한 프리셋에 쓴다. */
+const PE_FIELD_ELEMENTS = {pre_prompt: 'modPrePrompt', post_prompt: 'modPostPrompt', auto_hide: 'modAutoHide'};
+// PE 글칸을 고치는 화면이 넷이다(모듈 창 · `/pe` · 리모컨의 창 · 메인의 작은 창). **잠그지 않고 같은 글을 비춘다**
+// (사용자 결정 2026-10-10): 어느 화면에서 고치든 열려 있는 다른 화면이 서버를 한 바퀴 돌기 전에 그 글을 본다.
+// 읽기는 `peFieldText` 한 곳으로 - 모듈 창의 칸이 떠 있으면 그 칸이 가장 새 글이다(js/features/peFieldHub.mjs).
+let peFieldHub = null;
+import('./js/features/peFieldHub.mjs?v=20261010-review5')
+  .then(({createPeFieldHub}) => {
+    peFieldHub = createPeFieldHub({
+      getState: () => slashPeState(),
+      // ⚠️ 모듈 창을 닫아도 그 칸의 DOM 은 남는다(`closeModule` 은 `currentModuleId` 만 비운다) - 그래서 그것을 본다.
+      // ⚠️ 그 칸을 믿는 것은 **거기에 아직 안 보낸 글이 있을 때만**이다: 초점이 그 칸에 있거나(치는 중 - 그동안은
+      //    모듈이 그 칸을 다시 그리지도 않는다), 묶어 보내려고 쥐고 있는 편집이 그 칸의 것일 때.
+      //    그 밖에는 서버 상태가 진실이다. 조건 없이 믿으면, 서버가 새 글을 알려 온 순간 **아직 다시 그려지지 않은**
+      //    칸의 옛 글을 읽어 다른 창들이 한 박자 늦는다(다른 탭이 같은 프리셋을 고쳤을 때 - Codex 리뷰 2026-10-10).
+      getLiveBox: key => {
+        if (isPromptEngineeringOpen()) {
+          const el = document.getElementById(PE_FIELD_ELEMENTS[key]);
+          const unsent = el === document.activeElement
+            || (pendingModuleEdit?.moduleId === 'prompt_engineering' && pendingModuleEdit.key === key);
+          if (el?.isConnected && unsent) return {value: el.value, preset: el.dataset.preset || ''};
+        }
+        return null;
+      },
+      commitState: next => {
+        moduleStateCache.set('prompt_engineering', next);
+        lastPromptEngineeringState = next;
+      },
+      cloneState: cloneModuleState,
+    });
+    peFieldHub.subscribe(() => {
+      try { artistThumbControl?.syncPromptEngineering?.(); } catch (_) {}
+      try { mainPeQuick?.sync(); } catch (_) {}
+      try { window.draftMode?.syncPe?.(); } catch (_) {}
+      try { artistInsertTray?.reconcile(); } catch (_) {}
+    });
+  })
+  .catch(error => console.error('Failed to initialize PE field hub', error));
+function peFieldText(key) {
+  return peFieldHub ? peFieldHub.read(key) : String(slashPeState()[key] || '');
+}
+function slashPeSetField(key, value, seenPreset = null) {
+  const text = String(value ?? '');
+  // 도장은 **보고 친 프리셋**이다. 상주 패널처럼 전환을 걸쳐 열려 있을 수 있는 쪽은
+  // 채울 때 기억해 둔 이름을 넘긴다 - 저장 순간의 이름을 찍으면 도장이 무의미해진다.
+  const stamp = seenPreset == null ? (slashPeState().preset || '') : String(seenPreset || '');
+  const sent = setModuleParam('prompt_engineering', key, stampedEdit(text, stamp));
+  // PE 모듈이 열려 있으면 그 칸도 맞춘다(반대 방향은 모듈 상태가 돌아올 때 온다).
+  const el = document.getElementById(PE_FIELD_ELEMENTS[key] || '');
+  // ⚠️ 앞 프리셋을 보고 친 글(도장이 지금 프리셋과 다르다)은 서버가 버린다. 그 글을 모듈 창의 칸에 써 두면
+  //    버려진 글이 지금 프리셋의 것처럼 보이고, 그 칸을 비추는 다른 창들도 따라간다.
+  if (el && (!stamp || stamp === (slashPeState().preset || ''))) el.value = text;
+  // ⚠️ **보낸 글만** 비추기 상태에 적는다. 연결이 끊겨 못 보낸 글을 적으면 서버에는 없는 글이 저장된 것처럼
+  //    다른 창 · 다시 연 창에 보인다(Codex 리뷰 2026-10-10). 못 보냈으면 `false` 를 돌려준다.
+  if (sent) peFieldHub?.noteLocalWrite(key, text, {seenPreset: stamp, origin: 'quick'});
+  return sent;
+}
+/** 작은 임시 편집창으로 PE 칸 하나를 고친다. */
+function slashPeEditor(key, _elementId, title) {
+  return () => ({editor: {
+    title,
+    get: () => peFieldText(key),
+    set: value => slashPeSetField(key, value),
+  }});
+}
+function slashPeChoices() {
+  const m = slashPeState();
+  const tools = () => {
+    const boostOn = !!slashPeState().ollama_auto_boost;
+    return [
+      {label: 'preview', desc: 'Setting & Preview 열기', run: () => openPeDebugPanel()},
+      slashPeOptionChoice('e621_auto_boost', 'e621'),
+      slashPeOptionChoice('danbooru_auto_weight', 'autoweight'),
+      {label: 'boost', desc: 'Auto Boost', current: boostOn, toggle: true,
+        run: () => { setPromptEngineeringOllamaAutoBoost(!boostOn); return {stay: true}; }},
+    ];
+  };
+  return [
+    // 셋은 모듈을 여는 대신 **작은 임시 편집창**(사용자 지정 2026-09-13).
+    {label: 'prefix ▸', desc: `Prefix 프롬프트 (${m.preset || '-'})`, run: slashPeEditor('pre_prompt', 'modPrePrompt', 'Prefix Prompt')},
+    {label: 'postfix ▸', desc: 'Postfix 프롬프트', run: slashPeEditor('post_prompt', 'modPostPrompt', 'Postfix Prompt')},
+    {label: 'autohide ▸', desc: 'Auto-Hide (Filter)', run: slashPeEditor('auto_hide', 'modAutoHide', 'Auto-Hide (Filter)')},
+    {label: 'tools ▸', desc: 'preview · e621 · autoweight · boost', run: () => ({next: tools(), refresh: tools})},
+    ...SLASH_PE_OPTIONS.map(([key, title]) => slashPeOptionChoice(key, title)),
+  ];
+}
+/** 현재 갈래 = 지금 프리셋의 모델 갈래(프리셋이 모델을 품는다). 없으면 etc. */
+function slashPresetCurrentGroup(m) {
+  const cur = (m.preset_summaries || []).find(s => String(s?.name || '') === String(m.preset || ''));
+  return String(cur?.model_group || 'etc');
+}
+/** 목록 위 칩: NAI 모드에서만, `all` 과 **현재 갈래는 뺀다**(사용자 지정 - 기본이 현재 갈래라 칩이 필요 없다). */
+function slashPresetFilters() {
+  const m = slashPeState();
+  const groups = Array.isArray(m.preset_filter_groups) ? m.preset_filter_groups : [];
+  if (groups.length < 2) return null;
+  const current = slashPresetCurrentGroup(m);
+  const chips = groups.filter(g => g && g.key && g.key !== 'all' && String(g.key) !== current);
+  return chips.length ? {groups: chips, active: ''} : null;
+}
+async function slashPresetDetail(name) {
+  const m = slashPeState();
+  const s = (m.preset_summaries || []).find(x => String(x?.name || '') === String(name));
+  const mode = String(m.api_mode || currentMode || modeSelect?.value || 'NAI').toUpperCase();
+  let fields = {prefix: s?.pre_prompt_preview || '', postfix: s?.post_prompt_preview || '', main: '', negative: ''};
+  try {
+    const res = await fetch(`/api/prompt-engineering/preset-detail?${new URLSearchParams({mode, name: String(name)})}`, {cache: 'no-store'});
+    if (res.ok) { const d = await res.json(); if (d && d.fields) fields = d.fields; }
+  } catch (_) { /* 요약으로 버틴다 */ }
+  return {fields, thumbnail: String(s?.thumbnail_url || '')};
+}
+function slashPresetChoices(activeGroup = '') {
+  const m = slashPeState();
+  const summaries = new Map((m.preset_summaries || []).map(s => [String(s?.name || ''), s]));
+  const filters = slashPresetFilters();
+  // 기본 = 현재 갈래(NAI). 칩을 누르면 그 갈래만. 갈래 정보가 없는 모드는 목록 전부.
+  const wanted = filters ? (activeGroup || slashPresetCurrentGroup(m)) : '';
+  const rows = (m.preset_options || []).filter(name => {
+    if (!wanted) return true;
+    if (String(name) === 'default') return true;                                      // 합성 이름 - 모델이 없다
+    const s = summaries.get(String(name));
+    // 랜덤 칸: 기본 칸은 모델을 기억하지 않아 어느 갈래에서든 보이고, 더한 칸은 기억하는 모델의 갈래에 보인다.
+    if (isRandomizedPresetName(name) && !s?.model_label) return true;
+    return String(s?.model_group || 'etc') === wanted;
+  }).map(name => {
+    const s = summaries.get(String(name));
+    return {
+      label: String(name), desc: String(s?.model_label || ''), current: String(name) === String(m.preset || ''),
+      // 검색은 이름 + prefix + postfix(auto-hide 는 뺀다 - 프리셋끼리 같은 값을 나눠 써 필터가 무뎌진다).
+      search: [name, s?.pre_prompt_preview, s?.post_prompt_preview].map(v => String(v || '')).join('\n'),
+      detail: () => slashPresetDetail(name),
+      run: () => { onPromptPresetChange(String(name)); },
+    };
+  });
+  if (!(m.preset_options || []).length) {
+    try { requestModuleState('prompt_engineering'); } catch (_) {}
+    rows.push({label: '불러오는 중…', desc: '프리셋 목록을 청했습니다 - Backspace 로 나갔다가 다시 들어오세요', run: () => {}});
+  }
+  const known = new Set([...(m.preset_options || []), ...(m.preset_summaries || []).map(s => String(s?.name || ''))].map(String));
+  return [
+    {label: '+ 새 프리셋', desc: '이름을 묻고 만든 뒤 바로 전환', run: () => ({ask: {
+      hint: '새 프리셋 이름',
+      apply: name => {
+        const clean = String(name || '').trim();
+        if (!clean) return '이름이 비었습니다';
+        if (/[\\/:*?"<>|]/.test(clean)) return '이름에 쓸 수 없는 글자가 있습니다';
+        if (known.has(clean)) return `이미 있는 프리셋입니다: ${clean}`;
+        // preset_create 는 만든 뒤 현재 프리셋으로 바꾼다(promptEngineeringActions.createPreset 주석).
+        setModuleParam('prompt_engineering', 'preset_create', clean);
+        return null;
+      },
+    }})},
+    ...rows,
+  ];
+}
+
+// 미니 프리셋 창(/의상 · /자세 · /표정 · /배경) - 처음 쓸 때 불러온다. 2인 자세는 창 안의 탭.
+const PRESET_MINI_COMMANDS = [['의상', 'outfit'], ['자세', 'event'], ['표정', 'expression'], ['배경', 'scene']];
+let presetMini = null;
+function openPresetMini(ctx) {
+  if (presetMini) return presetMini.open(ctx);
+  import('./js/features/presetMiniPopup.mjs?v=20261123-pm10')
+    .then(({createPresetMiniPopup}) => {
+      presetMini ||= createPresetMiniPopup({document, window, showToast});
+      presetMini.open(ctx);
+    })
+    .catch(error => { console.error('Failed to load preset mini popup', error); openSlashQuick(null, ctx, '프리셋 창'); });
+  return null;
+}
+
+/** 슬래시 작은 창(/assist · /translate) 열기 - 모듈을 아직 못 불러왔으면 알리고 캐럿으로 돌아간다 */
+function openSlashQuick(openFn, ctx, title) {
+  if (typeof openFn === 'function') return openFn(ctx);
+  showToast(`${title}을(를) 아직 불러오는 중입니다 - 잠시 뒤 다시 시도해 주세요`, 'error');
+  ctx?.cancel?.();
+  return null;
+}
+
+function slashCommandRegistry() {
+  const withDesc = cmd => ({...cmd, desc: typeof cmd.desc === 'function' ? cmd.desc() : cmd.desc});
+  // PE 상태는 모듈을 열어야 캐시에 든다 - `/preset`·`/pe` 가 빈 목록을 보이지 않게 엔트리를 여는 순간 청해 둔다.
+  if (!Array.isArray(slashPeState().preset_options)) { try { requestModuleState('prompt_engineering'); } catch (_) {} }
+  return [
+    // 작은 창(사용자 지정 2026-10-01) - 엔트리 자리에 뜨고, 끝나면 **엔트리를 연 캐럿**에 넣는다(tagAssist 의 popup 갈래).
+    // 명령 뒤에 이어 치면(`/assist 창가의 소녀` · `/translate 창가의 소녀`) 창에 채워 바로 실행한다.
+    {name: 'assist', desc: 'Assist - 말로 적으면 NAIA 변환 파이프라인으로 찾아 이 자리에 넣기',
+      popup: ctx => openSlashQuick(window.assistPanel?.openQuick, ctx, 'Assist')},
+    {name: 'translate', desc: '번역 (한 → 영) - 이 자리에 넣기',
+      popup: ctx => openSlashQuick(quickTranslate?.open, ctx, '번역기')},
+    slashSelectCommand('sampler', 'sampler', '샘플러'),
+    slashSelectCommand('scheduler', 'scheduler', '스케줄러'),
+    {name: 'resolution', aliases: ['res'], desc: `해상도 (지금 ${qResolution?.value || '-'})`, choices: slashResolutionChoices},
+    slashNumberCommand('steps', 'steps', 'Steps', {min: 1, max: 150, integer: true, aliases: ['step']}),
+    slashNumberCommand('cfg_scale', 'cfg_scale', 'CFG Scale', {min: 0, max: 30, aliases: ['cfg']}),
+    slashNumberCommand('cfg_rescale', 'cfg_rescale', 'CFG Rescale', {min: 0, max: 1, aliases: ['rescale']}),
+    slashToggleCommand('autogen', 'auto_generate', 'Auto Gen'),
+    slashToggleCommand('promptfix', 'prompt_fixed', 'Prompt Fixed'),
+    slashToggleCommand('wcsolo', 'wildcard_standalone', 'WC Solo'),
+    {name: 'preset', desc: `프롬프트 프리셋 (지금 ${slashPeState().preset || '-'}) — /preset 이름·본문 으로 좁힌다`,
+      choices: slashPresetChoices, filters: slashPresetFilters},
+    // 미니 프리셋 창(사용자 11-20 - 옛 `preset:` 대신). 이름을 다 치면 Enter 없이 곧바로 그 탭으로 뜨고, 그림을 누르면 그 세트 태그가 들어간다.
+    // ⚠️ `/preset` 은 PE 프롬프트 프리셋 그대로다(사용자 11-20 '기존 사양 회복').
+    ...PRESET_MINI_COMMANDS.map(([name, kind]) => ({name, instant: true,
+      desc: `${name} 프리셋 - 세트 그림을 누르면 이 자리에 태그로 넣기`, popup: ctx => openPresetMini({...ctx, kind})})),
+    {name: 'pe', desc: 'Prompt Engineering — prefix · postfix · autohide · tools · 옵션', choices: slashPeChoices},
+    // 바로가기(사용자 지정 2026-09-13: 당장은 여는 것만). /search = **프롬프트 검색 패널**(상단 Prompt: N 단추와 같은 것) -
+    // 키워드·제외·등급·기간으로 아카이브를 검색해 생성 풀을 만드는 그 화면. Tag Search 가 아니다(한 번 헛짚었다).
+    {name: 'search', desc: `프롬프트 검색 패널 열기 (풀 ${document.getElementById('searchCount')?.textContent || '-'})`,
+      run: () => openModule('search', {forceOpen: true})},
+    {name: 'quick', desc: 'Quick 태그 필터 열기 (활성 풀을 태그로 즉시 좁힌다)', run: () => openTagFilter()},
+  ].map(withDesc);
+}
+
+// 에이전트·외부 스크립트용 같은 표면: run('resolution', '832 x 1216') / run('autogen') / list().
+window.naia = window.naia || {};
+window.naia.commands = {
+  list: () => slashCommandRegistry().map(c => ({name: c.name, aliases: c.aliases || [], desc: c.desc,
+    choices: typeof c.choices === 'function' ? c.choices().map(ch => ({label: ch.label, current: !!ch.current})) : null})),
+  run: (name, value) => {
+    if (String(name) === 'model') throw new Error('model cannot be changed through commands');   // 사용자 지정
+    const cmd = slashCommandRegistry().find(c => c.name === name || (c.aliases || []).includes(name));
+    if (!cmd) throw new Error(`unknown command: ${name}`);
+    if (cmd.arg) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) throw new Error(`/${cmd.name} needs a number`);
+      const v = cmd.arg.integer ? Math.round(n) : n;
+      if (v < cmd.arg.min || v > cmd.arg.max) throw new Error(`/${cmd.name} out of range ${cmd.arg.min}~${cmd.arg.max}`);
+      return cmd.run(v);
+    }
+    if (typeof cmd.choices === 'function') {
+      const choice = cmd.choices().find(ch => ch.label === value);
+      if (!choice) throw new Error(`unknown choice for /${name}: ${value}`);
+      return choice.run();
+    }
+    return cmd.run?.();
+  },
+};
+
+// ── 설정 > 자동완성(사용자 지시 2026-11-07) ────────────────────────────────────────────────────────────
+// [태그 자동완성 끄기] 는 NAIA 를 실행한 PC 화면에만 건다. 원격 접속(LAN · Tailscale · Cloudflared)은
+// [원격 접속에도 같이 적용](비추천)을 켰을 때만 같이 꺼진다. 실행 PC = 앱 창이거나 루프백 주소로 연 화면.
+// 함수로 둔다 - applyOptionState 가 이 줄보다 먼저 불려도 TDZ 에 걸리지 않게.
+function isLocalClient() {
+  if (window.naiaShell) return true;
+  const host = String(window.location?.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host === '::1' || /^127\./.test(host);
+}
+function tagAutocompleteEnabled() {
+  if (!getOptionChecked('disable_tag_autocomplete')) return true;
+  return !(isLocalClient() || getOptionChecked('disable_tag_autocomplete_remote'));
+}
+// [터치 기기에서 후보 위치] - 기기마다(localStorage). 기본 = 화면 아래, 윈도 기기만 커서 옆 - 터치 화면 윈도 노트북에서
+// 후보가 맨 아래로 간다는 제보(2026-11-07). 8인치 윈도 태블릿처럼 아래가 나은 기기는 여기서 바꾼다.
+var AC_TOUCH_PLACEMENT_KEY = 'naia.tagAutocomplete.touchPlacement';
+var acTouchPlacementPicked = null;        // 이 화면에서 고른 값 - 저장소에 못 써도 이것을 쓴다(Codex 리뷰 P3-2)
+function isWindowsDevice() {
+  const nav = window.navigator || {};
+  const platform = String(nav.userAgentData?.platform || nav.platform || '');
+  return /^win/i.test(platform) || /Windows NT/i.test(String(nav.userAgent || ''));
+}
+function touchAutocompletePlacement() {
+  if (acTouchPlacementPicked === 'bottom' || acTouchPlacementPicked === 'caret') return acTouchPlacementPicked;
+  try {
+    const saved = window.localStorage.getItem(AC_TOUCH_PLACEMENT_KEY);
+    if (saved === 'bottom' || saved === 'caret') return saved;
+  } catch (_) { /* 저장소를 못 쓰면 기본값 */ }
+  return isWindowsDevice() ? 'caret' : 'bottom';
+}
+function paintTouchPlacementSetting() {
+  const root = $('acTouchPlacement');
+  if (!root) return;
+  const current = touchAutocompletePlacement();
+  root.querySelectorAll('[data-ac-placement]').forEach(button => {
+    const on = button.dataset.acPlacement === current;
+    button.classList.toggle('is-on', on);
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  root.classList.toggle('is-disabled', !tagAutocompleteEnabled());
+}
+$('acTouchPlacement')?.addEventListener('click', event => {
+  const button = event.target.closest?.('[data-ac-placement]');
+  if (!button) return;
+  acTouchPlacementPicked = button.dataset.acPlacement;
+  try { window.localStorage.setItem(AC_TOUCH_PLACEMENT_KEY, acTouchPlacementPicked); } catch (_) { /* 이번 화면만 */ }
+  paintTouchPlacementSetting();
+  tagAssist?.refreshAutocompleteSetting?.();
+});
+paintTouchPlacementSetting();
+
+// 프롬프트 칸의 `ref:` 호출에 마우스를 올리면 그림 · 넣는 글 카드(2026-11-25) - 칸마다 붙이지 않고 문서 하나에 건다
+import('./js/features/refHoverCard.mjs?v=20261125-refhover')
+  .then(({createRefHoverCard}) => createRefHoverCard({document, window, fetchFn: window.fetch.bind(window), escHtml}))
+  .catch(error => console.warn('[refHoverCard] load failed', error));
+const tagAssistReady = import('./js/features/tagAssist.mjs?v=20261125-refgroup')
   .then(({createTagAssistController}) => {
     tagAssist = createTagAssistController({
       document,
@@ -12450,12 +17020,24 @@ const tagAssistReady = import('./js/features/tagAssist.mjs?v=20260831-tagfilter'
       fmtCount,
       catStyle,
       showToast,
+      openTagSearch: openTagSearchAll,
+      getSlashCommands: slashCommandRegistry,
       getEventPresetPanel: () => eventPresetPanel,
+      // lora: 자동완성(09-30) - 예약어를 정한 LoRA. 관리형 ANIMA 가 아니면 null 이라 `lora:` 는 그냥 글이다.
+      getLoraKeywords: () => animaLoraPanel?.loraKeywords?.() ?? null,
       // Interactive 슬롯 편집 중에는 태그 정보 툴팁(설명 + RELATED)을 띄우지 않는다 —
       // 앵커 팝업(팔레트/썸네일) 위에 겹쳐 가린다. 자동완성 드롭다운은 그대로 동작한다.
-      isTagInfoSuppressed: () => document.body.classList.contains('interactive-editing'),
+      // Assets 신 사양의 제작 화면도 같다(사용자 지시 2026-10-11): 정보 판이 그리드를 통째로 가린다 -
+      // 거기서는 이벤트 맵의 작은 툴팁 카드가 부품을 설명한다(characterBuilderV5.mjs).
+      isTagInfoSuppressed: () => document.body.classList.contains('interactive-editing')
+        || document.body.classList.contains('assets-v5-mode'),
+      isAutocompleteEnabled: tagAutocompleteEnabled,
+      getTouchPlacement: touchAutocompletePlacement,
     });
     tagAssist.bindDefaultTextareas();
+    // 자동완성 팝업은 body 직속이라 리모컨이 '바깥' 으로 친다 - 후보를 누르는
+    // 순간 판이 접힌다. 짝꿍으로 등록해 둔다(리모컨이 없을 때는 아무 뜻도 없다).
+    tagAssist.getTooltip()?.setAttribute('data-rctl-companion', 'tag-assist');
     pendingTagAssistBinds.splice(0).forEach(([textarea, options]) => {
       tagAssist.bindTagAssist(textarea, options);
     });
@@ -12476,9 +17058,71 @@ negEdit.addEventListener('blur', () => {
   deferredPromptSync = null;
 });
 promptEdit.addEventListener('compositionend', () => { onPromptAuthoredEdit(); });
-promptEdit.addEventListener('input', () => { onPromptAuthoredEdit(); });
+promptEdit.addEventListener('input', () => { onPromptAuthoredEdit(); checkPendingLinkArtist(); });
 applyPromptHighlightState();
 updatePromptTokenEstimate();
+
+// ---- [NAI] Quick PE (사용자 지시 2026-10-23) ----
+// 메인 [프롬프트 엔지니어링] 옆 [Quick] - 즐겨찾기한 PE 프리셋으로 바로 바꾼다. 등록은 PE 창 Prefix 옆 ☆.
+let peQuickSwitch = null;
+function togglePromptPresetQuick(name) {
+  if (!setModuleParam('prompt_engineering', 'preset_quick_toggle', String(name || ''))) {
+    showToast('연결이 끊겨 Quick 을 바꾸지 못했습니다', 'error');
+  }
+}
+import('./js/features/peQuickSwitch.mjs?v=20261023-peqrev1')
+  .then(({createPeQuickSwitch}) => {
+    peQuickSwitch = createPeQuickSwitch({
+      document, escHtml,
+      getState: () => lastPromptEngineeringState,
+      // 화면의 지금 모드 - PE 상태(api_mode)가 아직 앞 모드의 것일 수 있어 둘 다 NAI 여야 연다(Codex 리뷰 2026-10-23).
+      getMode: () => String(currentMode || modeSelect?.value || ''),
+      // Quick Preset 콤보와 같은 길 - PE 창을 한 번도 안 열었으면 액션 모듈이 아직 없을 수 있다.
+      selectPreset: name => {
+        if (String(currentMode || modeSelect?.value || '').toUpperCase() !== 'NAI'
+            || String(lastPromptEngineeringState?.api_mode || '').toUpperCase() !== 'NAI') {
+          showToast('Quick 은 NAI 모드에서만 씁니다', 'error');
+          return;
+        }
+        if (promptEngineeringActions) promptEngineeringActions.onPresetChange(name);
+        else setModuleParam('prompt_engineering', 'preset', name);
+      },
+      removeFavorite: name => setModuleParam('prompt_engineering', 'preset_quick_remove', String(name || '')),
+    });
+    peQuickSwitch.sync();
+    if (!lastPromptEngineeringState) { try { requestModuleState('prompt_engineering'); } catch (_) {} }
+  })
+  .catch(error => console.error('Failed to initialize Quick PE', error));
+
+// ---- 메인 칸의 [prefix] [postfix] 꼬리표 (사용자 지시 2026-10-10) ----
+// 프롬프트 엔지니어링 모듈을 열지 않고 그 두 칸을 **작은 떠 있는 창 둘**로 고친다 - 결과 그림을 보면서.
+// 판은 리모컨의 PE 빠른 수정과 같은 것이고, 읽기 · 쓰기 · 프리셋 도장도 `/pe` 와 한 길을 쓴다.
+let mainPeQuick = null;
+import('./js/features/mainPeQuick.mjs?v=20261010-review8')
+  .then(({createMainPeQuick}) => {
+    mainPeQuick = createMainPeQuick({
+      document, window, escHtml, showToast,
+      storage: localStorage,
+      host: promptEdit.closest('.prompt-highlight-wrap'),
+      // ⚠️ 리모컨(artistThumbTab)이 부르는 주소와 **같은 주소**로 부른다 - 같은 모듈 한 벌을 나눠 쓴다.
+      loadPeQuickEdit: () => import('./js/features/peQuickEdit.mjs?v=20261010-escsave')
+        .then(module => module.createPeQuickEdit),
+      loadDraggablePanel: () => import('./js/features/draggablePanel.mjs?v=20260926-childalign')
+        .then(module => module.createDraggablePanel),
+      getField: key => peFieldText(key),
+      // 못 보냈으면 **던진다** - 판(peQuickEdit)이 '저장 실패' 를 알리고 그 줄을 안 보낸 글로 남겨 둔다
+      // (다음에 칸을 벗어날 때 다시 보낸다). 조용히 넘어가면 저장된 줄로 보이다가 서버 값으로 되돌아간다.
+      setField: (key, text, seenPreset) => {
+        if (!slashPeSetField(key, text, seenPreset)) throw new Error('WS 연결이 끊겨 있습니다');
+      },
+      getPreset: () => String(slashPeState().preset || ''),
+      requestState: () => { try { requestModuleState('prompt_engineering'); } catch (_) {} },
+      // Prefix · Postfix 칸이다 - PE 창과 같은 색 규칙(같은 글을 두 화면이 다르게 칠하면 안 된다).
+      attachHighlight: (textarea, overlay) => attachPromptHighlight(textarea, overlay, {palette: 'pe'}),
+      bindAssist: (textarea, options) => bindTagAssist(textarea, options),
+    });
+  })
+  .catch(error => console.error('Failed to initialize main PE quick buttons', error));
 
 // ---- Keyboard shortcuts ----
 
@@ -12514,6 +17158,11 @@ document.addEventListener('keydown', async e => {
     && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey;
   if (!isSave) return;
   if (isTypingTarget(e.target)) return;
+  // History 창 안에서 누른 것이면 창이 맡는다(고른 것 · 보고 있는 것 저장) - 어느 탭에 있든 창은 떠 있다.
+  if (outputSearchWindow && outputSearchWindow.handleSaveShortcut(e)) {
+    e.preventDefault();
+    return;
+  }
   if (!isResultViewActive()) return;
 
   // 히스토리가 자기 규칙(고른 것 일괄 저장)을 가지고 있으면 그쪽이 우선이다.
@@ -12547,19 +17196,62 @@ document.addEventListener('keydown', async e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey) {
     e.preventDefault();
+    // 누르고 있으면 keydown 이 반복된다 - 생성 중에도 쌓이게 된 뒤로는 반복 한 번이 한 장이다.
+    if (e.repeat) return;
     // 버튼의 단축키다 - 버튼과 **같은 입구**를 쓴다(라벨이 Inpaint 면 그렇게 돈다).
     generateAction();
   } else if (e.key === 'Enter' && e.altKey && !e.ctrlKey && !e.shiftKey) {
     e.preventDefault();
+    // Ctrl+Enter 와 같은 까닭 - 누르고 있으면 keydown 이 반복되고, 반복 한 번이 Random(+ 생성) 한 번이다.
+    if (e.repeat) return;
+    // 글자를 조합하는 중(한글 · 일본어 입력기)의 keydown 은 **입력기의 것**이다. 작은 PE 창은 그때 치던 글을 보내지
+    // 않으므로(`mainPeQuick` - 같은 규칙), 여기서만 Random 을 보내면 방금 친 글이 빠진 채 Random(+ 생성)이 나간다
+    // (Codex 리뷰 2026-10-10). 조합이 끝난 뒤의 keydown 이 단축키다.
+    if (e.isComposing || e.keyCode === 229) return;
     send('random');
   }
 });
 
 // ---- Init ----
-// ⚠️ **여기가 유일하게 `_negativeUserDirty` 를 세우는 자리다.** 네거티브 입력창에
-// 사람이 친 것만 프리셋에 반영한다 - `onPromptEdit` 자체는 메인 프롬프트 편집과
+// ⚠️ **`_negativeUserDirty` 를 세우는 자리(`markNegativeEdited`)는 이 리스너와 바로 아래 `applyNegativeAuthoredEdit` 둘뿐이다.**
+// 사람이 네거티브를 고친 것만 프리셋에 반영한다 - `onPromptEdit` 자체는 메인 프롬프트 편집과
 // Interactive 블록 변경에서도 불리므로 그 안에서 세우면 안 된다.
-negEdit.addEventListener('input', () => { _negativeUserDirty = true; onPromptEdit(); });
+negEdit.addEventListener('input', () => { markNegativeEdited(); onPromptEdit(); });
+
+/** 네거티브 칸을 **비추는 화면**(Artist Thumbnail 리모컨의 빠른 수정 창)이 고친 글을 칸에 넣는다.
+ *  사람이 그 칸에 직접 친 것과 **같은 일**이다 - 표식을 세우고 평소 처리를 한다(토큰 수 · 서버 동기 · 프리셋 반영).
+ *
+ *  ⚠️ input 이벤트를 쏘아 위 리스너를 태우지 않는다 - 자동완성(tagAssist)도 그 이벤트를 듣고 있어서,
+ *     손은 다른 창에 있는데 이 칸의 마지막 태그로 후보 창이 뜬다.
+ *  ⚠️ 디바운스를 기다리지 않는다. 그 창은 칸을 벗어날 때 **한 번** 저장하므로 묶을 타자가 없고, 0.5초를
+ *     기다리는 사이 바로 옆 단추([V5 영점] · 믹스 저장)가 눌리면 방금 고친 글이 엉뚱한 프리셋에 얹힌다. */
+function applyNegativeAuthoredEdit(text) {
+  negEdit.value = String(text ?? '');
+  markNegativeEdited();
+  onPromptEdit();
+  firePendingPromptSend();
+}
+
+/** 네거티브 칸의 글이 바뀐 뒤에 부른다 - 그 칸을 비추는 화면이 따라오게 한다.
+ *  ⚠️ `negEdit.value = …` 로 **이벤트 없이** 바꾸는 자리는 전부 바로 뒤에 이것을 부른다(서버 동기 ·
+ *     프리셋 전환 · 믹스 · 메타데이터 적용). 빠뜨리면 그 화면이 옛 글을 보여 준다. */
+function syncNegativeMirror() {
+  try { artistThumbControl?.syncNegativeField?.(); } catch (_) {}
+}
+// 세션 네거티브 칸은 세션으로만 보낸다(0.5초 묶음 - 팝업의 네거티브 칸과 같은 길).
+$('sessionNegEdit')?.addEventListener('input', event => {
+  if (virtualCharacterSession()) {
+    sessionNegSent = event.target.value;
+    sessionNegSentAt = Date.now();
+    onModTextEdit('img2img', 'negative_prompt', event.target.value);
+  }
+  updateNegativeTokenEstimate();
+});
+$('sessionNegEdit')?.addEventListener('blur', () => {
+  if (sessionNegDeferred) applyVirtualNegative(virtualCharacterSession());
+});
+// 사람이 메인 칸에 직접 친 것도 같은 길로 알린다.
+negEdit.addEventListener('input', syncNegativeMirror);
 
 // ---- Tag Filter ----
 function toggleTagFilter() { if (quickFilter) quickFilter.toggle(); }
@@ -12573,6 +17265,7 @@ function removeTagFilterTag(idx) { if (quickFilter) quickFilter.removeIncludeTag
 // 이 파일의 다른 칩 핸들러와 같은 전역 브리지 방식을 쓴다.
 function toggleTagFilterChipMenu(list, idx) { if (quickFilter) quickFilter.toggleChipMenu(list, idx); }
 function setTagFilterChipExact(list, idx, exact) { if (quickFilter) quickFilter.setChipExact(list, idx, exact); }
+function clearTagFilterList(list) { if (quickFilter) quickFilter.clearList(list); }
 function applyTagFilter() { if (quickFilter) quickFilter.apply(); }
 function assignTagFilter() { if (quickFilter) quickFilter.assign(); }
 function commitPendingTagFilterText() { if (quickFilter) quickFilter.commitPendingInputs(); }
@@ -12631,6 +17324,7 @@ Promise.all([
   automationPanelReady,
   characterPanelReady,
   conditionalPromptPanelReady,
+  conditionalPromptWindowReady,
   eventStreamPanelReady,
   wildcardPanelReady,
   extensionsPanelReady,
@@ -12638,9 +17332,6 @@ Promise.all([
   wildcardManagerPanelReady,
   instantWildcardPanelReady,
   e621EventPanelReady,
-  ollamaAssistantPopupReady,
-  ollamaChatPopupReady,
-  translationHistoryPanelReady,
   imageModulePanelsReady,
   img2imgPanelReady,
   refinePanelReady,
@@ -12670,4 +17361,5 @@ Promise.all([
   })
   .catch(error => {
     console.error('Failed to initialize remote shell', error);
+    liftStateVeil();
   });

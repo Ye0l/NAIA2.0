@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +12,8 @@ from core.headless_remote_state_service import (
     HeadlessRemoteStateService,
     SUPPORTED_API_MODES,
 )
+from core import local_generation_timeout
+from core.safe_json_file import read_json_safely, write_json_safely
 
 
 REMOTE_WEB_STATE_KEY = "remote_web"
@@ -31,19 +32,15 @@ def _read_app_settings(context: Any) -> dict[str, Any]:
     if not path.exists():
         legacy = Path(context.repo_root) / "app_settings.json"
         path = legacy if legacy.exists() else path
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    # 전원이 끊겨 깨진 파일이면 .bak(한 단계 전 정상본)에서 되살린다 - 말없이 {} 로 보고 기본값으로
+    # 돌아가면 다음 저장이 그 기본값으로 덮어 설정을 영영 잃는다(core/safe_json_file.py).
+    data = read_json_safely(path)
+    return data if isinstance(data, dict) else {}
 
 
 def _write_app_settings(context: Any, data: dict[str, Any]) -> None:
-    path = _settings_path(context)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(path)
+    # Auto Gen 중 몇 초마다 쓰이는 파일이다 - fsync + 정상본 .bak 을 남기는 쓰기를 쓴다.
+    write_json_safely(_settings_path(context), data)
 
 
 def _json_safe(value: Any) -> Any:
@@ -173,6 +170,9 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
         "prompt_planes": prompt_planes,
         "auto_save_state": _normalize_mapping(state.get("auto_save_state")),
         "save_directory_state": _normalize_save_directory_state(state.get("save_directory_state")),
+        # 로컬 생성 한도(초 · 0 = Off). 옛 파일에 없으면 기본 180(core/local_generation_timeout.py).
+        local_generation_timeout.OPTION_KEY: local_generation_timeout.normalize_seconds(
+            state.get(local_generation_timeout.OPTION_KEY)),
     }
 
 
@@ -204,6 +204,7 @@ def apply_remote_ui_state(context: Any) -> dict[str, Any]:
     }
     context.prompt_planes = prompt_planes
     context.remote_options.update(state["remote_options"])
+    setattr(context, local_generation_timeout.OPTION_KEY, state[local_generation_timeout.OPTION_KEY])
     # Restore per-mode parameter planes and activate the saved mode's plane.
     # Mutate the existing remote_params dict (rather than replacing it) so any
     # values set before apply survive, then register it as the active plane.
@@ -214,6 +215,7 @@ def apply_remote_ui_state(context: Any) -> dict[str, Any]:
     planes[mode] = active
     context.remote_param_planes = planes
     _heal_nai_model_key(context, planes)
+    _restore_webui_hiresfix_assist_state(context, planes)
     context.auto_save_state.update(state["auto_save_state"])
     context.save_directory_state.update(state["save_directory_state"])
     if "auto_save" not in context.auto_save_state:
@@ -226,6 +228,29 @@ def apply_remote_ui_state(context: Any) -> dict[str, Any]:
         )
     context.remote_options["auto_save"] = bool(context.auto_save_state["auto_save"])
     return state
+
+
+def _restore_webui_hiresfix_assist_state(context: Any, planes: dict[str, Any]) -> None:
+    """저장된 WEBUI 판의 Hiresfix Assist 값으로 모듈 상태를 되살린다.
+
+    ⚠️ Assist 모듈 상태는 `remote_params` 가 아니라 `context.webui_hiresfix_assist_state` 에 산다.
+       이걸 채우지 않으면 재시작 직후 빈 상태의 기본값(**켜짐**)으로 보고되고, 화면은 그걸 받아
+       hires-fix 를 켜고 Res Preset 을 끈 뒤 **저장까지** 한다 - 끄고 쓰던 사용자가 재시작할 때마다
+       해상도가 "HR 1280x896" 같은 Assist 크기로 바뀌어 있던 원인이다.
+    저장된 값이 없으면(처음 쓰는 사용자) 손대지 않는다 - 기본값은 그대로 켜짐이다.
+    """
+    from core.headless_webui_hiresfix_assist_service import HeadlessWebuiHiresfixAssistService
+
+    webui_params = planes.get("WEBUI")
+    if not isinstance(webui_params, dict):
+        return
+    saved = {
+        key: webui_params[key]
+        for key in ("webui_hiresfix_assist", "webui_hiresfix_assist_target")
+        if key in webui_params
+    }
+    if saved:
+        context.webui_hiresfix_assist_state = HeadlessWebuiHiresfixAssistService.normalized_state(saved)
 
 
 def _heal_nai_model_key(context: Any, planes: dict[str, Any]) -> None:
@@ -272,6 +297,7 @@ def _heal_nai_model_key(context: Any, planes: dict[str, Any]) -> None:
 
 
 def save_remote_ui_state(context: Any) -> dict[str, Any]:
+    from core.event_map.draft import saved_prompt
     settings = _read_app_settings(context)
     mode = context.get_api_mode()
     planes = getattr(context, "remote_param_planes", None)
@@ -288,15 +314,20 @@ def save_remote_ui_state(context: Any) -> dict[str, Any]:
     # Snapshot the active mode's prompt from the live fields (set_prompt and the
     # random-prompt service write prompt_text directly), so persistence captures it.
     prompt_planes[mode] = {
-        "prompt": str(context.prompt_text or ""),
+        "prompt": saved_prompt(context),
         "negative_prompt": str(context.negative_prompt_text or ""),
     }
     state = {
         "version": STATE_VERSION,
         "api_mode": mode,
-        "prompt": str(context.prompt_text or ""),
+        "prompt": saved_prompt(context),
         "negative_prompt": str(context.negative_prompt_text or ""),
-        "remote_options": dict(context.get_options()),
+        "remote_options": {
+            # ⚠️ `get_options()` 가 아니다 - 그것은 세션 옵션(저장 금지)까지 싣는다.
+            **context.persistent_options(),
+            **({"stop_autogen_on_tag_exhaust": context._temporary_search.normal_stop_on_exhaust}
+               if getattr(context, "_temporary_search", None) and context._temporary_search.active else {}),
+        },
         "remote_param_planes": _json_safe({
             plane_mode: dict(values or {})
             for plane_mode, values in planes.items()
@@ -309,7 +340,16 @@ def save_remote_ui_state(context: Any) -> dict[str, Any]:
         }),
         "auto_save_state": _json_safe(dict(context.auto_save_state or {})),
         "save_directory_state": _json_safe(dict(context.save_directory_state or {})),
+        local_generation_timeout.OPTION_KEY: local_generation_timeout.configured_seconds(context),
     }
+    # A reference-only NAI visit must not replace the user's last connected mode.
+    from core.generation_access_policy import access_policy
+    previous_mode = access_policy(context).saved_mode
+    if previous_mode in SUPPORTED_API_MODES:
+        state["api_mode"] = previous_mode
+        previous_prompt = prompt_planes.get(previous_mode, {})
+        state["prompt"] = previous_prompt.get("prompt", "")
+        state["negative_prompt"] = previous_prompt.get("negative_prompt", "")
     normalized = _normalize_state(state)
     stored = settings.get(REMOTE_WEB_STATE_KEY)
     previous = _normalize_state(stored) if REMOTE_WEB_STATE_KEY in settings else None

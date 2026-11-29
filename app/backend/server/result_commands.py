@@ -13,7 +13,7 @@ from app.backend.server.result_display_routes import (
     resolve_result_image_action_source,
 )
 from app.backend.server.websocket_broadcast import broadcast_image, broadcast_json
-from core.generation_request import GenerationRequest
+from core.generation_request import GenerationRequest, restore_executed_character_params
 from core.web_session_context import WebSessionContext
 
 
@@ -173,7 +173,7 @@ def _enrich_img2img_source_prompt(
         or prompt_ctx.get("prompt")
         or gen_params.get("input")
     )
-    if has_prompt:
+    if has_prompt and gen_params.get("model"):
         return gen_params, prompt_ctx
     try:
         from utils.image_info import extract_embedded_metadata
@@ -182,6 +182,17 @@ def _enrich_img2img_source_prompt(
     except Exception:
         extracted = {}
     if extracted:
+        from core.nai_model_contract import nai_key_from_metadata
+
+        if not gen_params.get("model"):
+            model = nai_key_from_metadata(
+                extracted.get("model") or extracted.get("model_name"),
+                " ".join(str(extracted.get(key) or "") for key in ("Source", "source", "model_hash")),
+            )
+            if model:
+                gen_params["model"] = model
+        if has_prompt:
+            return gen_params, prompt_ctx
         prompt = str(extracted.get("prompt") or "")
         negative = str(extracted.get("negative") or extracted.get("uc") or "")
         if prompt:
@@ -247,6 +258,8 @@ def prepare_result_enhance_command(
     with Image.open(io.BytesIO(image_bytes)) as image:
         orig_w, orig_h = image.size
     params = copy.deepcopy(generation_params)
+    restore_executed_character_params(params)
+    _drop_reference_inset_flags(params)
     _prompt_from_result_context(context, params, prompt_context)
     for key in ("credential", "schema_only", "options_model", "options_sampler", "options_scheduler", "options_resolution"):
         params.pop(key, None)
@@ -353,6 +366,17 @@ async def stop_loops_for_inpaint(context, clients) -> None:
         print(f"[warn] inpaint could not stop auto generation: {exc}", flush=True)
 
 
+def _drop_reference_inset_flags(params: dict[str, Any]) -> None:
+    """결과에서 파생된 요청(Enhance · Upscale 등)은 레퍼런스 인셋 생성이 아니다 - 인셋 태그를 다시 넣게 하는 표식을 걷는다
+    (사용자 지시 2026-10-18: 생성이 끝나면 split screen 을 회수 - 그것을 다시 붙이면 후처리에 부작용)."""
+    for key in ("reference_inset_tag_required", "reference_inset_vertical", "_reference_inset_injected_tags"):
+        params.pop(key, None)
+    # 인페인트 세션 표식(`_inpaint_session_characters` - 세션 0명이면 0명)도 걷는다. 결과에서 파생된 요청은 세션이 아니다 -
+    # 남기면 캐릭터 없는 인페인트 결과의 Enhance 가 지금 켠 메인 캐릭터까지 막는다(Codex 리뷰 2026-11-05). 세션 캐릭터가
+    # 있던 결과는 `sketchbook_character_prompts` 가 그대로 남아 예전과 같다.
+    params.pop("_inpaint_session_characters", None)
+
+
 def _upscale_token(context: WebSessionContext) -> str:
     """Upscale 에 쓸 토큰. 지목한 계정이 있으면 그 계정, 없으면 기본값(메인).
 
@@ -394,6 +418,8 @@ def perform_nai_result_upscale(context: WebSessionContext, payload: dict[str, An
         raise RuntimeError(str((result or {}).get("message") or "NAI upscale failed"))
 
     params = copy.deepcopy(generation_params)
+    restore_executed_character_params(params)
+    _drop_reference_inset_flags(params)
     _prompt_from_result_context(context, params, prompt_context)
     for key in ("credential", "schema_only", "options_model", "options_sampler", "options_scheduler", "options_resolution"):
         params.pop(key, None)
@@ -430,6 +456,8 @@ def perform_nai_result_outpaint(context: WebSessionContext, payload: dict[str, A
         context.api_service = service
 
     params = copy.deepcopy(generation_params)
+    restore_executed_character_params(params)
+    _drop_reference_inset_flags(params)
     _prompt_from_result_context(context, params, prompt_context)
     for key in ("credential", "schema_only", "options_model", "options_sampler", "options_scheduler", "options_resolution"):
         params.pop(key, None)

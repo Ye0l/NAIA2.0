@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from core import local_generation_timeout
 from core.nai_model_contract import resolve_nai_model_for_context
 
 
@@ -20,6 +21,37 @@ REMOTE_OPTION_DEFAULTS = {
     # Auto Gen 중 태그 필터 풀이 소진됐을 때 **되살리지 않고 멈춘다**(사용자 지정
     # 2026-08-31). 기본 꺼짐 = 검색 시점 스냅샷으로 되살려 계속 돈다.
     "stop_autogen_on_tag_exhaust": False,
+    # 이벤트 맵 진입 반구 단추(E)를 숨긴다. 숨겨도 **Ctrl+E 는 그대로 열린다**
+    # (사용자 지시 2026-09-13 - 화면에서 치우고 싶을 뿐, 기능을 끄는 것이 아니다).
+    "hide_event_map_button": False,
+    # 스테이징 진입 반구 단추(S, E 바로 아래)도 같은 뜻으로 숨긴다. 숨겨도 **이벤트 맵의 [스테이징] 옆 숫자 단추**로
+    # 열린다(사용자 지시 2026-10-14).
+    "hide_staging_button": False,
+    # Assist 진입 반구 단추(A, E 바로 아래)도 같은 뜻으로 숨긴다. 숨겨도 **Ctrl+O 는 그대로 열린다**
+    # (사용자 지시 2026-09-30).
+    "hide_assist_button": False,
+    # 외부 ComfyUI(API 모드)에서 Generate 동안 결과 칸 아래에 ComfyUI 서버 출력을 띄운다(10-01 추가 기능).
+    # 결과 이미지를 가려서 **기본 꺼짐** - 필요한 사람만 Settings 에서 켠다(사용자 지시 2026-10-07).
+    "show_comfyui_server_console": False,
+    # 태그 자동완성 끄기(사용자 지시 2026-11-07) - **NAIA 를 실행한 PC 화면에만** 건다.
+    # 원격 접속(LAN · Tailscale · Cloudflared) 화면은 짝 옵션을 켰을 때만 같이 꺼진다(비추천 - 손가락 입력에 특히 쓸모 있다).
+    "disable_tag_autocomplete": False,
+    "disable_tag_autocomplete_remote": False,
+    # 로컬 생성(ComfyUI · WEBUI)이 시간 제한을 넘겼을 때 Auto Gen 이 도는 중이면 같은 장을 처음 포함 3회까지 보낸다
+    # (Settings > 생성 · 사용자 지정 2026-11-24). 기본 꺼짐 = 한 번 넘으면 멈추고 안내한다.
+    local_generation_timeout.RETRY_OPTION_KEY: False,
+}
+# **세션 옵션** - 프로그램이 도는 동안만 산다. 다시 켜면 전부 기본값(꺼짐)이다.
+# ⚠️ **어디에도 저장하지 않는다**(사용자 지정 2026-10-10: "기억은 휘발성으로 어디에도 저장되지 않아야").
+#    그래서 `remote_options`(저장되는 옵션)에 넣지 않고 `context.session_options` 에 따로 둔다:
+#      · 저장(`headless_remote_ui_state_service`)은 `persistent_options()` 만 쓴다.
+#      · 불러오기는 `REMOTE_OPTION_DEFAULTS` 의 키만 읽는다 - 파일에 이 키가 적혀 있어도 켜지지 않는다.
+#      · 생성 요청의 파라미터(-> 그림의 생성 정보)에도 싣지 않는다(`headless_generation_service._normalized_params`).
+#    화면으로 가는 길은 저장 옵션과 **같다**(`get_options()` 에 합쳐 `options` 메시지로) - 통로를 따로 두지 않는다.
+SESSION_OPTION_DEFAULTS = {
+    # Auto Gen 이 꺼져 있을 때, 사람이 누른 Random 이 프롬프트를 굴린 뒤 **한 장** 생성까지 한다
+    # (하단 옵션 줄의 톱니 > 확장 기능). Auto Gen 이 켜져 있으면 원래 그렇게 돈다 - 이 옵션은 영향이 없다.
+    "generate_on_random": False,
 }
 REMOTE_BOOLEAN_PARAMS = {
     "seed_fixed",
@@ -64,25 +96,31 @@ class HeadlessRemoteStateService:
         return self.context.current_api_mode
 
     def set_api_mode(self, mode: str) -> None:
-        normalized = str(mode or "").strip().upper()
-        if normalized not in SUPPORTED_API_MODES:
-            return
-        if normalized == self.context.current_api_mode:
-            return
-        old_mode = self.context.current_api_mode
-        # Per-mode parameter planes: stash the outgoing mode's params and swap in
-        # the target mode's plane so mode-specific values (sampler/scheduler/steps/
-        # sampling_mode/comfyui_* …) never leak across modes. Leaking COMFYUI's
-        # sampler/scheduler into a NAI generation produced a NAI 500.
-        self._stash_active_param_plane(old_mode)
-        # Same per-mode treatment for the main/negative prompt so each mode keeps
-        # its own prompt (a NAI random prompt must not appear while in COMFYUI).
-        self._stash_active_prompt_plane(old_mode)
-        self.context.current_api_mode = normalized
-        self._activate_param_plane(normalized)
-        self._activate_prompt_plane(normalized)
-        self.context.save_remote_ui_state()
-        self.context.publish("api_mode_changed", {"old_mode": old_mode, "new_mode": normalized})
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            normalized = str(mode or "").strip().upper()
+            from core.generation_access_policy import access_policy, GenerationBlocked
+            policy = access_policy(self.context)
+            if policy.blocked and normalized != "NAI":
+                raise GenerationBlocked(policy.reason())
+            if normalized not in SUPPORTED_API_MODES:
+                return
+            if normalized == self.context.current_api_mode:
+                return
+            old_mode = self.context.current_api_mode
+            # Per-mode parameter planes: stash the outgoing mode's params and swap in
+            # the target mode's plane so mode-specific values (sampler/scheduler/steps/
+            # sampling_mode/comfyui_* …) never leak across modes. Leaking COMFYUI's
+            # sampler/scheduler into a NAI generation produced a NAI 500.
+            self._stash_active_param_plane(old_mode)
+            # Same per-mode treatment for the main/negative prompt so each mode keeps
+            # its own prompt (a NAI random prompt must not appear while in COMFYUI).
+            self._stash_active_prompt_plane(old_mode)
+            self.context.current_api_mode = normalized
+            self._activate_param_plane(normalized)
+            self._activate_prompt_plane(normalized)
+            self.context.save_remote_ui_state()
+            self.context.publish("api_mode_changed", {"old_mode": old_mode, "new_mode": normalized})
 
     def _param_planes(self) -> dict[str, dict[str, Any]]:
         planes = getattr(self.context, "remote_param_planes", None)
@@ -116,9 +154,13 @@ class HeadlessRemoteStateService:
     def _stash_active_prompt_plane(self, mode: str) -> None:
         if mode in SUPPORTED_API_MODES:
             self._prompt_planes()[mode] = {
-                "prompt": str(self.context.prompt_text or ""),
+                "prompt": self._user_prompt(),
                 "negative_prompt": str(self.context.negative_prompt_text or ""),
             }
+
+    def _user_prompt(self):
+        from core.event_map.draft import saved_prompt
+        return saved_prompt(self.context)
 
     def _activate_prompt_plane(self, mode: str) -> None:
         plane = self._prompt_planes().get(mode)
@@ -127,10 +169,41 @@ class HeadlessRemoteStateService:
             # carrying the outgoing mode's prompt across (the leak this fixes).
             plane = {"prompt": "", "negative_prompt": ""}
             self._prompt_planes()[mode] = plane
-        self.context.prompt_text = str(plane.get("prompt") or "")
+        from core.event_map.draft import active
+        if active(self.context):
+            self.context.event_map_draft.state["saved_prompt"] = str(plane.get("prompt") or "")
+        else:
+            self.context.prompt_text = str(plane.get("prompt") or "")
         self.context.negative_prompt_text = str(plane.get("negative_prompt") or "")
 
+    def _session_options(self) -> dict[str, bool]:
+        options = getattr(self.context, "session_options", None)
+        if not isinstance(options, dict):
+            options = dict(SESSION_OPTION_DEFAULTS)
+            self.context.session_options = options
+        return options
+
     def set_option(self, key: str, value: Any) -> None:
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            self._draft_locked_set_option(key, value)
+
+    def _draft_locked_set_option(self, key: str, value: Any) -> None:
+        if key == "wildcard_standalone" and self.coerce_bool(value):
+            from core.event_map.draft import exit_for_owner
+            exit_for_owner(self.context, "WC Solo")
+        if key in SESSION_OPTION_DEFAULTS:
+            # 세션 옵션 - 메모리에만 둔다. **저장을 부르지 않는다.**
+            self._session_options()[key] = self.coerce_bool(value)
+            self.context.publish("remote_options_changed", self.get_options())
+            return
+        if key == local_generation_timeout.OPTION_KEY:
+            # 숫자 설정(초 · 0 = Off) - 불린 옵션 통로(remote_options)에 넣지 않는다. 매 요청의 파라미터(-> 그림의
+            # 생성 정보)로 실리지 않고, 저장은 remote_web 상태의 따로 된 키다(headless_remote_ui_state_service).
+            setattr(self.context, key, local_generation_timeout.normalize_seconds(value))
+            self.context.save_remote_ui_state()
+            self.context.publish("remote_options_changed", self.get_options())
+            return
         if key not in REMOTE_OPTION_DEFAULTS:
             return
         self.context.remote_options[key] = self.coerce_bool(value)
@@ -139,7 +212,8 @@ class HeadlessRemoteStateService:
         self.context.save_remote_ui_state()
         self.context.publish("remote_options_changed", self.get_options())
 
-    def get_options(self) -> dict[str, bool]:
+    def persistent_options(self) -> dict[str, bool]:
+        """저장되는 옵션만. 파일에 쓰거나 생성 요청에 싣는 자리는 이것을 쓴다(세션 옵션이 새지 않게)."""
         options = dict(REMOTE_OPTION_DEFAULTS)
         options.update({
             key: bool(value)
@@ -148,7 +222,16 @@ class HeadlessRemoteStateService:
         })
         return options
 
-    def set_param(self, key: str, value: Any) -> None:
+    def get_options(self) -> dict[str, bool]:
+        """화면에 보내는 옵션 전부 = 저장 옵션 + 세션 옵션. ⚠️ 저장 · 생성 요청에는 `persistent_options()`."""
+        options = self.persistent_options()
+        session = self._session_options()
+        options.update({key: bool(session.get(key, default)) for key, default in SESSION_OPTION_DEFAULTS.items()})
+        # 숫자 설정 하나(초 · 0 = Off)도 같은 options 메시지로 화면에 간다 - 화면은 불린만 스위치에 붙인다.
+        options[local_generation_timeout.OPTION_KEY] = local_generation_timeout.configured_seconds(self.context)
+        return options
+
+    def set_param(self, key: str, value: Any, *, notify: bool = True) -> None:
         clean_key = str(key or "").strip()
         if not clean_key:
             return
@@ -158,8 +241,62 @@ class HeadlessRemoteStateService:
         self.context.remote_params[clean_key] = coerced
         self._sync_cached_selection(clean_key, self.context.remote_params[clean_key])
         self._sync_resolution_dimensions(clean_key, self.context.remote_params[clean_key])
-        self.context.save_remote_ui_state()
-        self.context.publish("remote_params_changed", self.context.generation_param_schema_payload())
+        self._disable_unsupported_reference_frames(clean_key)
+        # 믹스 일괄 적용도 같은 정규화/모델 부수효과를 거치고 저장·알림만 마지막에 합친다.
+        if notify:
+            self.context.save_remote_ui_state()
+            self.context.publish("remote_params_changed", self.context.generation_param_schema_payload())
+
+    def _disable_unsupported_reference_frames(self, key: str, *, modules: tuple[str, ...] | None = None) -> list[str]:
+        """새 모델이 못 쓰는 Character Reference / Vibe Transfer 를 꺼 둔다.
+
+        ⚠️ **여기가 목이다.** 모델을 바꾸는 길은 하나가 아니다 - UI 드롭다운뿐
+           아니라 프리셋 적용·메타데이터 불러오기가 전부 이 set_param 으로 온다
+           (`guarded_nai_model_key` 주석 참조). 프론트의 모델 변경 분기에 걸면
+           프리셋으로 V5 가 된 사람은 그대로 지나간다.
+
+        V4.5 에서 CR/VT 를 켜고 V5 로 넘어가면 켜진 채로 남아 있었다(사용자 제보
+        2026-09-19). 생성 자체는 이미 안전하다 - CR 은 `active_params()` 가
+        V4.5 가 아니면 `{}` 를 주고, VT 도 같은 가드를 갖는다. 그래서 그림이
+        틀리게 나오진 않았지만, **화면은 켜졌다고 말하고 있었다**.
+
+        끄는 것은 `disable_all_frames()` 로 한다 - CR↔VT 상호배타가 쓰는 것과
+        같은 영속 진입점이다. 그 함수는 `_ensure_loaded()` 로 시작해 **미로드
+        상대까지 깨워** 디스크의 enabled 를 끄고 저장한다. 모듈을 한 번도 연 적
+        없는 세션에서 목록이 비어 보인다고 건너뛰면, 나중에 모듈을 열 때 디스크의
+        켜진 프레임이 그대로 되살아난다.
+
+        그래서 '켜진 게 있나' 를 미리 보고 거르지 **않는다**. 로드는 모드당 1회
+        캐시(`_character_reference_frames_loaded_mode`)라 반복 비용도 없고,
+        끌 것이 없으면 `disable_all_frames()` 는 저장도 하지 않는다.
+
+        ⚠️ 되돌려 주지 않는다. V4.5 로 되돌아가도 사용자가 다시 켜야 한다 -
+           기존 cross-disable 과 같은 성질이다.
+
+        반환: 꺼 달라고 청한 도구 id 목록. 모델 키가 아니거나 NAI 모드가 아니면
+        빈 목록.
+        """
+        if key != "model" or self.get_api_mode() != "NAI":
+            return []
+        disabled: list[str] = []
+        # 선택 복원은 고르지 않은 도구를 건드리지 않는다. 기존 모델 변경은 둘 다 검사한다.
+        selected = ("character_reference", "vibe_transfer") if modules is None else modules
+        if "character_reference" in selected and not self.is_naid45_model():
+            self._call_context("_disable_all_character_reference_frames")
+            disabled.append("character_reference")
+        if "vibe_transfer" in selected and not self.nai_model_supports_vibe():
+            self._call_context("_disable_all_vibe_frames")
+            disabled.append("vibe_transfer")
+        return disabled
+
+    def _call_context(self, method_name: str) -> None:
+        method = getattr(self.context, method_name, None)
+        if not callable(method):
+            return
+        try:
+            method()
+        except Exception as exc:  # noqa: BLE001 - 끄기 실패가 모델 변경을 막으면 안 된다
+            print(f"[warn] {method_name} failed: {exc}", flush=True)
 
     def _sync_resolution_dimensions(self, key: str, value: Any) -> None:
         """`resolution` 라벨을 바꾸면 `width`/`height` 도 **함께** 옮긴다.
@@ -276,6 +413,9 @@ class HeadlessRemoteStateService:
 
     @staticmethod
     def coerce_remote_param(key: str, value: Any) -> Any:
+        if key == "webui_custom_payload_disabled":
+            from core.webui_custom_payload import disabled_script_names
+            return disabled_script_names(value)
         if key in REMOTE_BOOLEAN_PARAMS:
             return HeadlessRemoteStateService.coerce_bool(value)
         if key in REMOTE_INT_PARAMS:

@@ -38,6 +38,65 @@ class HeadlessConditionalPromptService:
         # bundled_dir defaults to <project>/data/conditional_presets_bundled.
         return PresetStorage(save_dir=save_dir)
 
+    def capture_snapshot(self) -> dict[str, Any]:
+        from core.conditional_prompt_settings import get_conditional_prompt_store
+
+        settings = get_conditional_prompt_store(self.context).collect_settings()
+        return {key: settings[key] for key in (
+            "enabled", "editor_mode", "rules", "rules_v2", "engine_options_legacy",
+            "engine_options_v2", "active_preset_legacy", "active_preset_v2",
+        )}
+
+    def restore_snapshot(self, section: Any, name: str, *, save_user_presets: bool = True) -> None:
+        from core.conditional.dsl_parser import parse_rulebook
+        from core.conditional.preset_io import rulebook_to_dict
+        from core.conditional_prompt_settings import get_conditional_prompt_store
+
+        if (not isinstance(section, dict) or not isinstance(section.get("enabled"), bool)
+                or section.get("editor_mode") not in {"legacy", "v2"}
+                or not all(isinstance(section.get(key), str) for key in ("rules", "rules_v2"))
+                or not all(isinstance(section.get(key), dict) for key in ("engine_options_legacy", "engine_options_v2"))):
+            raise ValueError("Malformed snapshot conditional section")
+        store = get_conditional_prompt_store(self.context)
+        settings = store.collect_settings()
+        storage = self._storage()
+        infos = storage.list_all()
+        # 두 칸의 저장이 모두 끝나야 편집기를 교체한다. 실패한 사용자 규칙을 잃지 않는다.
+        for mode in ("legacy", "v2"):
+            settings["editor_mode"] = mode
+            preset = str(settings.get(self._preset_key(settings)) or "")
+            if (save_user_presets and preset and preset != "*snapshot"
+                    and not any(info.name == preset and info.is_bundled for info in infos)
+                    and storage.user_conflict(preset) is not None):
+                text = self._active_rules(settings)
+                book = parse_rulebook(text)
+                opts = self._active_engine_options(settings)
+                book.max_passes, book.stop_on_match = opts["max_passes"], opts["stop_on_match"]
+                try:
+                    _, previous = storage.load_with_meta(preset)
+                except (ValueError, TypeError):
+                    previous = {}
+                desired = rulebook_to_dict(book, name=preset, source_dsl=text, source_mode=mode)
+                # 파서는 같은 원문에도 새 rule id를 만든다. 시각/id를 빼야 불필요한 쓰기를 막는다.
+                def content(payload):
+                    result = {key: value for key, value in payload.items() if key != "created_at"}
+                    result["rules"] = [{key: value for key, value in rule.items() if key != "id"}
+                                       for rule in payload.get("rules", [])]
+                    return result
+                if content(previous) != content(desired):
+                    storage.save(preset, book, source_dsl=text, source_mode=mode)
+        for mode in ("legacy", "v2"):
+            settings["editor_mode"] = mode
+            reason = f"스냅샷 불러오기: {name}"
+            # 같은 본문/빈 칸도 이번 교체 직전 상태다. 일반 프리셋 로드의 생략 규칙과 분리한다.
+            self._stash_undo(settings, self._active_rules(settings), reason)
+            self._write_active_rules(settings, section[self._rules_key(settings)], reason=reason)
+        settings.update({key: section[key] for key in (
+            "enabled", "editor_mode", "engine_options_legacy", "engine_options_v2",
+        )})
+        settings.update(active_preset_legacy="*snapshot", active_preset_v2="*snapshot", active_preset="*snapshot")
+        store.apply_settings(settings)
+
     def _preset_infos(self) -> list[dict[str, Any]]:
         try:
             infos = []
@@ -47,6 +106,9 @@ class HeadlessConditionalPromptService:
                     "description": info.description,
                     "is_bundled": bool(info.is_bundled),
                     "rule_count": int(info.rule_count),
+                    # 어느 편집기에서 저장했나 - 목록 배지와 교차 편집기 안내용.
+                    # 이 필드가 생기기 전 프리셋은 None(배지 없음).
+                    "source_mode": info.source_mode,
                 })
             return infos
         except Exception as exc:
@@ -143,6 +205,8 @@ class HeadlessConditionalPromptService:
             #    안 일어난다. 모드별로 규칙을 따로 두는 기능이라 한쪽이 빈 채 남기
             #    쉽고, 그 상태는 생성 결과에서만 드러난다 - 화면이 말해 줘야 한다.
             "active_rules_empty": not active_rules.strip(),
+            # 프리셋 로드·복제로 규칙이 갈렸을 때 되돌릴 것이 있는지(본문은 안 싣는다).
+            "rules_undo": self._undo_summary(settings),
             "presets": self._preset_infos(),
             "can_test_rules": True,
             "can_manage_presets": True,
@@ -160,11 +224,17 @@ class HeadlessConditionalPromptService:
         *,
         messages: list[dict[str, Any]] | None = None,
         simulation: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload = self.state()
         if simulation is not None:
             payload["simulation"] = simulation
             payload["local_dirty"] = True
+        # ⚠️ `extra` 는 **한 번 실린 뒤 사라지는** 값이다(다음 `state()` 에는 없다).
+        #    프런트가 이걸로 대화상자를 여는 경우 플래그를 자기 쪽에 복사해 둬야
+        #    다른 에코가 끼어들어도 상자가 닫히지 않는다.
+        if extra:
+            payload.update(extra)
         if messages:
             payload["_headless_extra_messages"] = messages
         return payload
@@ -222,6 +292,8 @@ class HeadlessConditionalPromptService:
             return self._handle_preset_load(store, settings, text_value)
         elif key == "preset_delete":
             return self._handle_preset_delete(store, settings, text_value)
+        elif key == "rules_undo":
+            return self._handle_rules_undo(store, settings)
         elif key in {"simulate_v2", "test"}:
             return self._handle_simulation(key, settings, text_value)
         else:
@@ -254,8 +326,93 @@ class HeadlessConditionalPromptService:
         return str(settings.get(cls._rules_key(settings)) or "")
 
     @classmethod
-    def _write_active_rules(cls, settings: dict[str, Any], dsl: str) -> None:
-        settings[cls._rules_key(settings)] = dsl
+    def _write_active_rules(cls, settings: dict[str, Any], dsl: str, *, reason: str = "") -> None:
+        """규칙 칸을 **통째로** 갈아 끼운다. 갈리기 전 값은 한 세대 보관한다.
+
+        ⚠️ 이 함수를 지나는 것은 프리셋 로드·복제·활성화처럼 **사용자가 직접 친
+        글이 아닌 것으로 칸을 덮는** 경로뿐이다. 그 셋이 실제로 사용자의 손으로 쓴
+        Legacy DSL 을 되돌릴 길 없이 지웠다(제보 2026-09-19). 타이핑 경로
+        (`rules_legacy` / `rules_v2` set_param)는 여기를 지나지 않으므로 한 타마다
+        보관본이 갈리는 일은 없다.
+        """
+        key = cls._rules_key(settings)
+        previous = str(settings.get(key) or "")
+        if previous.strip() and previous != dsl:
+            cls._stash_undo(settings, previous, reason)
+        settings[key] = dsl
+
+    # ------------------------------------------------------------------
+    # 되돌리기 한 세대
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _undo_slot(cls, settings: dict[str, Any]) -> str:
+        return "v2" if cls._editor_mode(settings) == "v2" else "legacy"
+
+    @classmethod
+    def _stash_undo(cls, settings: dict[str, Any], text: str, reason: str) -> None:
+        from datetime import datetime
+
+        undo = dict(settings.get("rules_undo") or {})
+        undo[cls._undo_slot(settings)] = {
+            "text": text,
+            "reason": reason,
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        settings["rules_undo"] = undo
+
+    @classmethod
+    def _undo_entry(cls, settings: dict[str, Any]) -> dict[str, Any] | None:
+        entry = (settings.get("rules_undo") or {}).get(cls._undo_slot(settings))
+        if not isinstance(entry, dict):
+            return None
+        return entry if (str(entry.get("text") or "").strip()
+                         or str(entry.get("reason") or "").startswith("스냅샷 불러오기: ")) else None
+
+    @classmethod
+    def _undo_summary(cls, settings: dict[str, Any]) -> dict[str, Any]:
+        """화면에 실을 요약. **본문은 싣지 않는다.**
+
+        ⚠️ 규칙 텍스트를 state 에 더 실으면 패널의 재렌더 시그니처가 규칙과 함께
+        요동쳐 타이핑 중 캐럿이 날아간다(이 파일 계열의 회귀). 되돌릴 것이 있는지와
+        사유·시각만 보낸다 - 본문은 서버가 쥐고 있다가 `rules_undo` 요청에 쓴다.
+        """
+        entry = cls._undo_entry(settings)
+        if entry is None:
+            return {"available": False}
+        return {
+            "available": True,
+            "reason": str(entry.get("reason") or ""),
+            "at": str(entry.get("at") or ""),
+        }
+
+    def _handle_rules_undo(self, store, settings: dict[str, Any]) -> dict[str, Any]:
+        entry = self._undo_entry(settings)
+        if entry is None:
+            return self._state_with(messages=[
+                self._toast_message("되돌릴 이전 규칙이 없습니다.", "error"),
+            ])
+        key = self._rules_key(settings)
+        current = str(settings.get(key) or "")
+        settings[key] = str(entry["text"])
+        # 되돌리기 자체도 한 세대를 남긴다 - 잘못 눌렀으면 다시 누르면 제자리로 온다.
+        undo = dict(settings.get("rules_undo") or {})
+        slot = self._undo_slot(settings)
+        if current.strip():
+            from datetime import datetime
+
+            undo[slot] = {
+                "text": current,
+                "reason": "되돌리기 직전",
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }
+        else:
+            undo.pop(slot, None)
+        settings["rules_undo"] = undo
+        store.apply_settings(settings)
+        return self._state_with(messages=[
+            self._toast_message("이전 규칙으로 되돌렸습니다.", "success"),
+        ])
 
     # ⚠️ 프리셋 이름도 **모드별**이다. 규칙 칸이 나뉘어 있는데 이름표만 하나면,
     #    모드를 바꿨을 때 규칙은 이쪽 것인데 이름은 저쪽 것이 뜬다(실측). 모드마다
@@ -337,14 +494,18 @@ class HeadlessConditionalPromptService:
         if not isinstance(payload, dict):
             payload = {}
 
+        def _flag(key: str) -> bool:
+            raw = payload.get(key, False)
+            return raw is True or (isinstance(raw, str) and raw.strip().lower() == "true")
+
         name = str(payload.get("name") or "").strip()
         source_preset = str(payload.get("source_preset") or "").strip()
-        activate_raw = payload.get("activate", False)
-        activate = activate_raw is True or (
-            isinstance(activate_raw, str) and activate_raw.strip().lower() == "true"
-        )
+        activate = _flag("activate")
+        overwrite = _flag("overwrite")
         book_data = payload.get("book") if isinstance(payload.get("book"), dict) else None
 
+        if name == "*snapshot":
+            return self._state_with(messages=[self._toast_message("스냅샷 이름으로 조건부 프리셋을 저장할 수 없습니다.", "error")])
         if not name:
             return self._state_with(messages=[self._toast_message("조건부 프리셋 이름이 비어 있습니다.", "error")])
 
@@ -352,17 +513,48 @@ class HeadlessConditionalPromptService:
         if any(info.name == name and info.is_bundled for info in storage.list_all()):
             return self._state_with(messages=[self._toast_message("번들 프리셋과 같은 이름으로 저장할 수 없습니다.", "error")])
 
+        # ⚠️ 덮어쓰기는 **물어보고** 한다. 프리셋 이름칸이 활성 프리셋 이름으로 미리
+        #    채워져 있어서(패널 `renderPresetPane`), [저장]을 누르면 지금 걸려 있는
+        #    프리셋이 아무 경고 없이 갈렸다 - New Editor 에서 눌렀다면 Legacy 에서
+        #    만든 프리셋이 통째로 v2 내용이 된다(사용자 제보 2026-09-19, 실측 재현).
+        #    이름이 아니라 **파일 존재**로 재는 이유는 `user_conflict` 주석에 있다.
+        conflict = storage.user_conflict(name)
+        if conflict is not None and not overwrite:
+            return self._state_with(
+                extra={"preset_overwrite_prompt": {
+                    "name": name,
+                    "existing": conflict.name,
+                    "rule_count": int(conflict.rule_count),
+                    # 정규화 때문에 다른 이름을 덮게 되는 경우 - 이걸 말해 주지 않으면
+                    # 사용자는 자기가 무엇을 지우는지 모른다.
+                    "renamed": conflict.name != name,
+                }},
+            )
+
         book = None
+        # 문서 전체 원문 - 규칙마다의 `source_text` 가 줄을 지키고, 이것이 줄 사이의
+        # 배치(한 줄에 쉼표로 이어 쓴 형식·빈 줄)를 지킨다. 불러올 때 뜻이 같을 때만 쓴다.
+        source_dsl: str | None = None
+        source_mode: str | None = None
         try:
             if book_data is not None:
                 book = rulebook_from_dict(book_data)
+                source_mode = self._editor_mode(settings)
             elif source_preset:
-                book = storage.load(source_preset)
+                # 복제 - 원본의 원문·출처까지 함께 옮긴다. 안 옮기면 복제본만
+                # 줄 배치가 달라져 "복제했는데 내용이 다르다" 가 된다.
+                book, meta = storage.load_with_meta(source_preset)
+                raw_source = meta.get("source_dsl")
+                source_dsl = str(raw_source) if isinstance(raw_source, str) else None
+                raw_mode = meta.get("source_mode")
+                source_mode = raw_mode if raw_mode in {"legacy", "v2"} else None
             else:
                 # ⚠️ **화면에 보이는 규칙**을 담는다. 예전에는 `rules_v2` 로 못박혀
                 # 있어서, Legacy 편집기를 쓰던 사용자가 저장을 누르면 자기가 보고
                 # 있지도 않은(대개 비어 있는) v2 텍스트가 프리셋이 됐다.
-                book = parse_rulebook(self._active_rules(settings))
+                source_dsl = self._active_rules(settings)
+                source_mode = self._editor_mode(settings)
+                book = parse_rulebook(source_dsl)
                 opts = self._active_engine_options(settings)
                 book.max_passes = opts["max_passes"]
                 book.stop_on_match = opts["stop_on_match"]
@@ -376,16 +568,29 @@ class HeadlessConditionalPromptService:
         if book is None:
             return self._state_with(messages=[self._toast_message("프리셋 저장 실패: 규칙을 해석할 수 없습니다.", "error")])
 
-        storage.save(name, book)
-        self._set_active_preset(settings, name)
+        storage.save(name, book, source_dsl=source_dsl, source_mode=source_mode)
+        # ⚠️ 이름표는 **화면의 규칙이 그 프리셋일 때만** 건다. 복제나 빈 프리셋은
+        #    파일만 만들고 화면을 안 건드리므로(아래 activate 참조), 여기서 이름표를
+        #    걸면 "이름은 V5 인데 규칙은 옛것" 인 불일치가 남는다.
+        from_screen = book_data is None and not source_preset
+        if activate or from_screen:
+            self._set_active_preset(settings, name)
         if activate:
-            self._write_active_rules(settings, serialize_rulebook(book))
+            self._write_active_rules(
+                settings, serialize_rulebook(book), reason=f"프리셋 적용: {name}",
+            )
             self._set_engine_options(settings, {
                 "max_passes": book.max_passes,
                 "stop_on_match": book.stop_on_match,
             })
         store.apply_settings(settings)
-        return self._state_with(messages=[self._toast_message(f"조건부 프리셋 저장: {name}", "success")])
+        if from_screen or activate:
+            note = f"조건부 프리셋 저장: {name}"
+        else:
+            # 복제·빈 프리셋은 더 이상 지금 규칙을 갈아치우지 않는다 - 그 사실을
+            # 말해 주지 않으면 "복제했는데 아무 일도 안 일어난다" 로 보인다.
+            note = f"조건부 프리셋 생성: {name} — 현재 규칙은 그대로입니다"
+        return self._state_with(messages=[self._toast_message(note, "success")])
 
     def _handle_preset_load(self, store, settings: dict[str, Any], text_value: str) -> dict[str, Any]:
         from core.conditional.dsl_serializer import serialize_rulebook
@@ -394,7 +599,10 @@ class HeadlessConditionalPromptService:
         if not name:
             return self._state_with(messages=[self._toast_message("로드할 프리셋 이름이 비어 있습니다.", "error")])
         try:
-            book = self._storage().load(name)
+            # 합성 이름을 정규화하면 실재하는 snapshot 프리셋을 잘못 읽게 된다.
+            if name == "*snapshot":
+                raise FileNotFoundError(name)
+            book, meta = self._storage().load_with_meta(name)
         except FileNotFoundError:
             return self._state_with(messages=[
                 self._toast_message(f"조건부 프리셋을 찾을 수 없습니다: {name}", "error"),
@@ -406,7 +614,9 @@ class HeadlessConditionalPromptService:
         # `editor_mode` 를 v2 로 못박아서, Legacy 를 쓰던 사용자는 프리셋을 부르는
         # 순간 낯선 블록 편집기로 끌려가고 자기 규칙은 화면에서 사라졌다
         # (`settings["rules"]` 에 남아 있지만 비활성이라 보이지 않는다).
-        self._write_active_rules(settings, serialize_rulebook(book))
+        self._write_active_rules(
+            settings, self._restore_preset_text(book, meta), reason=f"프리셋 불러오기: {name}",
+        )
         # 프리셋의 옵션은 **그 프리셋을 부른 모드에만** 실린다.
         self._set_engine_options(settings, {
             "max_passes": book.max_passes,
@@ -414,10 +624,49 @@ class HeadlessConditionalPromptService:
         })
         self._set_active_preset(settings, name)
         store.apply_settings(settings)
-        return self._state_with(messages=[self._toast_message(f"조건부 프리셋 로드: {name}", "success")])
+        messages = [self._toast_message(f"조건부 프리셋 로드: {name}", "success")]
+        # ⚠️ 프리셋은 **두 편집기 공용**이다. 반대쪽에서 저장한 것을 부르면 지금 칸이
+        #    그 내용으로 바뀌는데, 예고가 없으면 "New Editor 기준으로 Legacy 내용이
+        #    바뀌었다" 로 체감된다(사용자 제보). 막지는 않는다 - 되돌리기가 있고,
+        #    불러오기는 자주 쓰는 동작이라 확인까지 세우면 마찰만 커진다(사용자 결정).
+        saved_mode = meta.get("source_mode")
+        if saved_mode in {"legacy", "v2"} and saved_mode != self._editor_mode(settings):
+            other = "New Editor" if saved_mode == "v2" else "Legacy DSL"
+            messages.append(self._toast_message(
+                f"{other} 에서 저장된 프리셋입니다 — 지금 편집기의 규칙이 그 내용으로 바뀌었습니다.",
+                "info",
+            ))
+        return self._state_with(messages=messages)
+
+    @staticmethod
+    def _restore_preset_text(book, meta: dict[str, Any]) -> str:
+        """프리셋을 화면에 되돌릴 텍스트.
+
+        저장해 둔 문서 원문(`source_dsl`)이 **지금 규칙과 같은 뜻이면 그대로** 쓴다.
+        규칙마다의 원문(`Rule.source_text`)이 줄 하나하나를 지키는 데 더해, 이쪽은
+        줄 사이의 배치(한 줄에 쉼표로 이어 쓴 형식·빈 줄)까지 지킨다.
+
+        ⚠️ 뜻을 **다시 재서** 판정한다. 그래서 누군가 이 프리셋을 블록 편집기에서
+        고쳐 저장하며 `source_dsl` 을 갱신하지 않았더라도 낡은 원문이 되살아나지
+        않는다 - "지우는 걸 잊었다" 로 데이터가 어긋나는 길을 아예 막는다.
+        """
+        from core.conditional.dsl_parser import parse_rulebook
+        from core.conditional.dsl_serializer import serialize_rulebook
+
+        generated = serialize_rulebook(book)
+        source = meta.get("source_dsl")
+        if isinstance(source, str) and source.strip():
+            try:
+                if serialize_rulebook(parse_rulebook(source)) == generated:
+                    return source
+            except Exception as exc:   # 원문이 깨졌어도 로드는 살아야 한다
+                print(f"Remote: conditional preset source_dsl check failed: {exc}")
+        return generated
 
     def _handle_preset_delete(self, store, settings: dict[str, Any], text_value: str) -> dict[str, Any]:
         name = text_value.strip()
+        if name == "*snapshot":
+            return self._state_with(messages=[self._toast_message("스냅샷 이름은 삭제할 조건부 프리셋이 아닙니다.", "error")])
         if name and self._storage().delete(name):
             # 지운 이름이 걸려 있던 **모든 모드**에서 뗀다. 한쪽만 떼면 다른 모드가
             # 없는 프리셋 이름을 계속 내걸고, 그걸 누르면 "찾을 수 없음" 이 뜬다.
@@ -494,22 +743,29 @@ class HeadlessConditionalPromptService:
                     "final_prompt": None,
                     "sample": None,
                 })
-            result = self._run_simulation(dsl)
+            result = self._run_simulation(dsl, {
+                "max_passes": book.max_passes, "stop_on_match": book.stop_on_match,
+            })
             return self._state_with(simulation=result)
 
         # legacy "test"
         # ⚠️ 예전 식은 `str(A if cond else B or "")` 이라 우선순위가 어긋나 있었다 -
         #    v2 인데 `rules_v2` 가 비어 있으면 `str(None)` = **문자열 "None"** 이
         #    DSL 로 파싱됐다. 헬퍼 한 곳으로 모은다.
-        result = self._run_simulation(self._active_rules(settings))
+        result = self._run_simulation(self._active_rules(settings), self._active_engine_options(settings))
         self._last_log = self._format_sim_log(result)
-        return self.state()
+        # 구조화된 결과도 함께(창이 그린다). ⚠️ `simulation=` 인자로 넘기면 local_dirty 가 서서
+        # Legacy 화면이 '미적용 변경' 으로 보인다 - 한 번만 실리는 extra 로 싣는다.
+        return self._state_with(extra={"simulation": result})
 
     @staticmethod
     def _format_sim_log(result: dict[str, Any]) -> str:
         if not result.get("ok"):
             return f"=== 시뮬레이션 실패 ===\nError: {result.get('error') or '알 수 없는 오류'}"
         lines = [f"=== 시뮬레이션 성공 — 매칭 {int(result.get('matched_count') or 0)}개 ==="]
+        options = result.get("engine_options") or {}
+        lines.append(f"검색 샘플 테스트 · 모듈 ON 가정 · max_passes={options.get('max_passes', 1)} · stop_on_match={options.get('stop_on_match', False)}")
+        lines.append("수동 Generate는 현재 입력에서 neg 규칙만 평가합니다. 테스트 샘플과 조건이 다를 수 있습니다.")
         sample = result.get("sample") or {}
         if sample:
             lines.append(
@@ -521,9 +777,16 @@ class HeadlessConditionalPromptService:
         if result.get("final_prompt"):
             lines.append("")
             lines.append(str(result["final_prompt"]))
+        lines.extend(["", "[네거티브 적용 전]", str(result.get("negative_before") or "(비어 있음)"),
+                      "[네거티브 적용 후]", str(result.get("negative_after") or "(비어 있음)")])
         return "\n".join(lines)
 
-    def _run_simulation(self, dsl_text: str) -> dict[str, Any]:
+    def _run_simulation(self, dsl_text: str, engine_options: dict[str, Any] | None = None) -> dict[str, Any]:
+        from core.conditional_prompt_settings import normalize_conditional_engine_options
+        from core.headless_generation_service import HeadlessGenerationService
+
+        options = normalize_conditional_engine_options(engine_options or {})
+        base_negative = str(getattr(self.context, "negative_prompt_text", "") or "")
         result: dict[str, Any] = {
             "ok": False,
             "error": None,
@@ -531,6 +794,11 @@ class HeadlessConditionalPromptService:
             "matched_count": 0,
             "final_prompt": None,
             "sample": None,
+            "engine_options": options,
+            "forced_enabled": True,
+            "negative_before": base_negative,
+            "negative_after": base_negative,
+            "conditional_negative_ops": [],
         }
         text = str(dsl_text or "").strip()
         if not text:
@@ -563,21 +831,32 @@ class HeadlessConditionalPromptService:
 
         saved_override = getattr(context, "session_cond_override", None)
         saved_recorder = getattr(context, "session_cond_simulate", None)
+        saved_steps = getattr(context, "session_cond_simulate_steps", None)
         recorder: list[str] = []
+        # 규칙마다 바꾼 것(엔진이 테스트 때만 채운다) - Test Rules / Simulation 창이 그린다.
+        steps: list[dict[str, Any]] = []
         try:
-            context.session_cond_override = {"enabled": True, "rules": text}
+            context.session_cond_override = {"enabled": True, "rules": text, "engine_options": options}
             context.session_cond_simulate = recorder
-            final = service.generate_instant_source_silent(sample_row, settings)
+            context.session_cond_simulate_steps = steps
+            generated = service.generate_instant_source_result_silent(sample_row, settings)
+            if generated.error or generated.context is None:
+                raise RuntimeError(generated.error or "시뮬레이션 결과가 없습니다.")
+            ops = generated.context.metadata.get("conditional_negative_ops") or []
             result["ok"] = True
-            result["final_prompt"] = final
+            result["final_prompt"] = generated.final_prompt
+            result["conditional_negative_ops"] = ops
+            result["negative_after"] = HeadlessGenerationService.merge_negative_ops(base_negative, ops)
             matched = [r for r in recorder if r]
             result["matched_rule_texts"] = matched
             result["matched_count"] = len(set(matched))
+            result["steps"] = steps
         except Exception as exc:
             result["error"] = f"시뮬레이션 실행 실패: {exc}"
         finally:
             context.session_cond_override = saved_override
             context.session_cond_simulate = saved_recorder
+            context.session_cond_simulate_steps = saved_steps
         return result
 
     def _sample_row(self):

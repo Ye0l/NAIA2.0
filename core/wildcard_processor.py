@@ -1,8 +1,66 @@
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 from typing import List
 from .prompt_context import PromptContext
 from .wildcard_manager import WildcardManager
+
+
+_SUPPRESSED_SESSION_PICKS = ContextVar("suppressed_session_picks", default=())
+# 큐에 쌓인 Generate 가 쓰는 **누를 때의** 캐릭터 Freeze 구성요소({slot: {key: value}}). None 이면 공용 저장소
+# (`app_context.wildcard_override_character`)를 읽는다. 스레드(요청)마다 따로라 공용 저장소를 바꾸지 않는다.
+_REQUEST_CHARACTER_OVERRIDES = ContextVar("request_character_overrides", default=None)
+
+
+@contextmanager
+def request_character_overrides(overrides):
+    """이 요청의 캐릭터 전개만 `overrides` 로 Freeze 구성요소를 고정한다(사용자 제보 2026-11-02 · Codex 리뷰 4차)."""
+    from copy import deepcopy
+
+    token = _REQUEST_CHARACTER_OVERRIDES.set(deepcopy(overrides) if isinstance(overrides, dict) else {})
+    try:
+        yield
+    finally:
+        _REQUEST_CHARACTER_OVERRIDES.reset(token)
+
+
+@contextmanager
+def suppress_session_pick_recording(manager):
+    """Suppress only this call tree's draws; asyncio.to_thread copies this context.
+
+    Other tasks/threads keep their own context. Reset even on cancellation/failure;
+    never trim the shared capped log to undo draws after the fact.
+    """
+    token = _SUPPRESSED_SESSION_PICKS.set((*_SUPPRESSED_SESSION_PICKS.get(), manager))
+    try:
+        yield
+    finally:
+        _SUPPRESSED_SESSION_PICKS.reset(token)
+
+
+def _angle_ends_tag(text: str, index: int) -> bool:
+    """`<` 바로 뒤가 콤마나 끝인가 - 그러면 블록을 여는 것이 아니라 태그의 끝 글자다.
+
+    Danbooru 표정 태그(`:<` `>_<` `> <` `>o<` `;<`)가 전부 이 모양이다. 닫는 `>` 가 없어
+    그 뒤의 콤마를 전부 삼켰고, `:<` 가 맨 앞인 행은 통째로 태그 하나가 됐다. 그 덩어리가
+    Auto-Hide 의 포함 매치(`__background__`)에 걸리면 프롬프트 전체가 지워진다
+    (제보 2026-10-05 · 번들 코퍼스 754만 행 중 83,551행이 뭉쳤다)."""
+    rest = text[index + 1:].lstrip()
+    return not rest or rest[0] == ','
+
+
+def _angle_starts_emoticon(text: str, index: int) -> bool:
+    """`>` 가 `>_<` 꼴 표정 태그의 머리인가 - 그러면 블록을 닫지 않는다.
+
+    `<smile|>_<, closed eyes>` 처럼 블록 안에 표정 태그를 쓴 경우를 지킨다. 예전에는 `>` 가
+    닫고 `<` 가 다시 열어 우연히 맞았는데, 끝 글자 `<` 를 안 세게 되면서 `>` 도 같이 빼야 한다."""
+    for pos in (index + 1, index + 2):
+        if pos >= len(text) or text[pos] in ',>':
+            return False
+        if text[pos] == '<':
+            return _angle_ends_tag(text, pos)
+    return False
 
 
 def split_tags_smart(text: str) -> list[str]:
@@ -13,16 +71,21 @@ def split_tags_smart(text: str) -> list[str]:
         "a, <angry,shy|b|c>, d" -> ["a", "<angry,shy|b|c>", "d"]
         "a, <lora:model:0.8>, b" -> ["a", "<lora:model:0.8>", "b"]
         "a, b, c" -> ["a", "b", "c"]
+        ":<, a, >_<, b" -> [":<", "a", ">_<", "b"]   (표정 태그의 꺾쇠는 블록이 아니다)
     """
     if not text:
         return []
+    if '<' not in text:
+        return [tag for tag in (piece.strip() for piece in text.split(',')) if tag]
     result, current, depth = [], [], 0
-    for char in text:
+    for index, char in enumerate(text):
         if char == '<':
-            depth += 1
+            if not _angle_ends_tag(text, index):
+                depth += 1
             current.append(char)
         elif char == '>':
-            depth = max(0, depth - 1)
+            if not _angle_starts_emoticon(text, index):
+                depth = max(0, depth - 1)
             current.append(char)
         elif char == ',' and depth == 0:
             tag = ''.join(current).strip()
@@ -65,6 +128,10 @@ class WildcardProcessor:
             if key.endswith('/' + name) or key.endswith('\\' + name):
                 return key
 
+        # 3. 세션 와일드카드(파일이 없는 와일드카드 - Find [현재 결과 -> 랜덤 와일드카드]). 진짜 파일이 먼저다.
+        if name in (getattr(self.wildcard_manager, 'session_wildcards', None) or {}):
+            return name
+
         return None
 
     def _record_roll(self, context, key, value) -> None:
@@ -91,15 +158,10 @@ class WildcardProcessor:
             pass
 
     def expand_tags(self, tag_list: List[str], context: PromptContext,
-                    wildcard_sink: "list | None" = None,
                     location: "str | None" = None, slot=None, slot_label=None) -> List[str]:
         """
         태그 리스트를 받아 리스트 내의 모든 와일드카드를 확장합니다.
         이것이 다른 모듈에서 호출할 기본 진입점(entry-point)이 됩니다.
-
-        ``wildcard_sink``가 주어지면 *와일드카드(__name__/<name>/$instant)에서 나온* 출력
-        태그만 따로 수집한다(고정 태그는 제외). Ollama Boost가 prefix/postfix의 **와일드카드
-        출력만** 캡처하는 용도(설정 [기능3]) — 고정 아티스트/퀄리티 태그 오염 방지.
 
         ``location``(prefix/postfix/main/character)과 ``slot``(캐릭터 슬롯 식별자)은 이 호출에서
         나오는 롤의 발생 위치를 context 마커에 세팅해 _record_roll이 wildcard_rolls에 기록하게 한다.
@@ -113,7 +175,6 @@ class WildcardProcessor:
             pass
         expanded_list = []
         for tag in tag_list:
-            is_wildcard = ('__' in tag) or ('<' in tag) or tag.strip().startswith('$')
             produced: List[str] = []
             # $ 로 시작하는 인스턴트 와일드카드 처리
             if tag.startswith('$'):
@@ -137,9 +198,14 @@ class WildcardProcessor:
                         if not group_dict:
                             produced = [tag]  # 그룹 비어있으면 원본 유지
                         else:
-                            src = group_dict
+                            # ⚠️ **값이 빈 키는 뽑지 않는다**(Fable 리뷰 2026-09-03).
+                            #    청크 창에서 키를 만들고 값을 안 채운 채 두면 그 키가
+                            #    뽑힐 때마다 태그가 조용히 사라졌다 - 오류도 안 난다.
+                            #    전부 비었을 때만 원래 표를 그대로 쓴다(지금과 같은 결과).
+                            non_empty = {k: v for k, v in group_dict.items() if str(v).strip()}
+                            src = non_empty or group_dict
                             if filter_text:
-                                filtered_dict = {k: v for k, v in group_dict.items() if filter_text in k.lower()}
+                                filtered_dict = {k: v for k, v in src.items() if filter_text in k.lower()}
                                 if filtered_dict:
                                     src = filtered_dict
                             random_key = random.choice(list(src.keys()))
@@ -177,18 +243,14 @@ class WildcardProcessor:
                 # 일반 와일드카드 처리(고정 태그는 그대로 통과)
                 produced = self._expand_recursive(tag, context)
             expanded_list.extend(produced)
-            # 실제로 전개된 경우만 sink에 수집한다(Codex). LoRA(<lora:..>)·미해결 토큰
-            # (<missing>/__missing__/$missing)은 _expand_recursive/인스턴트 분기가 원본을 그대로
-            # 반환(produced == [tag])하므로 "와일드카드 출력"이 아니다 → 제외.
-            # 주의: <wc>(구식 각괄호)의 2번째+ 태그는 global_append_tags로 빠져 in-place sink엔
-            # 안 잡힌다. 사용자 권장 문법은 __name__(in-place 콤마결합)이라 실사용엔 무영향.
-            if wildcard_sink is not None and is_wildcard and produced != [tag]:
-                wildcard_sink.extend(produced)
         return expanded_list
 
     def _expand_recursive(self, tag: str, context: PromptContext, depth=0) -> List[str]:
         """하나의 태그를 재귀적으로 확장합니다."""
         if depth > 10: return [tag]
+        # `ref:분류:__폴더__` · `ref:__분류__` 는 보관함 호출이다 - 같은 이름의 와일드카드 파일이 있어도 펼치지 않는다(2026-11-25)
+        if tag.lstrip()[:4].lower() == 'ref:':
+            return [tag]
 
         # $ 로 시작하는 인스턴트 와일드카드 처리 (재귀 호출에서도)
         if tag.startswith('$'):
@@ -348,7 +410,9 @@ class WildcardProcessor:
         # frozen-character reassembly (character_settings) publishes this map.
         if location == 'character' and ctx is not None:
             slot = str(getattr(context, '_wc_slot', None) or '').strip()
-            char_overrides = getattr(ctx, 'wildcard_override_character', None)
+            char_overrides = _REQUEST_CHARACTER_OVERRIDES.get()
+            if char_overrides is None:
+                char_overrides = getattr(ctx, 'wildcard_override_character', None)
             if slot and isinstance(char_overrides, dict):
                 slot_map = char_overrides.get(slot)
                 if isinstance(slot_map, dict) and actual_wildcard_key in slot_map:
@@ -401,6 +465,14 @@ class WildcardProcessor:
 
         # entries: [(weight, text), ...] 형식
         entries = self.wildcard_manager.wildcard_dict_tree.get(actual_wildcard_key)
+        is_session = False
+        session_picks = None
+        if not entries:
+            # 목록을 먼저 잡는다 - 그사이 슬롯이 사라져 비우거나 새 세션으로 바뀌면 떨어진 옛 목록에 적힌다(Codex 리뷰).
+            session_picks = getattr(self.wildcard_manager, 'session_picks', None)
+            session = getattr(self.wildcard_manager, 'session_wildcards', None) or {}
+            entries = session.get(actual_wildcard_key)
+            is_session = bool(entries)
         if not entries:
             print(f"경고: 와일드카드 '{actual_wildcard_key}'의 내용이 비어있습니다.")
             return None
@@ -466,6 +538,14 @@ class WildcardProcessor:
             weights = [w for w, _ in entries]
             chosen_line = random.choices([t for _, t in entries], weights=weights, k=1)[0]
 
+        if is_session:
+            # 세션 와일드카드의 뽑힘은 생성 기록(wildcard_history · rolls - 결과 · 히스토리로 간다)에 남기지 않는다
+            # (사용자 지시 2026-10-19: 일회성 캐릭터 · 휘발성 와일드카드의 기록이 남지 않게). 세션 목록에만 둔다.
+            if (isinstance(session_picks, list)
+                    and not any(manager is self.wildcard_manager for manager in _SUPPRESSED_SESSION_PICKS.get())):
+                session_picks.append(chosen_line)
+                del session_picks[:-500]
+            return chosen_line
         context.wildcard_history.setdefault(actual_wildcard_key, []).append(chosen_line)
         self._record_roll(context, actual_wildcard_key, chosen_line)
         return chosen_line

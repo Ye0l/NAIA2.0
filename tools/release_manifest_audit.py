@@ -112,10 +112,16 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     # mirror, so they ship with the payload instead of via a runtime download.
     "data/KR_tags.parquet",
     "data/e621_KR_tags.parquet",
+    "data/e621_KR_wiki_bodies.parquet",
+    "data/e621_count_profile.parquet",
+    # 이벤트 맵 소분류 표(876KB). 색인(.naiamap)은 런타임 다운로드지만 이 표는 번들이다.
+    "data/event_map_subcategories.json",
     "data/tag_index/*",
     "data/copyright_groups.json",
     "data/character_analysis.json",
     "data/e621_data",
+    "data/e621_research_annotations.json",
+    "data/e621_relations.pack",
     # Search date-cutoff slider bucket→date map (data/tag_bucket_dates.json). Small
     # static index loaded by core/tag_bucket_dates.load_bucket_dates; without it the
     # slider has no buckets and stays at the placeholder.
@@ -136,7 +142,26 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     "data/interactive_thumbnails.json",
     "data/tag_cooccurrence.json",
     "data/character_presets.json",
+    "data/outfit_presets.json",
+    "data/event_presets.json",
+    "data/expression_presets.json",
+    "data/scene_presets.json",
+    "data/outfit_states.json",
+    "data/outfit_tag_index.json",
+    "data/preset_browse_taxonomy.json",
+    "data/preset_cooccur.json",
+    "data/preset_outfit_concepts.json",
     "data/character_preview_thumbs.json",
+    # 캐릭터가 코퍼스에 처음 나타난 달(검색 탭 [최신] 토글). 도감에는 날짜가 없어
+    # 태그 코퍼스에서 미리 뽑아 둔 요약이다 — 코퍼스 자체(1.4GB)는 런타임 다운로드고
+    # 이 408KB 만 실린다. 안 실으면 토글이 **조용히 0건**이 된다.
+    "data/character_debut.json",
+    "data/character_group_ko.json",
+    "data/character_group_membership.json",
+    # 메인 프롬프트 추천 카드의 유형별 줄(2026-09-26). Codex 관계 지도(개발 머신에만 있다)에서
+    # tools/build_tag_relation_pack.py 가 구운 2MB 요약만 싣는다. 안 실으면 추천 줄이 **조용히**
+    # 사라지고 카드는 옛 related 줄로 돌아간다.
+    "data/tag_relation_pack.json",
     # v2.0.34 검토: Interactive 확장이 런타임에 읽는 정적 표 5개(합 3.8MB).
     # include 패턴에는 이미 있었는데 이 예외 목록에서 빠져 게이트가 막았다.
     # 공개 미러에 올린 것이 아니라 페이로드로 실어야 한다 — 안 실으면 배포판에서
@@ -151,15 +176,23 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     "data/interactive_clothing_harmony.json",
     "data/interactive_tag_harmony.json",
     "data/interactive_preset_facts.json",
+    # Assets 신 사양(V5) 캐릭터 제작의 부품 카탈로그(tools/build_character_parts.py 가 굽는다).
+    # 없으면 신 사양 화면이 "부품 목록을 불러오지 못했습니다" 로 멈춘다(`GET /api/character-parts` 404).
+    "data/character_parts.json",
     # NOTE: Sequence dataset (data/sequence_preset/events_v1.parquet) is NOT shipped —
     # it is downloaded on demand from HuggingFace (core/sequence_download_service.py),
     # mirroring Event Preset. So it is intentionally absent from this allowlist.
     "*/data/KR_tags.parquet",
     "*/data/e621_KR_tags.parquet",
+    "*/data/e621_KR_wiki_bodies.parquet",
+    "*/data/e621_count_profile.parquet",
+    "*/data/event_map_subcategories.json",
     "*/data/tag_index/*",
     "*/data/copyright_groups.json",
     "*/data/character_analysis.json",
     "*/data/e621_data",
+    "*/data/e621_research_annotations.json",
+    "*/data/e621_relations.pack",
     "*/data/tag_bucket_dates.json",
     "*/data/e621_boost_static.py",
     "*/data/danbooru_tag_counts_by_rating.json",
@@ -167,7 +200,20 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     "*/data/interactive_thumbnails.json",
     "*/data/tag_cooccurrence.json",
     "*/data/character_presets.json",
+    "*/data/outfit_presets.json",
+    "*/data/event_presets.json",
+    "*/data/expression_presets.json",
+    "*/data/scene_presets.json",
+    "*/data/outfit_states.json",
+    "*/data/outfit_tag_index.json",
+    "*/data/preset_browse_taxonomy.json",
+    "*/data/preset_cooccur.json",
+    "*/data/preset_outfit_concepts.json",
     "*/data/character_preview_thumbs.json",
+    "*/data/character_debut.json",
+    "*/data/character_group_ko.json",
+    "*/data/character_group_membership.json",
+    "*/data/tag_relation_pack.json",
     # v2.0.34 Interactive 확장분(위 bare 패턴과 짝) — 스테이징 경로는
     # `resources/naia-backend/data/...` 라 `*/data/...` 형태가 따로 필요하다.
     "*/data/interactive_axis_tags.json",
@@ -175,6 +221,7 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     "*/data/interactive_clothing_harmony.json",
     "*/data/interactive_tag_harmony.json",
     "*/data/interactive_preset_facts.json",
+    "*/data/character_parts.json",
     # 캐릭터 생성 벤치 랜덤 슬롯 풀(2.0.33) - 없으면 클린 설치에서 랜덤생성이
     # 404로 죽는다. SOURCE_BOOTSTRAP_PATHS/release_include_exclude_draft/
     # runtime_asset_classification과 함께 4곳 등록 세트.
@@ -182,6 +229,21 @@ ALLOWED_BOOTSTRAP_DATA_GLOBS = (
     "data/random_outfits.txt",
     "*/data/random_character.txt",
     "*/data/random_outfits.txt",
+    # 작가 x 태그 친화도 팩(tools/build_artist_affinity_pack.py 산출물, 69.9MB).
+    # copyright/character 축의 역색인 + 행->작가 + 행->등급. 없으면 "이 태그를 자주
+    # 그리는 작가" 가 전수 주사(태그당 23초)로 내려간다 - 조용히 느려질 뿐 안 죽는다.
+    # general 축은 여기 없다(이미 event_map .naiamap 이 갖고 있다).
+    "data/artist_tag_affinity.naiapack",
+    "*/data/artist_tag_affinity.naiapack",
+    # general 축 집계표(tools/build_artist_general_aggregate.py 산출물, 약 12MB).
+    # 역색인 대신 (작가, 횟수) 쌍만 담는다 - postings 로 담으면 +256MB.
+    # 없으면 검색의 [태그] 갈래만 잠긴다(고장이 아니다).
+    "data/artist_tag_general.naiapack",
+    "*/data/artist_tag_general.naiapack",
+    # Assist v2 한국어 규칙표(관용구·동사·사람 명사, 수 KB). 없으면 한국어 층이 규칙을 못 읽어
+    # 비유(개같이 -> dog)·관용구(all fours)·인원 세기가 꺼진다 — 모델만으로 돈다.
+    "data/assist/*",
+    "*/data/assist/*",
 )
 FORBIDDEN_PACKAGE_NAMES = (
     "PyQt6",

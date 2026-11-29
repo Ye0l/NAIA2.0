@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from app.backend.server.anlas_poller import broadcast_anlas_if_vibe_encoded
 from app.backend.server.websocket_broadcast import broadcast_json as _broadcast_json
 from core.headless_generation_service import HeadlessGenerationService
-from core.headless_random_prompt_service import HeadlessRandomPromptService
+from core.headless_random_prompt_service import HeadlessRandomPromptResult, HeadlessRandomPromptService
 from core.resolution_utils import (
     anima_resolution_preset_candidates,
     nearest_anima_preset_resolution,
@@ -216,171 +216,24 @@ def invalidate_auto_gen_prefetch(context: WebSessionContext) -> None:
     context._auto_gen_prefetch = None
 
 
-def _inject_boost_at_main(prompt: str, addition: str) -> str:
-    """boost 추가분을 메인 섹션 끝(=postfix 앞)에 끼워 넣는다 — e621 Auto-Boost와 같은 위치.
-    final_prompt는 `prefix \\n\\n main \\n\\n postfix` 구조라 마지막 "\\n\\n"(main/postfix
-    경계) 앞에 삽입한다. 경계가 없으면(단일 섹션) 끝에 덧붙인다(폴백)."""
-    addition = str(addition or "").strip().strip(",").strip()
-    if not addition:
-        return prompt
-    idx = prompt.rfind("\n\n")
-    if idx == -1:
-        return prompt.rstrip(" ,") + ", " + addition
-    head, tail = prompt[:idx], prompt[idx:]
-    return head.rstrip(" ,") + ", " + addition + tail
-
-
-def _e621_meta_tags(ctx: Any) -> list:
-    """context.metadata['e621_boost_tags']에서 태그명만 추출. 실제 shape은 dict 리스트
-    ({'tag': ...}); 문자열 리스트도 방어적으로 허용(Codex Must-fix 2)."""
-    meta = getattr(ctx, "metadata", None) or {}
-    out = []
-    for it in (meta.get("e621_boost_tags") or []):
-        if isinstance(it, dict):
-            t = it.get("tag")
-        else:
-            t = it
-        if t:
-            out.append(str(t))
-    return out
-
-
-def _build_boost_input(result: Any, settings: dict) -> "str | None":
-    """[기능3] Ollama 입력 구성. base = 원시 장면 태그(source_row['general']) — 인물수/주체
-    (1girl 등; 포매터가 main_tags→prefix_tags로 옮겨 main만으론 사라짐, Codex Must-fix 1)를
-    포함하고 e621 boost 미포함(파이프라인이 main_tags에 append하기 전). 기본(모두 OFF)=장면만.
-    선택 시 prefix/postfix는 **와일드카드 출력만**(고정 아티스트/퀄리티 태그 제외 — 사용자
-    요청), e621은 metadata(dict→tag)를 가중치 제거 후 추가."""
-    from core.scene_boost import strip_weight_syntax
-
-    ctx = getattr(result, "context", None)
-    if ctx is None:
-        return None
-    meta = getattr(ctx, "metadata", None) or {}
-
-    # 후처리(remove_color/object/features 등) + 와일드카드 전개를 반영한 main 스냅샷을 우선
-    # 근거로 쓴다. raw source_row['general']은 전처리 *전*이라, 사용자가 remove_color 등으로
-    # 제거한 색/객체/특징을 부스트가 prose로 되살려 그 설정을 무력화했다(_step_3 캡처본 사용).
-    # 스냅샷 없으면 후처리 main_tags, 그것도 없으면 raw general 폴백.
-    base = ""
-    boost_main = meta.get("boost_main_tags")
-    if isinstance(boost_main, list) and any(str(t).strip() for t in boost_main):
-        base = ", ".join(str(t) for t in boost_main)
-    if not base.strip():
-        base = ", ".join(str(t) for t in (getattr(ctx, "main_tags", None) or []))
-    if not base.strip():
-        src = getattr(ctx, "source_row", None)
-        if src is not None:
-            try:
-                base = str(src.get("general") or "")
-            except Exception:
-                base = ""
-
-    parts = [strip_weight_syntax(base)]
-    if settings.get("include_prefix"):
-        # 고정 태그(아티스트/퀄리티)는 제외하고 prefix의 와일드카드 출력만(_step_3에서 캡처).
-        pre_wc = meta.get("prefix_wildcard_tags") or []
-        parts.append(strip_weight_syntax(", ".join(str(t) for t in pre_wc)))
-    if settings.get("include_postfix"):
-        post_wc = meta.get("postfix_wildcard_tags") or []
-        parts.append(strip_weight_syntax(", ".join(str(t) for t in post_wc)))
-    if settings.get("include_e621"):
-        e_tags = _e621_meta_tags(ctx)
-        if e_tags:
-            parts.append(strip_weight_syntax(", ".join(e_tags)))
-    # NAI v4/v4.5 캐릭터 프롬프트(이번 run의 전개본)도 접지에 포함 — 부스트가 캐릭터 의상/행위/
-    # 소품을 참조할 수 있고, 환각 가드가 캐릭터 태그를 미입력으로 오판해 드롭하지 않는다.
-    # (Phase3 freeze가 random-time 롤을 생성까지 고정하므로 부스트 접지 = 실제 생성 캐릭터.)
-    char_prompts = (getattr(ctx, "settings", None) or {}).get("characters") or []
-    for cp in char_prompts:
-        cs = strip_weight_syntax(str(cp or ""))
-        if cs:
-            parts.append(cs)
-    inp = ", ".join(p for p in parts if p)
-    return inp or None
-
-
-def _compose_addition(add: dict, settings: dict, context: WebSessionContext) -> str:
-    """삽입 문자열 조립: 구도태그(무가중) + 자연어([기능1] nl_weight 래핑). 메인 섹션에 삽입.
-
-    WEBUI/ComfyUI에서는 ``()`` 가 가중치 문법이므로, LLM 자연어 묘사에 들어 있는
-    **리터럴 괄호**를 ``\\(`` ``\\)`` 로 이스케이프한다. Auto Boost는 파이프라인 *이후*에
-    삽입돼 ``prompt_processor._escape_main_tags_parens`` 를 우회하므로, 여기서 직접
-    처리하지 않으면 'soft glow (warm tone)' 같은 구절의 괄호가 A1111/ComfyUI 가중치
-    파서에 오인식돼 강조가 깨진다(nl_weight>1로 ``(...:w)`` 래핑 시엔 중첩까지 발생).
-    NAI는 파이프라인과 동일하게 이스케이프하지 않는다(가중치 wrap 괄호는 보존)."""
-    from core.scene_boost import format_nl_weight
-
-    is_nai = str(getattr(context, "current_api_mode", "") or "").upper() == "NAI"
-    comp_parts = [str(c) for c in (add.get("composition_tags") or []) if str(c).strip()]
-    desc_parts = [str(d) for d in (add.get("descriptions") or []) if str(d).strip()]
-    if not is_nai:
-        from core.prompt_processor import _escape_parens_in_content
-
-        comp_parts = [_escape_parens_in_content(c) for c in comp_parts]
-        desc_parts = [_escape_parens_in_content(d) for d in desc_parts]
-    comp_str = ", ".join(comp_parts)
-    desc_str = ", ".join(desc_parts)
-    if desc_str:
-        desc_str = format_nl_weight(desc_str, settings.get("nl_weight", 1.0), is_nai)
-    return ", ".join(p for p in [comp_str, desc_str] if p)
-
-
 async def apply_ollama_auto_boost(context: WebSessionContext, result: Any) -> bool:
-    """Ollama Auto Boost — random 결과 프롬프트를 Scene Boost로 강화(스레드, best-effort).
+    """Auto Boost — random 결과 프롬프트를 앱 내장 모델(Boost v2)로 강화(best-effort). 이름은 옛 토글 이름을 따른다
+    (Ollama 경로는 2026-09-26 회수).
 
-    토글 OFF/Ollama 미준비/빈 프롬프트면 no-op. 성공 시 result.prompt·context.prompt_text·
-    result.context(final_prompt+metadata)를 부스트본으로 갱신하고 True를 반환한다. 어떤
-    실패에서도 raise하지 않으며 원문을 유지한다(생성 루프 불변). Auto Gen(파트4)에서도 재사용.
+    토글 OFF/빈 프롬프트면 no-op. 성공 시 result.prompt·context.prompt_text·ctx.final_prompt 를 부스트본으로
+    갱신하고 True. 어떤 실패에서도 raise 하지 않으며 원문을 유지한다(생성 루프 불변). Auto Gen 에서도 재사용.
     """
+    from core.event_map.draft import active
+    if active(context):
+        return False
     try:
         if not getattr(result, "success", False) or not getattr(context, "ollama_auto_boost", False):
             return False
-        prompt = str(getattr(result, "prompt", "") or "")
-        if not prompt.strip():
+        if not str(getattr(result, "prompt", "") or "").strip():
             return False
-        from app.backend.server.ollama_routes import ollama_boost_settings, scene_boost_prompt
+        from app.backend.server.boost_v2_service import apply_boost_v2, boost_v2_settings
 
-        settings = ollama_boost_settings(context)
-        # [기능3] Ollama 입력 = 메인 장면 태그 + 선택된 prefix/postfix/e621(가중치 제거). 폴백=전체.
-        boost_input = _build_boost_input(result, settings) or prompt
-        # 설정을 이 호출에 freeze해 입력 구성과 boost stage 옵션이 서로 갈라지지 않게 한다.
-        boosted = await asyncio.to_thread(
-            scene_boost_prompt,
-            context,
-            boost_input,
-            level=settings.get("effort"),
-            allow_scent_style=settings.get("allow_scent_style"),
-            allow_material_style=settings.get("allow_material_style"),
-            allow_light_style=settings.get("allow_light_style"),
-            emphasize_framing=settings.get("emphasize_framing"),
-        )
-        if not isinstance(boosted, dict) or not boosted.get("ok"):
-            return False
-        # 구도태그(무가중) + 자연어([기능1] nl_weight 래핑)를 메인 섹션 끝(e621 위치)에 삽입.
-        add = boosted.get("additions") or {}
-        addition = _compose_addition(add, settings, context)
-        if not addition:
-            return False
-        new_prompt = _inject_boost_at_main(prompt, addition)
-        if new_prompt == prompt:
-            return False
-        result.prompt = new_prompt
-        context.prompt_text = new_prompt
-        ctx = getattr(result, "context", None)
-        if ctx is not None:
-            try:
-                ctx.final_prompt = new_prompt
-                if isinstance(getattr(ctx, "metadata", None), dict):
-                    ctx.metadata["ollama_auto_boost"] = {
-                        "rating": boosted.get("rating"),
-                        "level": boosted.get("level"),
-                        "additions": add,
-                        "settings": settings,
-                    }
-            except Exception:
-                pass
-        return True
+        return await apply_boost_v2(context, result, boost_v2_settings(context))
     except Exception:
         return False
 
@@ -402,6 +255,19 @@ def _random_pool_has_hidden_rows(context: WebSessionContext) -> bool:
 
 
 def _restore_tag_filter_snapshot(context: WebSessionContext) -> dict[str, Any] | None:
+    from app.backend.server.search_runtime import search_pool_state_guard
+    from core.event_compress import enabled, ensure_event_compress
+
+    with search_pool_state_guard(context):
+        state = _restore_tag_filter_snapshot_locked(context)
+    if state is not None and enabled(context):
+        # Already called off the event loop. Finish before the recovery draw.
+        ensure_event_compress(context).refresh()
+        state = context.search_state_payload()
+    return state
+
+
+def _restore_tag_filter_snapshot_locked(context: WebSessionContext) -> dict[str, Any] | None:
     """소모돼 빈 풀을 **검색이 적용된 순간의 스냅샷으로 되돌린다**.
 
     사용자 지정 2026-08-31. 예전에는 등급을 전체로 열고 태그 필터를 해제했는데,
@@ -418,6 +284,8 @@ def _restore_tag_filter_snapshot(context: WebSessionContext) -> dict[str, Any] |
     context.active_tag_filter_ids = set(ids)
     context.active_tag_filter = {
         "tags": list(snapshot.get("tags") or []),
+        # 분기도 되살린다 - 빠지면 되채운 뒤의 이어 하기 명함이 분기 없는 조건이 되어 다음 시작과 안 맞는다(Codex).
+        "branches": [list(b) for b in (snapshot.get("branches") or [])],
         "ids": set(ids),
         "count": int(snapshot.get("count") or len(ids)),
         "request_id": str(snapshot.get("request_id") or ""),
@@ -429,7 +297,10 @@ def _restore_tag_filter_snapshot(context: WebSessionContext) -> dict[str, Any] |
     # 경로에 따라 다른 모양을 받는다.
     from app.backend.server.search_runtime import apply_search_runtime_filters
 
-    return apply_search_runtime_filters(context)
+    state = apply_search_runtime_filters(context)
+    from core.event_compress import request_event_compress
+    request_event_compress(context)
+    return state
 
 
 def _reset_random_pool_to_gsqe(context: WebSessionContext) -> dict[str, Any]:
@@ -465,6 +336,10 @@ async def recover_exhausted_random_pool(
       ① 검색이 적용된 순간의 **스냅샷 복원** - 등급도 칩도 건드리지 않는다.
       ② 스냅샷이 없을 때만 예전 경로(등급을 전체로 열고 필터 할당 해제).
     """
+    if getattr(result, "error", "") == "cancelled":
+        return result
+    if getattr(result, "event_map_revision", None) is not None:
+        return result
     if result.success or bool((overrides or {}).get("wildcard_standalone")):
         return result
     pool_already_full = set(active_ratings) == {"g", "s", "q", "e"} and not (
@@ -503,30 +378,61 @@ async def recover_exhausted_random_pool(
     )
 
 async def handle_random_command(
-    ws: WebSocket,
+    ws: WebSocket | None,
     context: WebSessionContext,
     clients: set[WebSocket],
     command: dict[str, Any] | None = None,
     *,
     start_generation_runner: GenerationRunnerStarter,
-) -> None:
+    enqueue: bool = True,
+) -> HeadlessRandomPromptResult:
+    # 수동 Random 이 도는 동안 Auto Gen continuation 은 새로 뽑지 않고 양보한다(generation_runner) —
+    # 둘이 같은 풀·같은 llama 슬롯을 두고 겹치면 "화면은 B, 생성은 A" 같은 꼬임이 난다.
     command = command if isinstance(command, dict) else {}
+    context.manual_random_inflight = str(command.get("random_request_id") or command.get("requestId") or "manual")
+    try:
+        return await _handle_random_command(
+            ws, context, clients, command, start_generation_runner=start_generation_runner, enqueue=enqueue,
+        )
+    finally:
+        context.manual_random_inflight = ""
+
+
+async def _handle_random_command(
+    ws: WebSocket | None,
+    context: WebSessionContext,
+    clients: set[WebSocket],
+    command: dict[str, Any],
+    *,
+    start_generation_runner: GenerationRunnerStarter,
+    enqueue: bool = True,
+) -> HeadlessRandomPromptResult:
     overrides = command.get("overrides") if isinstance(command.get("overrides"), dict) else None
     request_id = str(command.get("random_request_id") or command.get("requestId") or "")
     active_ratings = _active_ratings_from_command(command) or context.get_active_ratings()
+    # Auto Gen 이 미리 만들어 둔 다음 컷(Boost v2, 조건부까지 반영·부스트 완료)이 있으면 그것을 곧바로
+    # 보여 준다 — 사용자에겐 아직 못 본 새 랜덤이고, 기다림이 거의 0이다. 없으면 기존 경로.
+    from app.backend.server.generation_runner import take_prefetched_cut_for_manual_random
+
+    prefetched = await take_prefetched_cut_for_manual_random(context, active_ratings, request_id, overrides)
     # 수동 random은 풀을 advance하므로 Auto Gen 프리페치 예약행을 무효화(폐기).
     invalidate_auto_gen_prefetch(context)
     # 영속된 활성 태그필터가 아직 in-memory 로 재조립되지 않았으면(재시작/가져오기 직후) 백엔드가
     # 직접 재구성한다. 안 하면 필터가 무시된 전체 풀에서 뽑혀(result.success=True) 아래 failsafe 도
     # 안 걸리고, 표시 카운트(필터 기준)와 실제 풀(전체)이 어긋난다(사용자 리포트). no-op if already assigned.
     from app.backend.server.search_runtime import reconstruct_active_tag_filter
-    await asyncio.to_thread(reconstruct_active_tag_filter, context)
-    result = await asyncio.to_thread(
-        random_service(context).generate,
-        active_ratings=active_ratings,
-        overrides=overrides,
-        random_request_id=request_id,
-    )
+    from core.event_map.random_link import link_state
+    if prefetched is not None:
+        result = prefetched
+    else:
+        if not link_state(context)["enabled"]:
+            await asyncio.to_thread(reconstruct_active_tag_filter, context)
+        result = await asyncio.to_thread(
+            random_service(context).generate,
+            active_ratings=active_ratings,
+            overrides=overrides,
+            random_request_id=request_id,
+        )
     # Fail-safe: 풀이 비어 보이지만(등급/Quick Filter 과제한) 실제 행이 남아 있으면 gsqe 로 강제
     # 초기화하고 1회 재시도 — 사용자가 '처리할 프롬프트가 더 이상 없습니다'로 막히지 않게 자동
     # 회복한다. (등급 desync = 검색이 풀을 gsqe 로 열어도 프론트가 gsq 로 되돌려 explicit 결과를
@@ -539,9 +445,15 @@ async def handle_random_command(
         request_id=request_id,
     )
     # 수동 1회 random: 그 시점에 동기 부스트(프런트가 Random 버튼을 응답까지 disable).
-    # Auto Gen 오버랩(파트4)은 별도 — 여기는 단발 경로.
-    await apply_ollama_auto_boost(context, result)
+    # 미리 만든 컷은 이미 부스트돼 있다.
+    if prefetched is None:
+        await apply_ollama_auto_boost(context, result)
     await persist_prompt_engineering_settings(context)
+    from core.event_map.random_link import reject_stale_result
+    reject_stale_result(context, result)
+    if not result.success and getattr(result, "event_map_revision", None) is not None:
+        context.set_option("auto_generate", False)
+        await _broadcast_json(clients, {"type": "options", **context.get_options()})
     # prompt_generated 는 유니캐스트가 아니라 브로드캐스트한다 — 요청 소켓이 half-open/끊긴 직후라도
     # (재연결한 새 소켓 포함) 모든 클라이언트가 좌측 패널에 적용 프롬프트를 받게 한다(RC-1: 적용은
     # 됐는데 좌측 창에 안 뜨던 버그). source 는 "random" 유지 — 프런트는 패널 갱신은 무조건 수용하고
@@ -556,7 +468,18 @@ async def handle_random_command(
         overrides=overrides,
         request_id=request_id,
         queue_source="Random",
-    )
+        allow_once=True,
+    ) if enqueue else None
+    # 이 Random 이 끝날 때 Auto Gen 이 꺼져 있어 큐에 안 넣었으면 기억해 둔다 — Boost 를 기다리는 동안
+    # 사용자가 켠 Auto Gen 은 WS 가 이 명령 뒤에야 읽으므로, 그 set_option 이 이 결과로 첫 장을 낸다.
+    if enqueue:
+        context._last_random_dispatch = {
+            "request_id": request_id,
+            "result": result,
+            "command": command,
+            "overrides": overrides,
+            "enqueued": dispatch is not None,
+        }
     if dispatch is not None:
         await _send_json(ws, dispatch.websocket_payload())
         if not dispatch.ok:
@@ -589,6 +512,7 @@ async def handle_random_command(
     # Use Vibe 인코딩(2 Anlas)이 이 랜덤(스텝 전진)에서 일어났다면 잔액 차감을 pill에
     # 즉시 반영한다(generate 실패여도 인코딩은 일어났을 수 있어 무조건 검사 — no-op 안전).
     await broadcast_anlas_if_vibe_encoded(context, clients)
+    return result
 
 
 async def handle_bootstrap_random_command(
@@ -669,7 +593,7 @@ async def run_random_fallback_for_empty_prompt(
             overrides=None,
             random_request_id="",
         )
-        # 단발 random과 동일하게 그 시점 동기 부스트 적용(Ollama Auto Boost ON일 때).
+        # 단발 random과 동일하게 그 시점 동기 부스트 적용(Auto Boost ON일 때).
         await apply_ollama_auto_boost(context, result)
         await persist_prompt_engineering_settings(context)
         if getattr(result, "success", False):
@@ -849,14 +773,21 @@ async def enqueue_prompt_from_module(
     prompt: str,
     source: str,
     start_generation_runner: GenerationRunnerStarter,
+    e621_use_main_pipeline: bool | None = None,
+    negative_append: str = "",
 ) -> None:
     clean_prompt = str(prompt or "").strip()
     if not clean_prompt:
         return
+    # negative_append = 이 생성에만 네거티브 뒤에 덧붙일 글(E621 테스트 생성의 [퍼리 싫어]). 메인 네거티브는 그대로 둔다.
+    negative = str(context.negative_prompt_text or "")
+    extra = str(negative_append or "").strip()
+    if extra:
+        negative = f"{negative.rstrip().rstrip(',')}, {extra}" if negative.strip() else extra
     command = {
         "type": "generate",
         "prompt": clean_prompt,
-        "negative_prompt": context.negative_prompt_text,
+        "negative_prompt": negative if extra else context.negative_prompt_text,
         "overrides": {
             "input": clean_prompt,
             "_raw_input": clean_prompt,
@@ -864,6 +795,8 @@ async def enqueue_prompt_from_module(
             "_remote_queue_label": source,
         },
     }
+    if source == "E621" and e621_use_main_pipeline is not None:
+        command["overrides"]["_e621_use_main_pipeline"] = bool(e621_use_main_pipeline)
     result = await enqueue_generation_request(context, command)
     await _send_json(ws, result.websocket_payload())
     if not result.ok:
@@ -1004,6 +937,32 @@ def _should_auto_generate_after_random(
     return bool(context._coerce_bool(requested))
 
 
+def _should_generate_once_after_random(
+    context: WebSessionContext,
+    command: dict[str, Any],
+    overrides: dict[str, Any] | None,
+) -> bool:
+    """'랜덤을 누를 때 생성합니다'(세션 옵션 · 사용자 지시 2026-10-10) - 이 Random 뒤에 **한 장** 생성할 것인가.
+
+    Auto Gen 이 꺼져 있을 때만 뜻이 있다(켜져 있으면 `_should_auto_generate_after_random` 이 연속 생성을 건다).
+    **사람이 Prompt 탭에서 누른 Random**(단추 · Alt+Enter)에만 건다 - 화면이 `pressed` 를 실어 보낸다.
+    앱을 켤 때 도는 첫 Random(bootstrap_random) · 프리셋 / Sequence 탭의 Random 은 그 표가 없다.
+    이벤트 맵이 Random 을 쥐고 있을 때(연동)의 Random 단추도 표를 싣는다(사용자 지시 2026-10-11).
+    """
+    if command.get("pressed") is not True:
+        return False
+    if command.get("respect_naia_autogen", True) is False or command.get("force_naia_skip_generate") is True:
+        return False
+    request_overrides = overrides if isinstance(overrides, dict) else {}
+    if not request_overrides.get("_storyteller_page"):
+        try:
+            if context._storyteller_service().is_running():
+                return False
+        except Exception:
+            pass
+    return bool(context._coerce_bool(context.get_options().get("generate_on_random", False)))
+
+
 async def _maybe_enqueue_random_auto_generation(
     context: WebSessionContext,
     *,
@@ -1012,14 +971,32 @@ async def _maybe_enqueue_random_auto_generation(
     overrides: dict[str, Any] | None,
     request_id: str,
     queue_source: str,
+    allow_once: bool = False,
 ):
     if not result.success:
         return None
-    if not _should_auto_generate_after_random(context, command, overrides):
+    from core.event_map.random_link import result_is_current
+    if not result_is_current(context, result):
+        return None
+    continuous = _should_auto_generate_after_random(context, command, overrides)
+    if getattr(result, "event_map_revision", None) is not None:
+        # Live OFF must beat stale request options after sampling/boost awaits.
+        # ⚠️ 연속 생성만 끈다. 예전에는 여기서 돌려보내, 이벤트 맵이 Random 을 쥐고 있으면 '랜덤을 누를 때 생성합니다'
+        #    가 걸리지 않았다(사용자 지시 2026-10-11: "이벤트맵이 랜덤을 점유중일 때 옵션을 여기에도 전파합니다").
+        if not context._coerce_bool(context.get_options().get("auto_generate", False)):
+            continuous = False
+    # 한 장만: Auto Gen 은 꺼져 있고, 수동 Random 명령이다(`allow_once`). 일반 Random 이든 이벤트 맵 연동 Random 이든
+    # 같다 - 사람이 눌렀다는 표(`pressed`)와 세션 옵션이 정한다.
+    once = (not continuous and allow_once
+            and _should_generate_once_after_random(context, command, overrides))
+    if not continuous and not once:
         return None
 
     generation_overrides = dict(overrides) if isinstance(overrides, dict) else {}
-    generation_overrides["auto_generate"] = True
+    if getattr(result, "event_map_revision", None) is not None:
+        generation_overrides["wildcard_standalone"] = False
+    # 연속이면 Auto Gen 루프가 이어 받고, 한 장이면 여기서 끝난다(그 차이는 이 값 하나다).
+    generation_overrides["auto_generate"] = bool(continuous)
     generation_overrides["_remote_queue_source"] = queue_source
     generation_overrides["_remote_queue_label"] = queue_source
     # 첫 홉(수동 Random → Auto Gen 시작) 해상도 처리를 continuation 루프(generation_runner)와 일치시킨다:
@@ -1089,18 +1066,22 @@ def register_generation_rest_routes(
         # WS Random과 동일하게 영속 활성 태그필터를 백엔드가 재조립(재시작/가져오기 후 REST random 이
         # 필터를 무시하고 전체 풀에서 뽑는 것 방지 — Codex F3). no-op if already assigned.
         from app.backend.server.search_runtime import reconstruct_active_tag_filter
-        await asyncio.to_thread(reconstruct_active_tag_filter, context)
+        from core.event_map.random_link import link_state
+        if not link_state(context)["enabled"]:
+            await asyncio.to_thread(reconstruct_active_tag_filter, context)
         result = await asyncio.to_thread(
             random_service(context).generate,
             active_ratings=active_ratings,
             overrides=overrides,
             random_request_id=request_id,
         )
-        # WebSocket Random과 동일하게 Ollama Auto Boost 적용(토글 OFF면 no-op) — Codex round2 관찰.
+        # WebSocket Random과 동일하게 Auto Boost 적용(토글 OFF면 no-op) — Codex round2 관찰.
         await apply_ollama_auto_boost(context, result)
         await persist_prompt_engineering_settings(context)
         # Use Vibe 인코딩(2 Anlas) 발생 시 잔액 차감 즉시 반영(REST random 경로).
         await broadcast_anlas_if_vibe_encoded(context, clients)
+        from core.event_map.random_link import reject_stale_result
+        reject_stale_result(context, result)
         payload = result.websocket_payload()
         if not result.success:
             return JSONResponse(payload, status_code=400)

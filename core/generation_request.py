@@ -23,6 +23,36 @@ from core.nai_model_contract import NaiModelSpec
 from core.nai_vibe_limits import MAX_NAI_VIBE_REFERENCES
 
 
+def strip_session_pool_controls(params: dict) -> None:
+    """One-shot selection instructions must never survive into result/replay params."""
+    params.pop("_session_pool_character", None)
+    params.pop("_session_pool_characters", None)
+    params.pop("_temporary_character", None)
+    # 큐에 넣을 때 떠 둔 캐릭터 설정 사본(character_settings.QUEUED_CHARACTER_CAPTURE_KEY) - 그 장 한 번만 쓴다.
+    params.pop("_queued_character_capture", None)
+
+
+def restore_executed_character_params(params: dict) -> None:
+    """Bind a result's literal NAI characters without replaying its selection command.
+
+    Only for images made by a session-pool row action (`_session_pool_executed`). Ordinary
+    results keep late binding - their derived requests follow the current slots as before.
+    """
+    strip_session_pool_controls(params)
+    if not params.get("_session_pool_executed"):
+        return
+    if str(params.get("api_mode") or "").upper() != "NAI":
+        return
+    for source, target in (
+        ("_executed_characters", "characters"),
+        ("_executed_characters_uc", "uc"),
+        ("_executed_character_ids", "character_ids"),
+        ("_executed_character_positions", "character_positions"),
+    ):
+        if isinstance(params.get(source), list):
+            params[target] = list(params[source])
+
+
 # ============ NAI 데이터 클래스 ============
 
 @dataclass(frozen=True)
@@ -76,7 +106,7 @@ class NAICharacterData:
     Character Module 데이터 (NAID4 캐릭터 프롬프트)
 
     Attributes:
-        characters: 캐릭터별 프롬프트 리스트 (최대 5개)
+        characters: 캐릭터별 프롬프트 리스트 (최대 25개 - V5 에서 NAI 상한이 풀렸다)
         uc: 캐릭터별 Negative Prompt 리스트
         character_positions: 캐릭터별 위치 좌표 리스트
 
@@ -99,8 +129,15 @@ class NAICharacterData:
         if not self.characters:
             raise ValueError("characters list cannot be empty")
 
-        if len(self.characters) > 5:
-            raise ValueError(f"Maximum 5 characters allowed, got {len(self.characters)}")
+        # NAI V5 에서 캐릭터 개수 상한이 풀렸다(사용자 확인 2026-09-01). 25 는
+        # NAIA 가 두는 안전선일 뿐 NAI 의 값이 아니다.
+        #
+        # ⚠️ 이 검사는 **조용히 전부 지운다.**  가 던지면 호출부
+        #    (headless_generation_service._nai_extras)가  으로
+        #    삼켜  이 된다 - 하나가 드롭되는 것이 아니라
+        #    캐릭터가 통째로 빠진 채 생성된다(실측: 6개 -> ValueError -> None).
+        if len(self.characters) > 25:
+            raise ValueError(f"Maximum 25 characters allowed, got {len(self.characters)}")
 
         if len(self.uc) != len(self.characters):
             raise ValueError(

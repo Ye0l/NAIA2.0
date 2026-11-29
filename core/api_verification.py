@@ -246,6 +246,14 @@ def fetch_nai_anlas(token: str) -> Optional[int]:
         return None
 
 
+def _nai_purchased_percent(usage: dict) -> int:
+    """⚠️ 추가분 형식이 잘못돼도 기본 사용량까지 버리면 안 된다."""
+    try:
+        return int(usage.get("purchasedPercent", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def fetch_nai_subscription_summary(token: str) -> dict:
     """Anlas 와 V5 사용량 한도를 **한 번의 요청**으로 함께 가져온다.
 
@@ -254,10 +262,11 @@ def fetch_nai_subscription_summary(token: str) -> dict:
     나서(실측: 10초 타임아웃 만료) **둘 중 하나만 실패하는 일이 잦았다** —
     Anlas 는 떴는데 사용량 배지만 안 뜨는 식이다. 한 번만 부르면 그 비대칭이 없다.
 
-    반환: `{"anlas": int|None, "usage": dict|None}` (실패한 쪽은 None).
+    반환: `{"anlas": int|None, "usage": dict|None, "expires_at": int|None,
+           "subscription_active": bool|None}` (실패한 쪽 · 모르는 쪽은 None).
     타임아웃은 5초가 아니라 8초 — 5초는 이 엔드포인트에 빠듯하다(실측).
     """
-    out: dict = {"anlas": None, "usage": None}
+    out: dict = {"anlas": None, "usage": None, "expires_at": None, "subscription_active": None}
     token = (token or "").strip()
     if not token:
         return out
@@ -300,11 +309,25 @@ def fetch_nai_subscription_summary(token: str) -> dict:
         try:
             out["usage"] = {
                 "percent": int(usage.get("percent", 0) or 0),
+                "purchased_percent": _nai_purchased_percent(usage),
                 "is_negative": bool(usage.get("isNegative", False)),
                 "seconds_until_next_percent": int(usage.get("timeUntilNextPercent", 0) or 0),
             }
         except Exception:  # pragma: no cover
             out["usage"] = None
+
+    # 구독 갱신(재결제) 시각. unix epoch(초). 계정 패널이 "며칠 남았다" 로 보여 준다
+    # (사용자 요청 2026-09-03). 없거나 형식이 다르면 None - 화면은 그 칸을 비운다.
+    expires = data.get("expiresAt")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+        out["expires_at"] = int(expires)
+    # 구독이 **지금** 살아 있는가. 공식 명세(SubscriptionResponse.active): "Is subscription
+    # active as of the moment of the request". 계정 패널이 끝난 구독을 어두운 빨강으로 칠하고
+    # [연동 해제] 를 붙인다(사용자 요청 2026-09-27). ⚠️ bool 일 때만 싣는다 - 모르는 것을
+    # '끝났다' 로 읽으면 멀쩡한 계정을 내쫓게 된다.
+    active = data.get("active")
+    if isinstance(active, bool):
+        out["subscription_active"] = active
     return out
 
 
@@ -337,6 +360,7 @@ def fetch_nai_usage_limit(token: str) -> Optional[dict]:
             return None
         return {
             "percent": int(usage.get("percent", 0) or 0),
+            "purchased_percent": _nai_purchased_percent(usage),
             "is_negative": bool(usage.get("isNegative", False)),
             "seconds_until_next_percent": int(usage.get("timeUntilNextPercent", 0) or 0),
         }

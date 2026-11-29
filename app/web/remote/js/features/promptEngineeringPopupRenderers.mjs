@@ -3,6 +3,10 @@ export function createPromptEngineeringPopupRenderers({
   requestAnimationFrame,
   escHtml,
   createPromptPreset,
+  renamePromptPreset = () => false,
+  presetThumbnailAction = null,   // (kind, getBlob, target) - 지금 프리셋 썸네일 고치기(app.js presetThumbnailAction)
+  presetThumbnailTarget = () => null,  // 누른 순간의 {name, mode} - 파일 창이 열린 사이 프리셋이 바뀌어도 그 프리셋에 쓴다
+  applyPromptPreset,
   addRandomizedPreset,
   removeRandomizedPreset,
   switchRandomizedPreset,
@@ -13,6 +17,7 @@ export function createPromptEngineeringPopupRenderers({
   saveCategoryFilter,
   bindTagHoverInfo,
   panels,
+  renderBoostV2 = null,
 }) {
   const CATEGORY_EDITOR_INPUT_CLASS = 'mod-debug-cat-input';
   const CATEGORY_SEARCH_CLASS = 'mod-debug-cat-search';
@@ -29,6 +34,18 @@ export function createPromptEngineeringPopupRenderers({
   let editorState = null;
   let searchDebounceTimer = null;
   let savedFlashUntil = 0;   // "저장됨" 피드백이 재렌더에도 잠깐 유지되도록 하는 만료 타임스탬프
+  let presetBrowser = null;
+  // Manage Preset [썸네일 편집] 을 펼쳐 두었나(사용자 지시 2026-10-23 - 평소에는 접혀 있다). 서버 push 재렌더에도 유지.
+  let thumbEditOpen = false;
+  const thumbEditable = name => !!name && !String(name).startsWith('*');
+  const currentThumbUrl = m => String((m.preset_summaries || []).find(s => s && s.name === m.preset)?.thumbnail_url || '');
+  const thumbImHtml = url => (url ? `<img src="${escHtml(url)}" alt="">` : '<span>썸네일 없음</span>');
+  let presetDetailRequest = 0;
+  // 랜덤 칸(`*randomized` · `*randomized:이름`). 파일이 없는 합성 이름이라 프리셋 미리보기 목록에는 올리지 않는다.
+  const isRandomizedPreset = name => String(name || '').startsWith('*randomized');
+  // 랜덤 칸의 [Add Preset] 목록이 보여 주는 갈래. 칸을 옮기면 그 칸의 갈래로 다시 맞춘다.
+  let randomizedAddGroup = 'all';
+  let randomizedAddFor = null;
 
   function parseTagInput(value) {
     return String(value || '')
@@ -145,23 +162,6 @@ export function createPromptEngineeringPopupRenderers({
       ? categoryFilters[key].exclude : [];
     return buildExcludeMatcher(arr);
   }
-  const OLLAMA_BOOST_GUIDE =
-    '자연어 가중치 — 보강된 자연어 프롬프트에 부여할 가중치입니다. '
-    + 'NAI는 {v}::..:: , 로컬(WEBUI/COMFYUI)은 (..:v) 구문으로 적용됩니다.\\n\\n'
-    + 'Effort — 보강 자연어의 길이·창의성. 간결(concise) / 표준(standard) / 풍부(rich).\\n\\n'
-    + 'Style 확장 — 향·재질·광원 같은 감각적 보강을 태그에 직접 없어도 허용할지 선택합니다. '
-    + '미입력 대상 색상과 눈색은 항상 차단됩니다.\\n\\n'
-    + 'Input 구성 — Ollama에 보낼 입력에 PE Prefix / PE Postfix / e621 Auto-Boost 태그를 '
-    + '포함할지 선택합니다.\\n\\n'
-    + '⚠️ Prefix / Postfix는 **와일드카드 출력만** 반영됩니다. 고정 아티스트·퀄리티 태그'
-    + '(예: 1.2::artist:.. ::, masterpiece, best quality)는 모델이 다루기 어렵고 의도와 '
-    + '무관하므로 제외하고, __이름__ 와일드카드가 펼쳐진 결과만 입력에 넣습니다. '
-    + '(포함 태그의 가중치 구문은 자동 제거.)';
-  const OLLAMA_BOOST_EFFORTS = [
-    ['concise', '간결'],
-    ['standard', '표준'],
-    ['rich', '풍부'],
-  ];
   const RANDOMIZED_WC_GUIDE =
     '랜덤 프리셋(*randomized) 사용 시, 매 생성마다 뽑힌 프리셋의 선행 프롬프트(Prefix)에 '
     + '여기 입력을 함께 주입합니다.\\n\\n'
@@ -169,7 +169,7 @@ export function createPromptEngineeringPopupRenderers({
     + '매 생성 새로 추출됩니다. 둘을 섞어 써도 됩니다.\\n\\n'
     + '앞 = Prefix 앞(artist 류 권장), 뒤 = Prefix 뒤(character 류 권장). '
     + '(와일드카드는 구식 <...>가 아닌 __이름__ 형식)\\n\\n'
-    + '체크를 끄면 주입하지 않으며, *randomized 프리셋에서만 동작합니다.';
+    + '체크를 끄면 주입하지 않으며, 랜덤 프리셋에서만 동작합니다. 랜덤 프리셋마다 따로 둡니다.';
   let randomizedPreview = null;
   let randomizedPreviewHideTimer = null;
 
@@ -199,6 +199,22 @@ export function createPromptEngineeringPopupRenderers({
     ].join(' ');
   }
 
+  /** 프리셋의 모델 배지(`[NAI5.0F]`). Quick Preset 목록과 같은 옷(`.custom-select-model-tag`)을 입는다. */
+  function modelTagHtml(summary) {
+    if (!summary || !summary.model_label) return '';
+    return `<span class="custom-select-model-tag" data-family="${escHtml(summary.model_family || '')}"`
+      + ` data-variant="${escHtml(summary.model_variant || '')}">[${escHtml(summary.model_label)}]</span> `;
+  }
+
+  /** 커스텀 셀렉트가 배지와 갈래를 읽는 속성(Quick Preset 목록과 같은 이름). */
+  function modelOptionAttrs(summary) {
+    const group = ` data-model-group="${escHtml((summary && summary.model_group) || 'etc')}"`;
+    if (!summary || !summary.model_label) return group;
+    return `${group} data-model-label="${escHtml(summary.model_label)}"`
+      + ` data-model-family="${escHtml(summary.model_family || '')}"`
+      + ` data-model-variant="${escHtml(summary.model_variant || '')}"`;
+  }
+
   function cancelRandomizedPreviewHide() {
     if (randomizedPreviewHideTimer) {
       clearTimeout(randomizedPreviewHideTimer);
@@ -209,7 +225,8 @@ export function createPromptEngineeringPopupRenderers({
   function ensureRandomizedPreview() {
     if (randomizedPreview) return randomizedPreview;
     const preview = document.createElement('div');
-    preview.className = 'custom-select-preview custom-select-preview-prompt-preset pe-randomized-preview';
+    // 이 미리보기는 Manage(PE 보조 창, --z-drag-panel-side) 안의 단추에서만 뜬다 - 그 창 위 층으로(drag-panel-target).
+    preview.className = 'custom-select-preview custom-select-preview-prompt-preset pe-randomized-preview drag-panel-target';
     preview.hidden = true;
     preview.addEventListener('pointerenter', cancelRandomizedPreviewHide);
     preview.addEventListener('pointerleave', () => scheduleRandomizedPreviewHide());
@@ -325,8 +342,11 @@ export function createPromptEngineeringPopupRenderers({
     </label>
     <div class="mod-inline-row">
       <button class="mod-btn-secondary" onclick="createPromptPreset()">Save As</button>
+      <button class="mod-btn-secondary" onclick="createRandomizedSlot()">랜덤 프리셋으로 적용</button>
       <button class="mod-btn-secondary" onclick="closePePresetAddPanel()">Close</button>
     </div>
+    <p class="pe-preset-hint">[랜덤 프리셋으로 적용] = 이 이름의 랜덤 프리셋(<code>*randomized:이름</code>)을 만듭니다. Random 때마다 풀에서
+      프리셋을 뽑아 쓰고, 지금의 모델 · 생성 설정 · 네거티브를 기억합니다. 풀은 만든 뒤 [Manage] 에서 채웁니다.</p>
   `;
     const input = document.getElementById('modPresetNewName');
     if (input) {
@@ -340,27 +360,251 @@ export function createPromptEngineeringPopupRenderers({
     }
   }
 
+  /** [썸네일 편집] 칸을 지금 상태(프리셋 · 썸네일 · 펼침)에 맞춘다 - 첫 그리기와 서버 push 의 빠른 길이 함께 쓴다. */
+  function syncThumbEdit(body, m) {
+    const toggle = body.querySelector('[data-thumb-toggle]');
+    const row = body.querySelector('[data-thumb-edit]');
+    if (!toggle || !row) return;
+    const editable = thumbEditable(m.preset) && typeof presetThumbnailAction === 'function';
+    toggle.disabled = !editable;
+    toggle.title = editable ? '' : '랜덤 칸 · 스냅샷에는 썸네일을 둘 수 없습니다';
+    const open = thumbEditOpen && editable;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.classList.toggle('is-on', open);
+    row.hidden = !open;
+    const html = thumbImHtml(currentThumbUrl(m));
+    const im = row.querySelector('[data-thumb-im]');
+    if (im && im._html !== html) { im._html = html; im.innerHTML = html; }
+  }
+
+  function bindThumbEdit(body) {
+    const row = body.querySelector('[data-thumb-edit]');
+    const file = row?.querySelector('[data-thumb-file]');
+    let pickTarget = null;           // [썸네일 업로드] 를 누른 순간의 프리셋(Codex 리뷰 2026-10-23)
+    body.querySelector('[data-thumb-toggle]')?.addEventListener('click', () => {
+      thumbEditOpen = !thumbEditOpen;
+      const m = presetManageState;
+      if (m) syncThumbEdit(body, m);
+    });
+    file?.addEventListener('change', () => {
+      const picked = file.files?.[0];
+      file.value = '';
+      if (picked && pickTarget) presetThumbnailAction?.('image', async () => picked, pickTarget);
+      pickTarget = null;
+    });
+    row?.addEventListener('click', event => {
+      const button = event.target.closest('[data-thumb-act]');
+      if (!button || typeof presetThumbnailAction !== 'function') return;
+      const kind = button.dataset.thumbAct;
+      const target = presetThumbnailTarget();
+      if (kind === 'upload') { pickTarget = target; file?.click(); }
+      else presetThumbnailAction(kind, null, target);
+    });
+  }
+
+  let presetManageState = null;
   function renderPresetManage(m) {
+    presetManageState = m;
     const body = getBody(panels.presetManage);
     if (!body) return;
     const title = panels.presetManage?.querySelector('.module-popup-title');
-    if (title) title.textContent = m.preset === '*randomized' ? 'Manage Randomized' : 'Manage Preset';
+    if (title) title.textContent = isRandomizedPreset(m.preset) ? 'Manage Randomized' : 'Manage Preset';
 
-    if (m.preset === '*randomized') {
+    if (isRandomizedPreset(m.preset)) {
+      presetDetailRequest += 1;
+      presetBrowser = null;
       renderRandomizedManage(body, m);
       return;
     }
 
     const canSaveCurrent = !!m.preset_can_save_current;
     const canDeleteCurrent = !!m.preset_can_delete;
+    const mode = String(m.api_mode || '');
+    // `*snapshot` 도 뺀다 - 파일 프리셋이 아니라 본문 조회 · 이름 바꾸기의 대상이 아니다.
+    const names = (m.preset_options || []).filter(name => !isRandomizedPreset(name))
+      .filter(name => String(name) !== '*snapshot');
+    const listKey = JSON.stringify(names);
+    // Server pushes must not replace a selection, text range, or pending response.
+    if (presetBrowser?.mode === mode && presetBrowser.listKey === listKey
+        && body.contains(presetBrowser.root)) {
+      presetBrowser.currentPreset = m.preset;
+      body.querySelector('[data-current-preset]').textContent = m.preset || '(none)';
+      body.querySelector('[data-save-current]').disabled = !canSaveCurrent;
+      body.querySelector('[data-delete-current]').disabled = !canDeleteCurrent;
+      const renameBtn = body.querySelector('[data-rename-current]');
+      if (renameBtn) renameBtn.disabled = !canDeleteCurrent;
+      syncThumbEdit(body, m);
+      presetBrowser.updateApply();
+      return;
+    }
+    const previous = presetBrowser?.mode === mode ? presetBrowser : null;
+    presetDetailRequest += 1;
     body.innerHTML = `
     <div class="mod-section-label">Current Preset</div>
-    <div class="mod-info-chip">${escHtml(m.preset || '(none)')}</div>
+    <div class="mod-info-chip" data-current-preset>${escHtml(m.preset || '(none)')}</div>
     <div class="mod-inline-row">
-      <button class="mod-btn-secondary" ${canSaveCurrent ? '' : 'disabled'} onclick="saveCurrentPromptPreset()">Save Current</button>
-      <button class="mod-btn-danger" ${canDeleteCurrent ? '' : 'disabled'} onclick="deleteCurrentPromptPreset()">Delete Current</button>
+      <button class="mod-btn-secondary" data-save-current ${canSaveCurrent ? '' : 'disabled'} onclick="saveCurrentPromptPreset()">Save Current</button>
+      <button type="button" class="mod-btn-secondary" data-rename-current ${canDeleteCurrent ? '' : 'disabled'}>이름 바꾸기</button>
+      <button class="mod-btn-danger" data-delete-current ${canDeleteCurrent ? '' : 'disabled'} onclick="deleteCurrentPromptPreset()">Delete Current</button>
+      <button type="button" class="mod-btn-secondary" data-thumb-toggle aria-expanded="false">썸네일 편집</button>
+    </div>
+    <div class="pe-thumb-edit" data-thumb-edit hidden>
+      <div class="pe-thumb-edit-im" data-thumb-im></div>
+      <div class="pe-thumb-edit-tools">
+        <div class="mod-inline-row">
+          <button type="button" class="mod-btn-secondary" data-thumb-act="upload">썸네일 업로드</button>
+          <button type="button" class="mod-btn-secondary" data-thumb-act="paste">썸네일 붙여넣기</button>
+          <button type="button" class="mod-btn-secondary" data-thumb-act="generate">임시 썸네일 생성</button>
+        </div>
+        <input type="file" accept="image/png,image/jpeg,image/webp" hidden data-thumb-file>
+        <p class="pe-preset-hint">지금 프리셋의 썸네일입니다. 결과 그림 우클릭 › 프리셋 썸네일로 등록 으로도 바꿀 수 있습니다.</p>
+      </div>
+    </div>
+    <div class="mod-inline-row" data-rename-row style="display:none">
+      <input class="mod-input" type="text" data-rename-input aria-label="새 프리셋 이름" maxlength="120" style="flex:1;min-width:0">
+      <button type="button" class="mod-btn-secondary" data-rename-ok>바꾸기</button>
+      <button type="button" class="mod-btn-secondary" data-rename-cancel>취소</button>
+    </div>
+    <div class="pe-preset-hint" data-rename-error role="alert" style="color:var(--danger, #f0997b)"></div>
+    <div class="pe-preset-browser">
+      <div class="mod-section-label">저장된 프롬프트 미리보기 · ${escHtml(mode)}</div>
+      <p class="pe-preset-hint">선택해서 내용을 확인하고 복사하세요. 현재 편집 내용은 ‘적용’을 눌러야 바뀝니다.</p>
+      <input class="mod-input" type="search" aria-label="프리셋 검색" placeholder="프리셋 검색">
+      <select class="mod-select" size="4" aria-label="미리볼 프리셋"></select>
+      <div class="mod-inline-row">
+        <button type="button" class="mod-btn-secondary" data-detail-refresh>새로고침</button>
+        <button type="button" class="mod-btn-secondary" data-detail-apply disabled>선택 프리셋 적용</button>
+      </div>
+      <div class="pe-preset-hint" role="status" aria-live="polite"></div>
+      <div data-preset-fields></div>
     </div>
   `;
+    // [이름 바꾸기](사용자 요청 2026-10-17) - 지금 프리셋만. 같은 모드 안에 같은 이름을 두지 않는다(사용자 지정):
+    // 윈도 파일 이름이라 대소문자만 다른 이름도 같은 이름으로 막는다(제 이름의 대소문자만 바꾸는 것은 된다).
+    // 서버(rename_preset)가 같은 규칙으로 다시 막는다 - 여기서는 보내기 전에 바로 알려 줄 뿐이다.
+    const renameRow = body.querySelector('[data-rename-row]');
+    const renameInput = body.querySelector('[data-rename-input]');
+    const renameError = body.querySelector('[data-rename-error]');
+    const closeRename = () => { renameRow.style.display = 'none'; renameError.textContent = ''; };
+    const renameProblem = (oldName, newName) => {
+      if (!newName) return '새 이름을 적어 주세요.';
+      if (/[<>:"/\\|?*]/.test(newName)) return '쓸 수 없는 글자가 있습니다 ( < > : " / \\ | ? * )';
+      if (newName.toLowerCase() === 'default' || newName.startsWith('*') || /\.hires$/i.test(newName) || newName.endsWith('.')
+          || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(newName)) return `이 이름은 쓸 수 없습니다: ${newName}`;
+      const clash = names.find(name => name !== oldName && String(name).toLowerCase() === newName.toLowerCase());
+      if (clash) return `같은 이름의 프리셋이 이미 있습니다: ${clash}`;
+      return '';
+    };
+    const submitRename = () => {
+      const oldName = String(presetBrowser?.currentPreset || m.preset || '');
+      const newName = renameInput.value.trim();
+      if (newName === oldName) { closeRename(); return; }
+      const problem = renameProblem(oldName, newName);
+      if (problem) { renameError.textContent = problem; return; }
+      if (renamePromptPreset(oldName, newName) === false) {
+        renameError.textContent = '연결이 끊겨 보내지 못했습니다 - 다시 연결된 뒤 눌러 주세요.';
+        return;
+      }
+      closeRename();
+    };
+    body.querySelector('[data-rename-current]').addEventListener('click', () => {
+      renameRow.style.display = 'flex';
+      renameError.textContent = '';
+      renameInput.value = String(presetBrowser?.currentPreset || m.preset || '');
+      renameInput.focus();
+      renameInput.select();
+    });
+    body.querySelector('[data-rename-ok]').addEventListener('click', submitRename);
+    body.querySelector('[data-rename-cancel]').addEventListener('click', closeRename);
+    renameInput.addEventListener('input', () => { renameError.textContent = ''; });
+    renameInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); submitRename(); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeRename(); }
+    });
+
+    bindThumbEdit(body);
+    syncThumbEdit(body, m);
+
+    const root = body.querySelector('.pe-preset-browser');
+    const search = root.querySelector('input');
+    const select = root.querySelector('select');
+    const status = root.querySelector('[role="status"]');
+    const fields = root.querySelector('[data-preset-fields]');
+    const apply = root.querySelector('[data-detail-apply]');
+    const browser = {
+      root, mode, listKey, currentPreset: m.preset, ready: false,
+      selected: names.includes(previous?.selected) ? previous.selected : (names.includes(m.preset) ? m.preset : names[0] || ''),
+      query: previous?.query || '',
+      updateApply: () => { apply.disabled = !browser.ready || browser.selected === browser.currentPreset; },
+    };
+    presetBrowser = browser;
+    search.value = browser.query;
+
+    async function loadDetail() {
+      const request = ++presetDetailRequest;
+      const name = browser.selected;
+      browser.ready = false;
+      browser.updateApply();
+      fields.replaceChildren();
+      status.textContent = name ? `${name} 불러오는 중…` : '검색 결과가 없습니다.';
+      if (!name) return;
+      try {
+        const response = await fetch(`/api/prompt-engineering/preset-detail?${new URLSearchParams({mode, name})}`, {cache: 'no-store'});
+        const detail = await response.json();
+        if (request !== presetDetailRequest || presetBrowser !== browser || !body.contains(root)) return;
+        if (!response.ok) throw new Error(detail.error || '프리셋을 불러오지 못했습니다.');
+        if (detail.mode !== mode || detail.name !== name) throw new Error('프리셋 응답이 일치하지 않습니다. 다시 선택하세요.');
+        const labels = {prefix: 'Prefix', postfix: 'Postfix', main: 'Main', negative: 'Negative', auto_hide: 'Auto-Hide'};
+        for (const [key, label] of Object.entries(labels)) {
+          const value = detail.fields?.[key];
+          const text = typeof value === 'string' ? value : '';
+          const section = document.createElement('div');
+          section.className = 'pe-preset-detail-field';
+          section.innerHTML = `<div class="pe-preset-detail-label"><span>${label} <small>${value == null ? '저장된 값 없음' : text ? '' : '비어 있음'}</small></span><button type="button" class="mod-btn-secondary mod-btn-compact" ${text ? '' : 'disabled'}>${label} 복사</button></div><textarea class="mod-textarea" aria-label="${label} 미리보기" readonly rows="3"></textarea>`;
+          const textarea = section.querySelector('textarea');
+          textarea.value = text;
+          section.querySelector('button').addEventListener('click', async () => {
+            try {
+              let copied = false;
+              if (globalThis.navigator?.clipboard?.writeText) {
+                try { await navigator.clipboard.writeText(text); copied = true; } catch (_error) {}
+              }
+              if (!copied) {
+                textarea.focus();
+                textarea.select();
+                if (!document.execCommand('copy')) throw new Error('clipboard unavailable');
+              }
+              status.textContent = `${name} · ${label} 복사됨`;
+            } catch (_error) {
+              textarea.focus();
+              textarea.select();
+              status.textContent = '복사할 내용을 선택했습니다. Ctrl+C 또는 복사 메뉴를 사용하세요.';
+            }
+          });
+          fields.appendChild(section);
+        }
+        status.textContent = `${name} · 저장된 내용 (편집 중인 값은 저장 후 새로고침)`;
+        browser.ready = true;
+        browser.updateApply();
+      } catch (error) {
+        if (request === presetDetailRequest && presetBrowser === browser && body.contains(root)) status.textContent = error.message;
+      }
+    }
+    function filterNames() {
+      browser.query = search.value;
+      const filtered = names.filter(name => name.toLocaleLowerCase().includes(browser.query.toLocaleLowerCase()));
+      if (!filtered.includes(browser.selected)) browser.selected = filtered[0] || '';
+      select.innerHTML = filtered.map(name => `<option value="${escHtml(name)}">${escHtml(name)}</option>`).join('');
+      select.value = browser.selected;
+      loadDetail();
+    }
+    search.addEventListener('input', filterNames);
+    select.addEventListener('change', () => { browser.selected = select.value; loadDetail(); });
+    root.querySelector('[data-detail-refresh]').addEventListener('click', loadDetail);
+    apply.addEventListener('click', () => {
+      if (browser.ready && browser.selected !== browser.currentPreset) applyPromptPreset(browser.selected);
+    });
+    filterNames();
   }
 
   function renderRandomizedManage(body, m) {
@@ -377,10 +621,38 @@ export function createPromptEngineeringPopupRenderers({
     const wcLiveValue = focusedWcId ? activeEl.value : null;
     const wcCaret = focusedWcId ? activeEl.selectionStart : null;
     hideRandomizedPreview();
+    // 이 칸의 것. 더한 칸은 모델을 기억해 배지와 갈래가 있고, 기본 칸에는 없다.
+    const own = summaryMap.get(String(m.preset)) || {};
+    const ownGroup = own.model_label ? String(own.model_group || 'etc') : '';
+    const canSaveCurrent = !!m.preset_can_save_current;
+    const canDeleteCurrent = !!m.preset_can_delete;
+    const groupOf = preset => String((summaryMap.get(String(preset)) || {}).model_group || 'etc');
+    // 이 칸의 모델과 갈래가 다른 프리셋 - 뽑히면 지금 모델에 안 맞는 Prefix 가 나간다. 막지는 않고 알린다.
+    const offGroup = preset => {
+      const s = summaryMap.get(String(preset));
+      return !!(ownGroup && s && s.model_label && groupOf(preset) !== ownGroup);
+    };
+    const filterGroups = Array.isArray(m.preset_filter_groups) ? m.preset_filter_groups : [];
+    if (randomizedAddFor !== m.preset) {
+      randomizedAddFor = m.preset;
+      // 더할 목록은 **이 칸의 갈래**부터 보여 준다 - NAI5 칸을 채우는데 4.5 프리셋이 섞여 보일 이유가 없다.
+      randomizedAddGroup = ownGroup || 'all';
+    }
+    if (!filterGroups.some(g => g && g.key === randomizedAddGroup)) randomizedAddGroup = 'all';
+    const addOptionsHtml = () => {
+      const shown = available.filter(preset => randomizedAddGroup === 'all' || groupOf(preset) === randomizedAddGroup);
+      if (!shown.length) return '<option value="" disabled selected>이 갈래에 더할 프리셋이 없습니다</option>';
+      return shown
+        .map(preset => `<option value="${escHtml(preset)}" ${presetPreviewAttrs(preset, summaryMap)}${modelOptionAttrs(summaryMap.get(String(preset)))}>${escHtml(preset)}</option>`)
+        .join('');
+    };
+    const addFilterAttrs = filterGroups.length >= 2
+      ? ` data-option-filters="${escHtml(JSON.stringify(filterGroups))}" data-option-filter-active="${escHtml(randomizedAddGroup)}"`
+      : '';
     const poolHtml = pool.length
       ? pool.map(preset => `
-        <div class="pe-randomized-row">
-          <span class="pe-randomized-name">${escHtml(preset)}</span>
+        <div class="pe-randomized-row${offGroup(preset) ? ' is-off-group' : ''}"${offGroup(preset) ? ' title="이 랜덤 프리셋의 모델과 갈래가 다른 프리셋입니다"' : ''}>
+          <span class="pe-randomized-name">${modelTagHtml(summaryMap.get(String(preset)))}${escHtml(preset)}</span>
           <div class="pe-randomized-actions">
             <button class="mod-btn-secondary mod-btn-compact" data-randomized-switch="${escHtml(preset)}">Switch</button>
             <button class="mod-btn-secondary mod-btn-compact" data-randomized-show="${escHtml(preset)}">Show</button>
@@ -389,12 +661,17 @@ export function createPromptEngineeringPopupRenderers({
         </div>
       `).join('')
       : '<div class="pe-randomized-empty">No presets selected</div>';
-    const optionsHtml = available
-      .map(preset => `<option value="${escHtml(preset)}" ${presetPreviewAttrs(preset, summaryMap)}>${escHtml(preset)}</option>`)
-      .join('');
+    const optionsHtml = addOptionsHtml();
     body.innerHTML = `
     <div class="mod-section-label">Current Preset</div>
-    <div class="mod-info-chip">${escHtml(m.preset || '(none)')}</div>
+    <div class="mod-info-chip">${modelTagHtml(own)}${escHtml(m.preset || '(none)')}</div>
+    <div class="mod-inline-row">
+      <button class="mod-btn-secondary" ${canSaveCurrent ? '' : 'disabled'} onclick="saveCurrentPromptPreset()">Save Current</button>
+      <button class="mod-btn-danger" ${canDeleteCurrent ? '' : 'disabled'} onclick="deleteCurrentPromptPreset()">Delete Current</button>
+    </div>
+    <p class="pe-preset-hint">${canSaveCurrent
+      ? '이 랜덤 프리셋은 모델 · 생성 설정 · 네거티브를 기억합니다 — 고르면 그 설정으로 넘어가고, 바꾸면 바로 반영됩니다.'
+      : '기본 랜덤 프리셋은 생성 설정을 기억하지 않습니다(지금 설정을 그대로 씁니다). 모델별로 나눠 쓰려면 [Add] › [랜덤 프리셋으로 적용] 으로 더하세요.'}</p>
     <div class="mod-section-label">Randomized Pool</div>
     <div class="pe-randomized-list">${poolHtml}</div>
     <div class="pe-randomized-wc">
@@ -420,7 +697,7 @@ export function createPromptEngineeringPopupRenderers({
     <div>
       <div class="mod-section-label">Add Preset</div>
       <div class="mod-inline-row pe-randomized-add-row">
-        <select class="mod-select" id="modRandomizedPresetAddSelect" data-preview-kind="prompt-preset" data-preview-actions="none" ${available.length ? '' : 'disabled'}>${optionsHtml}</select>
+        <select class="mod-select" id="modRandomizedPresetAddSelect" data-preview-kind="prompt-preset" data-preview-actions="none"${addFilterAttrs} ${available.length ? '' : 'disabled'}>${optionsHtml}</select>
         <button class="mod-btn-secondary mod-btn-compact" id="modRandomizedPresetAddBtn" ${available.length ? '' : 'disabled'}>Add</button>
       </div>
     </div>
@@ -438,6 +715,11 @@ export function createPromptEngineeringPopupRenderers({
           event.preventDefault();
           addRandomizedPreset();
         }
+      });
+      // 목록 위 갈래 바(customSelects 가 쏜다). 무엇을 보일지는 여기서 정한다 - 옵션을 갈아 끼우면 메뉴가 따라 그려진다.
+      addSelect.addEventListener('naia:option-filter', event => {
+        randomizedAddGroup = String(event.detail?.key || 'all');
+        addSelect.innerHTML = addOptionsHtml();
       });
     }
     body.querySelectorAll('[data-randomized-remove]').forEach(button => {
@@ -639,8 +921,8 @@ export function createPromptEngineeringPopupRenderers({
       <div class="mod-section-label">숨길 태그 (Hidden Tags)</div>
       <textarea class="mod-textarea" id="modE621HiddenTags" placeholder="쉼표 또는 줄바꿈으로 구분">${escHtml(e621Hidden)}</textarea>
     </div>
-    <div class="mod-inline-row">
-      <button class="mod-btn-secondary" onclick="savePromptEngineeringE621Settings()">Save e621 Settings</button>
+    <div class="pe-aux-foot">
+      <button type="button" class="pe-aux-save" onclick="savePromptEngineeringE621Settings()">저장</button>
     </div>
   `;
   }
@@ -708,95 +990,21 @@ export function createPromptEngineeringPopupRenderers({
         <span class="mod-checkbox-label">가중치 반전 (흔한 태그를 강조)</span>
       </label>
     </details>
-    <div class="mod-inline-row">
-      <button class="mod-btn-secondary" onclick="savePromptEngineeringDanbooruSettings()">Save Danbooru Settings</button>
+    <div class="pe-aux-foot">
+      <button type="button" class="pe-aux-save" onclick="savePromptEngineeringDanbooruSettings()">저장</button>
     </div>
   `;
     bindDanbooruFeedback(danbooru);
   }
 
+
+  // Auto Boost Settings — 앱 내장 llama.cpp(Boost v2) 하나. Ollama 백엔드는 회수했다(사용자 지정 2026-09-26).
+  // 엔진 · 모델 · 모드는 API 설정 › AI 모델에서 고른다 — 여기는 섹션 · 선호 문구(boostV2Panel).
   function renderOllamaBoost(m) {
     const body = getBody(panels.ollamaBoost);
-    if (!body) return;
-    const boost = m.ollama_boost_settings || {};
-    const nlWeight = Number.isFinite(Number(boost.nl_weight)) ? Number(boost.nl_weight) : 1.0;
-    const effort = ['concise', 'standard', 'rich'].includes(boost.effort) ? boost.effort : 'rich';
-    const includePrefix = !!boost.include_prefix;
-    const includePostfix = !!boost.include_postfix;
-    const includeE621 = !!boost.include_e621;
-    const allowScentStyle = boost.allow_scent_style !== false;
-    const allowMaterialStyle = boost.allow_material_style !== false;
-    const allowLightStyle = boost.allow_light_style !== false;
-    const emphasizeFraming = !!boost.emphasize_framing;
-    const effortHtml = OLLAMA_BOOST_EFFORTS.map(([value, label]) => `
-      <label class="mod-checkbox-item">
-        <input type="radio" name="modOllamaBoostEffort" value="${escHtml(value)}"${effort === value ? ' checked' : ''}>
-        <span class="mod-checkbox-label">${escHtml(label)}</span>
-      </label>`).join('');
-    body.innerHTML = `
-    <div class="mod-boost-block">
-      <div class="mod-boost-head">
-        <span class="mod-boost-name">자연어 가중치</span>
-        <span class="mod-boost-val" id="modOllamaBoostWeightValue">${nlWeight.toFixed(2)}</span>
-      </div>
-      <input type="range" class="mod-boost-slider" id="modOllamaBoostWeight" min="0.75" max="3" step="0.05" value="${escHtml(String(nlWeight))}"
-        oninput="var v=document.getElementById('modOllamaBoostWeightValue'); if(v) v.textContent=(+this.value).toFixed(2);">
-      <div class="mod-boost-scale" style="position:relative;display:block;height:12px;">
-        <span style="position:absolute;left:0;">0.75</span>
-        <span style="position:absolute;left:11.1%;transform:translateX(-50%);">1.0</span>
-        <span style="position:absolute;right:0;">3.0</span>
-      </div>
-      <div class="mod-boost-caption">보강된 자연어 프롬프트 전체에 적용할 가중치 (1.0=무가중, NAI {v}::..:: / 로컬 (..:v)).</div>
-    </div>
-    <div class="mod-boost-block">
-      <div class="mod-boost-head"><span class="mod-boost-name">Effort</span></div>
-      <div class="mod-checkbox-grid" id="modOllamaBoostEffort">${effortHtml}</div>
-      <div class="mod-boost-caption">보강 자연어의 길이·창의성(scene_boost level).</div>
-    </div>
-    <div>
-      <div class="mod-section-label">Style 확장</div>
-      <div class="mod-checkbox-grid">
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostAllowScent"${allowScentStyle ? ' checked' : ''}>
-          <span class="mod-checkbox-label">향·공기감 허용</span>
-        </label>
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostAllowMaterial"${allowMaterialStyle ? ' checked' : ''}>
-          <span class="mod-checkbox-label">재질·텍스처 허용</span>
-        </label>
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostAllowLight"${allowLightStyle ? ' checked' : ''}>
-          <span class="mod-checkbox-label">광원·색조 허용</span>
-        </label>
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostEmphasizeFraming"${emphasizeFraming ? ' checked' : ''}>
-          <span class="mod-checkbox-label">구도(close-up) 강조</span>
-        </label>
-      </div>
-      <div class="mod-boost-caption">미입력 대상 색상과 눈색은 항상 차단합니다. 광원 색조·향·재질은 태그에 직접 없어도 스타일 보강으로 허용할지 선택합니다. <b>구도(close-up) 강조</b>: 자연어 본문이 카메라 샷·앵글(close-up·low angle)을 직접 묘사하도록 허용해 기존 사양에 가까운 프레이밍을 냅니다(기본 OFF=다양성 우선).</div>
-    </div>
-    <div>
-      <div class="mod-section-label">Input 구성</div>
-      <div class="mod-checkbox-grid">
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostIncludePrefix"${includePrefix ? ' checked' : ''}>
-          <span class="mod-checkbox-label">PE Prefix 포함</span>
-        </label>
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostIncludePostfix"${includePostfix ? ' checked' : ''}>
-          <span class="mod-checkbox-label">PE Postfix 포함</span>
-        </label>
-        <label class="mod-checkbox-item">
-          <input type="checkbox" id="modOllamaBoostIncludeE621"${includeE621 ? ' checked' : ''}>
-          <span class="mod-checkbox-label">e621 Auto-Boost 포함</span>
-        </label>
-      </div>
-      <div class="mod-boost-caption">Prefix / Postfix는 <b>와일드카드 출력만</b> 반영 (고정 아티스트·퀄리티 태그 제외). 가중치 구문 자동 제거.</div>
-    </div>
-    <div class="mod-inline-row">
-      <button class="mod-btn-secondary" onclick="savePromptEngineeringOllamaBoostSettings()">Save Ollama Boost Settings</button>
-    </div>
-  `;
+    if (!body || typeof renderBoostV2 !== 'function') return;
+    body.innerHTML = '<div data-boost-v2-host></div>';
+    renderBoostV2(body.querySelector('[data-boost-v2-host]'), m);
   }
 
   // ===== 카테고리 편집기 엔진 (editorState 단일 소스) ===== //

@@ -10,18 +10,21 @@ const PRESET_TOKEN_STYLES = [
   {prefix: 'preset:expressions', className: 'prompt-token-preset-expressions'},
 ];
 
+// 같은 색인을 받은 하이라이터들은 지은 Set 을 함께 쓴다(읽기만 한다). 색인은 22만 개가 넘어 한 번 짓는 데
+// 100~200ms 다 - PE 창은 상태가 올 때마다 Prefix · Postfix 하이라이터를 새로 붙이므로, 나눠 쓰지 않으면
+// Random 한 번에 여섯 번을 다시 지어 1초 넘게 멈췄다(실측 2026-10-17).
+const lookupSetCache = new WeakMap();
+
 function makeLookupSet(values) {
-  if (!values) return EMPTY_SET;
-  if (values instanceof Set) {
-    return new Set([...values].map(normalizeTagLookup).filter(Boolean));
-  }
-  if (Array.isArray(values)) {
-    return new Set(values.map(normalizeTagLookup).filter(Boolean));
-  }
-  if (typeof values === 'object') {
-    return new Set(Object.keys(values).map(normalizeTagLookup).filter(Boolean));
-  }
-  return EMPTY_SET;
+  if (!values || typeof values !== 'object') return EMPTY_SET;
+  const cached = lookupSetCache.get(values);
+  if (cached) return cached;
+  let built;
+  if (values instanceof Set) built = new Set([...values].map(normalizeTagLookup).filter(Boolean));
+  else if (Array.isArray(values)) built = new Set(values.map(normalizeTagLookup).filter(Boolean));
+  else built = new Set(Object.keys(values).map(normalizeTagLookup).filter(Boolean));
+  lookupSetCache.set(values, built);
+  return built;
 }
 
 function normalizeTagLookup(value) {
@@ -70,6 +73,7 @@ export function createPromptTagClassifier(index = {}) {
   let artistTags = makeLookupSet(index.artistTags);
   let characterTags = makeLookupSet(index.characterTags);
   let copyrightTags = makeLookupSet(index.copyrightTags);
+  let e621Tags = makeLookupSet(index.e621Tags);
 
   function setIndex(nextIndex = {}) {
     highValueTags = makeLookupSet(nextIndex.highValueTags);
@@ -78,6 +82,7 @@ export function createPromptTagClassifier(index = {}) {
     artistTags = makeLookupSet(nextIndex.artistTags);
     characterTags = makeLookupSet(nextIndex.characterTags);
     copyrightTags = makeLookupSet(nextIndex.copyrightTags);
+    e621Tags = makeLookupSet(nextIndex.e621Tags);
   }
 
   function classify(raw) {
@@ -106,6 +111,10 @@ export function createPromptTagClassifier(index = {}) {
     }
     if (knownTags.has(tag)) {
       return {kind: 'low', className: 'prompt-token-low', tag};
+    }
+    // e621 은 색인에 따로 온다(2026-10-17). 메인 프롬프트에서는 예전처럼 '아는 태그' 단계다 - `e621` 표식은 PE 색 규칙만 읽는다.
+    if (e621Tags.has(tag)) {
+      return {kind: 'low', className: 'prompt-token-low', tag, e621: true};
     }
     return {kind: 'unknown', className: 'prompt-token-unknown', tag};
   }
@@ -157,8 +166,29 @@ function matchPresetPromptToken(text, index) {
   return text.substring(index, end);
 }
 
-export function createPromptHighlighter({document, promptEdit, escHtml, getTagFilterState = null}) {
-  const highlight = document.getElementById('promptHighlight');
+// PE 색 규칙에서 '일반 태그' 로 모으는 분류(메인의 밝기 단계). 작가 · 캐릭터 · 작품 · 주석은 제 색을 지킨다.
+const PE_FLAT_KINDS = new Set(['high', 'mid', 'low', 'unknown']);
+
+export function createPromptHighlighter({
+  document, promptEdit, escHtml, getTagFilterState = null,
+  // 오버레이를 직접 줄 수 있다. 안 주면 예전대로 메인 프롬프트의 것을 찾는다.
+  highlight: highlightEl = null,
+  // ⚠️ 인스턴스를 둘 이상 띄울 때는 **반드시** 달리 준다. `CSS.highlights` 의 이름은
+  //    문서 전역이라, 같은 이름을 쓰면 나중에 칠한 쪽이 앞의 것을 통째로 덮어
+  //    먼저 만든 칸의 색이 조용히 사라진다.
+  namePrefix = 'naia-ph',
+  // 색 규칙. 'main' = 메인 프롬프트(밝기 단계 · Quick Filter 강조). 'pe' = PE 의 Prefix · Postfix(사용자 지시 2026-10-17):
+  //   일반 태그는 단계 없이 흰색 한 밝기(`prompt-token-flat`) · e621 은 자동완성의 겨자색(`prompt-token-e621`) ·
+  //   마이너스 가중치 구간은 회색조 흰색(`prompt-token-negw`) · Quick Filter 강조는 붙이지 않는다.
+  palette = 'main',
+}) {
+  const pe = palette === 'pe';
+  const highlight = highlightEl || document.getElementById('promptHighlight');
+  // ⚠️ 덧칠 판은 접근성 트리에서 뺀다. 글은 같은 내용의 <textarea> 가 이미 가지고 있다(겹쳐 읽힘).
+  //    안 빼면 크롬이 이 글 노드에 걸린 하이라이트 범위 수백 개를 접근성 표식으로 붙들고, 접근성이
+  //    켜진 창(Windows UIA 클라이언트가 붙은 기계)에서 창을 끌 때마다 그것을 다시 맞추느라 0.25초마다
+  //    100~600ms 씩 멈췄다 - 가중치 많은 긴 프롬프트일수록 심했다(사용자 제보 2026-11-02 · 실측).
+  highlight?.setAttribute?.('aria-hidden', 'true');
   const wrap = highlight ? highlight.parentElement : null;
   const tagClassifier = createPromptTagClassifier();
   let mode = '';
@@ -205,13 +235,34 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
   // (`paintWithHighlights`). 그래서 클래스만 붙이면 Custom Highlight API 경로와
   // span 폴백 경로가 함께 따라온다 - 두 곳을 따로 손댈 필요가 없다.
   function tagFilterClassFor(core) {
-    if (typeof getTagFilterState !== 'function') return '';
+    if (pe || typeof getTagFilterState !== 'function') return '';
     let found = null;
     try { found = getTagFilterState(core); } catch (_error) { return ''; }
-    if (!found) return '';
+    // ⚠️ **Exclude 목록은 칠하지 않는다**(사용자 지시 2026-10-17). 처음(08-31)엔 포함 · 제외를 대칭으로 칠했는데, 제외 태그는
+    //    원래 Search 가 걸러 메인 프롬프트에 나타날 일이 없었다 - 이벤트 맵 조합이 그 태그를 프롬프트에 넣을 수 있게 되며
+    //    '제외한 태그가 강조되는' 화면이 생겼다. 우클릭 메뉴(chunkPanel)는 같은 조회로 두 목록을 다 본다 - 거기는 그대로다.
+    if (!found || found.list === 'exclude') return '';
     return found.exact
       ? 'prompt-token-tagfilter prompt-token-tagfilter-exact'
       : 'prompt-token-tagfilter';
+  }
+
+  /** PE 색 규칙이면 밝기 단계(high · mid · low · unknown)를 한 밝기로 모으고 e621 을 가른다. 메인은 분류색 그대로. */
+  function peClassName(classification) {
+    if (!pe) return classification.className;
+    if (classification.e621) return 'prompt-token-e621';
+    return PE_FLAT_KINDS.has(classification.kind) ? 'prompt-token-flat' : classification.className;
+  }
+
+  // 시퀀스 구문(:begin / :seqN / :end)의 **앞머리만** 칠한다 - Dev0714 `PromptHighlighter` 와 같은
+  // 규칙·같은 색. 내용(`:seq1 smile` 의 smile)은 뒤따르는 태그 분류색이 그대로 맡는다.
+  // ⚠️ 다른 규칙보다 **먼저** 본다(Dev0714 순서). 뒤집으면 `:seq1 smile` 전체가 다른 규칙에 먹힌다.
+  const SEQUENCE_HEAD_RE = /^:(begin|end|seq[a-z0-9]*)\b/i;
+  function sequenceHeadClass(head) {
+    const word = head.slice(1).toLowerCase();
+    if (word === 'begin') return 'prompt-token-seq-begin';
+    if (word === 'end') return 'prompt-token-seq-end';
+    return 'prompt-token-seq-step';
   }
 
   function formatTagTokenSegment(segment) {
@@ -220,6 +271,28 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     const trailing = segment.match(/\s*$/)?.[0] || '';
     const core = segment.substring(leading.length, segment.length - trailing.length);
     if (!core) return escHtml(segment);
+    // 회수 안 된 슬래시 명령(`/seq` 를 치고 고르지 않은 채 둔 것). 태그가 아니라 명령이라는 것을
+    // 색으로 알린다 - 백엔드는 생성 직전에 이 토큰을 무시한다(`_strip_slash_commands`).
+    if (core.length > 1 && core.startsWith('/') && !/\s/.test(core[1])) {
+      return escHtml(leading) +
+        `<span class="prompt-token-slash">${escHtml(core)}</span>` +
+        escHtml(trailing);
+    }
+    // `ref:분류:이름` · `ref:분류:__폴더__` = REFERENCE 보관함 호출 - 링크처럼 보인다(마우스를 올리면 refHoverCard 가 그림 · 넣는 글을 띄운다).
+    if (/^ref:\S/i.test(core)) {
+      return escHtml(leading) +
+        `<span class="prompt-token-ref">${escHtml(core)}</span>` +
+        escHtml(trailing);
+    }
+    const seqHead = core.match(SEQUENCE_HEAD_RE);
+    if (seqHead) {
+      const head = seqHead[0];
+      const rest = core.substring(head.length);
+      return escHtml(leading) +
+        `<span class="${sequenceHeadClass(head)}">${escHtml(head)}</span>` +
+        (rest ? formatTagTokenSegment(rest) : '') +
+        escHtml(trailing);
+    }
     // `-태그` 는 생성 직전에 **네거티브로 옮겨진다**
     // (headless_generation_service._expand_input_wildcards). 여기서 알려 주지 않으면
     // 사용자는 그 태그가 포지티브에 남아 있는 줄 안다(사용자 지적).
@@ -237,7 +310,7 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     }
     const classification = tagClassifier.classify(core);
     const filterClass = tagFilterClassFor(core);
-    const className = [classification.className, filterClass].filter(Boolean).join(' ');
+    const className = [peClassName(classification), filterClass].filter(Boolean).join(' ');
     if (!className) return escHtml(segment);
     return escHtml(leading) +
       `<span class="${className}">${escHtml(core)}</span>` +
@@ -292,7 +365,10 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
       const weight = parseFloat(match[1]);
       const cls = weight < 1.0 ? 'nai-wt-blue' : weight > 1.0 ? 'nai-wt-red' : '';
       const mark = '<span class="nai-wt-mark">::</span>';
-      const inner = formatTaggedText(match[3]);
+      // PE 색 규칙: 마이너스 가중치 구간은 태그마다 분류하지 않고 통째로 회색조 흰색 - '빼는 태그' 로 읽히게(작가여도 같다).
+      const inner = pe && weight < 0 && match[3]
+        ? `<span class="prompt-token-negw">${escHtml(match[3])}</span>`
+        : formatTaggedText(match[3]);
       if (cls) {
         html += `<span class="${cls}"><span class="nai-wt-open">${escHtml(match[1])}</span>${mark}${inner}${mark}</span>`;
       } else {
@@ -530,7 +606,7 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     let css = '';
     let ci = 0;
     for (const [color, spans] of colorRanges) {
-      const name = 'naia-phc-' + ci;
+      const name = `${namePrefix}c-${ci}`;
       ci += 1;
       const h = new Highlight();
       for (const [s, e] of spans) h.add(makeRange(s, e));
@@ -541,7 +617,7 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     }
     let bi = 0;
     for (const [bg, rec] of bgRanges) {
-      const name = 'naia-phb-' + bi;
+      const name = `${namePrefix}b-${bi}`;
       bi += 1;
       const h = new Highlight();
       for (const [s, e] of rec.spans) h.add(makeRange(s, e));
@@ -552,7 +628,7 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     }
     let di = 0;
     for (const rec of decoRanges.values()) {
-      const name = 'naia-phd-' + di;
+      const name = `${namePrefix}d-${di}`;
       di += 1;
       const h = new Highlight();
       for (const [s, e] of rec.spans) h.add(makeRange(s, e));
@@ -596,8 +672,19 @@ export function createPromptHighlighter({document, promptEdit, escHtml, getTagFi
     update();
   }
 
+  /** 이 인스턴스가 문서에 남긴 것을 거둔다 - 전역 `CSS.highlights` 와 <style>,
+   *  그리고 몸통 밖에 붙여 둔 계산용 요소. 한 판에 하나씩 띄우는 칸이라 필요하다. */
+  function destroy() {
+    clearCustomHighlights();
+    if (dynamicStyle?.parentNode) dynamicStyle.parentNode.removeChild(dynamicStyle);
+    dynamicStyle = null;
+    if (scratch?.parentNode) scratch.parentNode.removeChild(scratch);
+    scratch = null;
+  }
+
   return {
     setMode,
+    destroy,
     setTagClassificationIndex,
     classifyPromptTag: tagClassifier.classify,
     summarizeTagClasses: tagClassifier.summarize,

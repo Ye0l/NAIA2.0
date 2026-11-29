@@ -63,7 +63,7 @@ echo ""
 # --- 소스 업데이트 체크 ----------------------------------------------------
 # 채널: clone 의 upstream 브랜치 (현재 origin/future02).
 # WARNING: future02 가 main 브랜치로 force merge 되는 경우, 업데이트 기준점을
-# 전부 함께 수정해야 한다: run_NAIA_* 런처 4종의 이 블록, 데스크톱 셸 업데이트
+# 전부 함께 수정해야 한다: run_NAIA_* 런처 6종(.bat/.command/.sh)의 이 블록, 데스크톱 셸 업데이트
 # 배너, 기존 clone 들의 upstream 브랜치.
 if command -v git > /dev/null 2>&1 && [ -d ".git" ] && git rev-parse --abbrev-ref --symbolic-full-name '@{u}' > /dev/null 2>&1; then
     if git fetch --quiet 2>/dev/null; then

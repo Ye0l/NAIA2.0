@@ -15,7 +15,8 @@ from typing import Any
 
 import pandas as pd
 
-from core.auto_generation_flags import apply_interactive_generation_gate
+from core.auto_generation_flags import apply_interactive_generation_gate, is_special_request
+from core.generation_access_policy import access_policy, generation_dispatch, generation_operation
 from core.event_stream_vibe import (
     EVENT_STREAM_VIBE_MARKER_KEY,
     strip_event_stream_vibe_params,
@@ -23,12 +24,19 @@ from core.event_stream_vibe import (
 from core.extension_runtime import ext_lineage_fields
 from core.generation_request import (
     GenerationRequest,
+    strip_session_pool_controls,
     NAICharacterData,
     NAICharacterReferenceData,
     NAIVibeTransferData,
 )
 from core.headless_result_service import HeadlessStoredResult
-from core.nai_model_contract import resolve_nai_model_for_context
+from core.nai_model_contract import (
+    NAI_LEGACY_KEY_ALIASES,
+    apply_nai_fixed_params,
+    normalize_nai_model_key,
+    resolve_nai_model_for_context,
+)
+from core.nai_model_registry import UnknownNaiModelError
 from core.resolution_utils import snap_resolution_to_multiple
 from core.web_session_context import WebSessionContext
 
@@ -111,11 +119,30 @@ def _event_safe_copy(value: Any, _depth: int = 0) -> Any:
         return "<unrepresentable>"
 
 
+class NaiCharacterDataError(ValueError):
+    """캐릭터 데이터가 NAI 로 나갈 수 없는 모양이다(개수 상한·길이 불일치 등).
+
+    ⚠️ 조용히 넘어가면 캐릭터 없는 그림이 나가고 Anlas 만 쓴다. 생성을 막고
+       이유를 화면에 보여 준다 - 모델 해석 실패와 같은 통로다.
+    """
+
+
+class TransientGenerationError(RuntimeError):
+    """요청을 보내기 전 연결이 끊겨 생성이 넘어졌다(API 결과의 `transient` 표식 - 소켓 연결 · TLS 핸드셰이크).
+
+    러너는 이 실패로 Auto Gen 을 끝내지 않고 잠시 뒤 이어 간다(generation_runner 참고).
+    """
+
+
 @dataclass
 class HeadlessGenerationDispatch:
     request: GenerationRequest | None
     api_mode: str
     blocked_reason: str = ""
+    # 시퀀스 구문(:begin/:seq/:end)이면 큐에 들어간 컷 수. `request` 는 첫 컷이다.
+    sequence_count: int = 1
+    # 고른 모델을 레지스트리가 몰라서 막혔다 - 화면이 PARAMS 를 열어 다시 고르게 안내한다.
+    model_unknown: bool = False
 
     @property
     def request_id(self) -> str:
@@ -132,6 +159,8 @@ class HeadlessGenerationDispatch:
                 "ok": False,
                 "api_mode": self.api_mode,
                 "message": self.blocked_reason,
+                # ⚠️ 새 메시지 타입을 만들지 않고 필드만 더한다 - 웹 스모크 계약이 타입을 순서대로 센다.
+                "model_unknown": self.model_unknown,
             }
 
         params = self.request.params
@@ -145,6 +174,7 @@ class HeadlessGenerationDispatch:
             "api_mode": self.api_mode,
             "priority": self.request.priority,
             "queued": True,
+            "sequence_count": int(self.sequence_count or 1),
             "params": {
                 "width": params.get("width"),
                 "height": params.get("height"),
@@ -190,12 +220,27 @@ def _isq_crop_result(api_result: dict[str, Any], params: dict[str, Any]) -> None
         print(f"[warn] i.sequence crop failed: {ascii(exc)}", flush=True)
 
 
+def credential_for_mode(context: Any, api_mode: str) -> str:
+    """생성 요청이 실을 자격 - 일반 생성 · Automation · Storyteller 가 같은 판별을 쓴다.
+
+    COMFYUI + 내장 엔진(comfyui_engine=managed) = 내부 식별자. 외부 주소는 보지 않는다.
+    설치 준비 여부는 여기서 묻지 않는다 - 생성 때 ENGINE_NOT_READY 로 처리된다.
+    """
+    from core.anima_engine import integration
+    mode = str(api_mode or "").strip().upper()
+    if mode == "COMFYUI" and integration.managed_selected(context):
+        return integration.MANAGED_CREDENTIAL
+    token_key = TOKEN_KEYS.get(mode, "nai_token")
+    return str(context.secure_token_manager.get_token(token_key) or "")
+
+
 class HeadlessGenerationService:
     """Create queue-ready generation requests without desktop widgets."""
 
     def __init__(self, context: WebSessionContext):
         self.context = context
 
+    @generation_dispatch
     def enqueue_remote_request(
         self,
         command: dict[str, Any] | None = None,
@@ -213,15 +258,60 @@ class HeadlessGenerationService:
             )
 
         params = self._normalized_params(command, api_mode, credential)
+        if not params.get("preset_bench_request") and self.is_sequence_command_text(params.get("_raw_input")):
+            if not enqueue or params.get("_session_pool_character") or params.get("_temporary_character"):
+                # Enhance 같은 비-큐 경로는 요청 하나만 돌려줄 수 있다 - N 컷을 놓을 자리가 없다.
+                return HeadlessGenerationDispatch(
+                    request=None, api_mode=api_mode,
+                    blocked_reason="시퀀스 구문(:begin/:seq/:end)은 이 경로에서 쓸 수 없습니다.",
+                )
+            return self._enqueue_sequence(command, params, api_mode)
+        return self._dispatch_params(command, params, api_mode, enqueue=enqueue)
+
+    def _dispatch_params(
+        self,
+        command: dict[str, Any],
+        params: dict[str, Any],
+        api_mode: str,
+        *,
+        enqueue: bool,
+        shared_nai: tuple | None = None,
+        shared_capture: dict | None = None,
+        share_roll: bool = False,
+    ) -> HeadlessGenerationDispatch:
+        """정규화된 params 하나를 요청 하나로 만든다(큐 삽입 · 런 연결 · 이벤트 발행까지).
+        `shared_nai` 가 있으면 캐릭터·Vibe·레퍼런스를 새로 뽑지 않고 그것을 쓴다 -
+        시퀀스의 전 컷이 첫 컷의 캐릭터를 공유한다(사용자 지정 2026-09-13)."""
         source_row = self._source_row(params)
         params.pop("_source_row_data", None)
         params.pop("_source_name", None)
         nai_model_spec = None
         if api_mode == "NAI":
+            # 요청이 실어 온 옛 계보 키(`NAID5.0F`)는 여기서 지금 키로 - 파라미터 목(`set_param`)을 안 거치고
+            # `overrides` 로 바로 오는 길이 있다(Enhance 는 원본 생성 파라미터를 통째로 싣는다 · Codex 리뷰).
+            # ⚠️ 옛 계보 키만이다. 모르는 키를 다른 모델로 바꾸는 판단은 하지 않는다(아래 엄격한 판정).
             try:
+                key = normalize_nai_model_key(params.get("model"))
+                if params.get("preset_bench_request") and "model" in command.get("overrides", {}) and not key:
+                    raise UnknownNaiModelError(key)
+                legacy_key = NAI_LEGACY_KEY_ALIASES.get(key)
+                if legacy_key:
+                    # 업데이트 전에 등록된 동명 커스텀이 있으면 그 모델을 그대로 쓴다.
+                    getter = getattr(self.context, "_nai_model_registry", None)
+                    if not callable(getter) or not getter().has_key(key):
+                        params["model"] = legacy_key
                 nai_model_spec = resolve_nai_model_for_context(
                     self.context,
                     params.get("model") or "NAID4.5F",
+                )
+            except UnknownNaiModelError as exc:
+                # 생성 버튼은 **여기서** 막힌다(러너까지 안 간다). 원문을 그대로 보내면
+                # "등록되지 않은 NAI 모델 키입니다" 만 뜨고 PARAMS 안내도 없었다(사용자 제보 2026-10-21).
+                return HeadlessGenerationDispatch(
+                    request=None,
+                    api_mode=api_mode,
+                    blocked_reason=exc.reselect_message,
+                    model_unknown=True,
                 )
             except (KeyError, RuntimeError, ValueError) as exc:
                 return HeadlessGenerationDispatch(
@@ -229,17 +319,42 @@ class HeadlessGenerationService:
                     api_mode=api_mode,
                     blocked_reason=str(exc),
                 )
+        needs_character_slots = (params.get("_session_pool_character") or params.get("_temporary_character")
+                                 or (params.get("preset_bench_request") and params.get("characters")))
+        if needs_character_slots and nai_model_spec is not None and not nai_model_spec.uses_v4_payload:
+            return HeadlessGenerationDispatch(None, api_mode, "캐릭터 슬롯을 지원하는 NAI 모델을 선택해 주세요.")
         base_negative = str(params.get("negative_prompt") or "")
-        prompt_run_id = self._prompt_run_id_for_command(command, params)
-        if not prompt_run_id:
-            prompt_run_id = self._create_direct_prompt_run(command, params, source_row)
-        if prompt_run_id:
-            params["prompt_run_id"] = prompt_run_id
-            # 조건부 규칙(neg 타겟)이 이 프롬프트 런에 기록한 네거티브 조작을 병합한다.
-            # 직접 생성 런(_create_direct_prompt_run)은 조작이 없으므로 자연 no-op.
-            self._apply_conditional_negative(params, prompt_run_id)
+        # 프롬프트 런 판정과 작가 기록은 current_prompt_context 를 읽는다 - Auto Gen 프리페치가 그것을 잠깐 바꿔 두는
+        # 구간과 겹치면 다음 컷의 맥락을 읽어 이 그림의 기록을 잃는다(Codex 리뷰). 위 전개와 같은 잠금으로 묶는다.
+        from core.headless_random_prompt_service import pipeline_swap_lock
+
+        with pipeline_swap_lock(self.context):
+            prompt_run_id = self._prompt_run_id_for_command(command, params)
+            if not prompt_run_id:
+                prompt_run_id = self._create_direct_prompt_run(command, params, source_row)
+            if prompt_run_id:
+                params["prompt_run_id"] = prompt_run_id
+                # 조건부 규칙(neg 타겟)이 이 프롬프트 런에 기록한 네거티브 조작을 병합한다.
+                # Direct requests record freshly evaluated negative-only operations.
+                self._apply_conditional_negative(params, prompt_run_id)
+            self._capture_linked_artist(params, prompt_run_id)
         priority = self._priority(command)
-        nai_characters, nai_vibe_transfer, nai_character_reference = self._extract_nai_data(params, api_mode)
+        self._capture_queued_characters(params, api_mode, shared_capture, share_roll=share_roll)
+        try:
+            if shared_nai is not None:
+                nai_characters, nai_vibe_transfer, nai_character_reference = shared_nai
+            else:
+                nai_characters, nai_vibe_transfer, nai_character_reference = self._extract_nai_data(
+                    params, api_mode
+                )
+        except NaiCharacterDataError as exc:
+            return HeadlessGenerationDispatch(
+                request=None,
+                api_mode=api_mode,
+                blocked_reason=f"캐릭터 프롬프트를 보낼 수 없습니다: {exc}",
+            )
+        self._capture_pe_preset(params, api_mode)
+        params["_api_access_revision"] = access_policy(self.context).revision
         request = GenerationRequest(
             params=params,
             source_row=source_row,
@@ -325,6 +440,175 @@ class HeadlessGenerationService:
         )
         return HeadlessGenerationDispatch(request=request, api_mode=api_mode)
 
+    # ------------------------------------------------------------------
+    # 시퀀스 구문 (:begin / :seq / :end) - Dev0714 패리티
+    # ------------------------------------------------------------------
+    #
+    # 파서(`core/sequence_parser.py`)는 v2.0.0 부터 살아 있었지만 **부르는 곳이 없었다** -
+    # 유일한 호출자였던 Qt `generation_controller` 가 헤드리스 전환 때 함께 지워졌고,
+    # 그 뒤로 `:seq1 smile` 같은 구문이 태그로 그대로 NAI 에 나갔다(버그 리포트 2026-09-11 #2).
+    #
+    # 여기(목)에 거는 이유: `enqueue_remote_request` 를 부르는 진입로가 17곳이다(Generate ·
+    # Auto Gen · 프리셋 · 캐릭터 뷰어 · 확장 …). Generate 하나만 고치면 나머지에서는 여전히
+    # 구문이 태그로 나간다. 사용자 지정 2026-09-13: "enqueue 해야 캐릭터 프롬프트가 고정된다" -
+    # 컷마다 캐릭터를 다시 뽑지 않고 **첫 컷의 NAI 데이터를 전 컷이 공유**한다.
+    #
+    # Dev0714 규칙(future01 `_handle_sequence_generation`, 옮길 때 지킨 것):
+    #   1. 공통 구간(prefix · begin · end)의 와일드카드는 **한 번만** 전개해 전 컷이 같은 값.
+    #      `:seq` 안의 와일드카드는 컷마다 새로(실행 시점 `_expand_input_wildcards`가 한다).
+    #   2. 해상도는 첫 세트 기준 - `resolution:WxH` 가 있으면 그 값, 없으면 지금 설정.
+    #      ⚠️ 2026-10-21 부터 Dev0714 와 다르다(사용자 제보 · 지시): 컷에 제 `resolution:WxH` 가 있으면
+    #      그 컷은 그 값을 쓴다(`seed:N` 과 같은 방식). 없는 컷만 첫 세트 기준을 따른다.
+    #   3. 컷별 `seed:N` 을 읽고 프롬프트에서 지운다. 없으면 NAI 는 시드 미고정일 때 컷마다
+    #      새 시드, WEBUI/ComfyUI 는 기본 시드 유지.
+    #   4. 네거티브(공통 구간에서 `-태그` 로 옮겨진 것 포함)는 전 컷 공유.
+    #   5. 전 컷을 큐에 일괄 등록.
+    #   6. 검증 실패(`:begin`/`:end` 중복 · 순서 역전 · `:seq` 0개)는 생성하지 않고 알린다.
+    _SEQ_SEED_RE = re.compile(r"seed:(\d+),?\s*", re.IGNORECASE)
+    _SEQ_RESOLUTION_RE = re.compile(r"resolution:(\d+)x(\d+),?\s*", re.IGNORECASE)
+
+    @staticmethod
+    def is_sequence_command_text(text: Any) -> bool:
+        from core.sequence_parser import SequenceParser
+
+        return isinstance(text, str) and bool(text.strip()) and SequenceParser.is_sequence_prompt(text)
+
+    def _enqueue_sequence(
+        self, command: dict[str, Any], params: dict[str, Any], api_mode: str,
+    ) -> HeadlessGenerationDispatch:
+        """시퀀스 프롬프트를 컷 N개로 갈라 전부 큐에 넣는다. 반환은 **첫 컷**의 dispatch 에
+        `sequence_count` 를 실은 것 - 기존 호출자는 request 하나만 보므로 그대로 동작한다."""
+        from core.sequence_parser import SequenceParser
+
+        raw = str(params.get("_raw_input") or params.get("input") or "")
+        try:
+            parsed = SequenceParser.parse_prompt(raw)
+        except ValueError as exc:
+            return HeadlessGenerationDispatch(request=None, api_mode=api_mode,
+                                              blocked_reason=f"시퀀스 파싱 오류: {exc}")
+        ok, message = SequenceParser.validate_structure(parsed)
+        if not ok:
+            return HeadlessGenerationDispatch(request=None, api_mode=api_mode,
+                                              blocked_reason=f"시퀀스 검증 실패: {message}")
+        parsed = self._expand_sequence_static_sections(parsed, params)
+        prompt_sets = SequenceParser.generate_prompt_sets(parsed)
+        if not prompt_sets:
+            return HeadlessGenerationDispatch(request=None, api_mode=api_mode,
+                                              blocked_reason="시퀀스에 컷이 없습니다.")
+
+        width, height = self._sequence_resolution(prompt_sets[0], params)
+        sizes: list[str] = []
+        # 컷 자신의 해상도는 **그 `:seq` 원문**에서 찾는다 - 합친 세트에서 찾으면 prefix · begin 의 값이
+        # 먼저 잡히고, 값 없는 컷이 end 의 값을 집는다(Codex 리뷰). prompt_sets 와 1:1 이다.
+        cut_sources = list(parsed.get("sequences") or [])
+        seed_fixed = self._to_bool(params.get("seed_fixed"))
+        # 관리형 ANIMA 참조의 캐릭터 문장(reference.snapshot 이 input 끝에 실었다) - 컷 글로 input 을 바꾸면 빠지므로
+        # 컷마다 다시 싣는다. 참조 칸(해시)은 params 의 _anima_reference 로 그대로 넘어간다(Codex 리뷰 2026-11-06).
+        captured_ref = params.get("_anima_reference")
+        ref_block = captured_ref.get("prompt") if isinstance(captured_ref, dict) else ""
+        shared_nai: tuple | None = None
+        shared_capture: dict | None = None
+        first: HeadlessGenerationDispatch | None = None
+        total = len(prompt_sets)
+        for index, text in enumerate(prompt_sets, 1):
+            cut = dict(params)
+            seed_match = self._SEQ_SEED_RE.search(text)
+            if seed_match:
+                cut["seed"] = int(seed_match.group(1))
+                text = self._SEQ_SEED_RE.sub("", text).strip().strip(",").strip()
+            elif api_mode == "NAI" and not seed_fixed:
+                # `_normalize_numbers` 가 이미 시드 하나를 뽑아 params 에 박았다 - 그대로
+                # 복사하면 전 컷이 **같은 시드**가 된다. Dev0714 처럼 컷마다 새로 뽑는다.
+                cut["seed"] = random.randint(0, 9_999_999_999)
+            own = str(cut_sources[index - 1]) if index - 1 < len(cut_sources) else ""
+            cut_width, cut_height = self._sequence_resolution(own, params, fallback=(width, height))
+            text = self._SEQ_RESOLUTION_RE.sub("", text).strip().strip(",").strip()
+            cut["_raw_input"] = text
+            if ref_block:
+                from core.anima_engine.reference import with_block
+                text = with_block(text, ref_block)
+            cut["input"] = text
+            cut["width"] = cut_width
+            cut["height"] = cut_height
+            cut["resolution"] = f"{cut_width} x {cut_height}"
+            sizes.append(f"{cut_width}x{cut_height}")
+            cut["_sequence_cut"] = {"index": index, "total": total}
+            dispatch = self._dispatch_params(command, cut, api_mode, enqueue=True, shared_nai=shared_nai,
+                                             shared_capture=shared_capture, share_roll=True)
+            if not dispatch.ok or dispatch.request is None:
+                queued = index - 1
+                reason = dispatch.blocked_reason or "요청을 만들지 못했습니다."
+                if queued:
+                    reason = f"시퀀스 {index}/{total}번째 컷에서 막혔습니다({queued}컷은 큐에 있음): {reason}"
+                return HeadlessGenerationDispatch(request=None, api_mode=api_mode, blocked_reason=reason,
+                                                  model_unknown=dispatch.model_unknown)
+            if shared_nai is None:
+                request = dispatch.request
+                shared_nai = (request.nai_characters, request.nai_vibe_transfer, request.nai_character_reference)
+                from core.character_settings import QUEUED_CHARACTER_CAPTURE_KEY
+
+                shared_capture = request.params.get(QUEUED_CHARACTER_CAPTURE_KEY)
+            if first is None:
+                first = dispatch
+        assert first is not None
+        first.sequence_count = total
+        print(f"Headless Remote: sequence prompt queued cuts={total} sizes={','.join(sizes)}", flush=True)
+        return first
+
+    def _expand_sequence_static_sections(self, parsed: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        """공통 구간(prefix · begin · end)의 와일드카드·프리셋·`-태그` 를 **지금 한 번** 전개한다.
+        `:seq` 구간은 원문으로 둔다 - 실행 시점에 컷마다 새로 뽑힌다(Dev0714 규칙 1).
+        공통 구간에서 네거티브로 옮겨진 `-태그` 는 params 의 네거티브에 쌓여 전 컷이 공유한다."""
+        expanded = dict(parsed)
+        negative = str(params.get("negative_prompt") or "")
+        for section in ("prefix", "begin", "end"):
+            text = str(expanded.get(section) or "")
+            if not text.strip():
+                continue
+            probe = {"input": text, "negative_prompt": negative}
+            self._expand_input_wildcards(probe)
+            expanded[section] = str(probe.get("input") or "")
+            negative = str(probe.get("negative_prompt") or "")
+        params["negative_prompt"] = negative
+        return expanded
+
+    def _sequence_resolution(
+        self, prompt: str, params: dict[str, Any], fallback: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        """`prompt` 의 `resolution:WxH` 우선, 없으면 `fallback`(컷이면 첫 세트 기준), 그것도 없으면 지금 설정.
+        NAI 는 64 배수로 맞춘다 - `_normalize_resolution` 과 같은 잣대."""
+        match = self._SEQ_RESOLUTION_RE.search(prompt)
+        if match:
+            width, height = int(match.group(1)), int(match.group(2))
+        elif fallback is not None:
+            return fallback
+        else:
+            width = self._to_int(params.get("width"), 832) or 832
+            height = self._to_int(params.get("height"), 1216) or 1216
+        if str(params.get("api_mode") or "").strip().upper() == "NAI":
+            width, height = snap_resolution_to_multiple(width, height, 64)
+        return width, height
+
+    # 토큰 첫머리 `/` + 공백 아닌 글자 = 슬래시 명령. 프리셋 토큰의 `/`(`preset:events/…`)는 토큰
+    # **안**이라 안 걸리고, `1.2::/seq::` 같은 가중치 안의 것은 그대로 둔다(명령이 아니라 사용자 글).
+    _SLASH_COMMAND_RE = re.compile(r"^\s*/\S")
+
+    @classmethod
+    def _strip_slash_commands(cls, text: Any) -> str:
+        """메인 프롬프트에서 회수 안 된 `/명령` 토큰을 뺀다. 구분자(`,`·줄바꿈)는 보존한다 -
+        `:seq1 …` 줄바꿈 구문이 뭉개지면 안 된다."""
+        if not isinstance(text, str) or "/" not in text:
+            return text if isinstance(text, str) else ""
+        out: list[str] = []
+        for line in text.split("\n"):
+            parts = line.split(",")
+            kept = [part for part in parts if not cls._SLASH_COMMAND_RE.match(part)]
+            if kept and len(kept) < len(parts) and parts and cls._SLASH_COMMAND_RE.match(parts[0]):
+                # 맨 앞 토큰을 뺐으면 뒤에 남은 첫 토큰의 앞 공백을 정리한다
+                kept[0] = kept[0].lstrip()
+            out.append(",".join(kept))
+        return "\n".join(out)
+
     @staticmethod
     def _derived_generation_params(params: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -333,6 +617,7 @@ class HeadlessGenerationService:
             if key in params
         }
 
+    @generation_operation
     def execute_request(self, request: GenerationRequest, preview_callback=None, progress_callback=None) -> HeadlessStoredResult:
         """Execute one queued request and store its result in server state.
 
@@ -342,6 +627,8 @@ class HeadlessGenerationService:
         """
 
         params = dict(request.params or {})
+        with access_policy(self.context).operation(params.get("_api_access_revision")):
+            pass
         params["_generation_request"] = request
         # 실행본 기록 키는 이번 실행에서 다시 계산된다 — 리플레이된 params에 남은 직전
         # 실행의 값이 이번 결과 메타데이터로 둔갑하지 않게 항상 비우고 시작한다
@@ -366,7 +653,42 @@ class HeadlessGenerationService:
         # 프롬프트 입력창에 직접 친 와일드카드를 생성 시점에 전개한다(desktop
         # generation_controller 패리티). request.params 원본은 건드리지 않으므로
         # prompt_fixed Auto Gen 반복마다 여기서 새로 전개 = 매 생성 재롤.
-        self._expand_input_wildcards(params)
+        # 다음 컷을 미리 만드는 파이프라인(Auto Gen 프리페치)이 current_prompt_context 를 잠깐 바꿔 두는
+        # 구간과 겹치지 않게 잠근다 — 아래 추적 수집도 같다.
+        from core.headless_random_prompt_service import pipeline_swap_lock
+
+        if params.get("_remote_queue_source") == "E621":
+            from core.e621_prompt_composer import clean_prompt
+            params["input"] = clean_prompt(params.get("input", ""))
+        with pipeline_swap_lock(self.context):
+            self._expand_input_wildcards(params)
+        selected = params.get("_session_pool_character")
+        temporary = params.get("_temporary_character")
+        if isinstance(selected, dict) or isinstance(temporary, dict):
+            from core.character_settings import session_pool_request_characters, record_session_pool_request_pick
+
+            if isinstance(selected, dict):
+                with pipeline_swap_lock(self.context):
+                    characters = session_pool_request_characters(self.context, selected)
+            else:
+                # Characters 창 [생성(메인화면)] · [랜덤+생성](사용자 지시 2026-10-22) - 이 요청에만 임시 C1 하나.
+                # 메인 화면의 캐릭터 슬롯은 이 그림에 쓰지 않고, 어떤 슬롯 · 풀 · 고정도 바꾸지 않는다.
+                characters = {"characters": [str(temporary.get("prompt") or "")],
+                              "uc": [str(temporary.get("uc") or "")],
+                              "character_ids": ["character-window-c1"], "character_positions": [None]}
+            params["_session_pool_characters"] = characters
+            # 결과에 남는 출처 표시 - 파생 요청은 이 그림만 실행된 캐릭터로 묶는다(일반 결과는 late binding 그대로).
+            params["_session_pool_executed"] = True
+            # Native character captions exist only in NAI. SD providers use the same
+            # captured slot order as literal prompt/UC additions for this one request.
+            if params.get("api_mode") != "NAI":
+                params["input"] = ", ".join(filter(None, [str(params.get("input") or ""), *characters["characters"]]))
+                params["negative_prompt"] = ", ".join(filter(None, [str(params.get("negative_prompt") or ""), *characters["uc"]]))
+                params["_executed_characters"] = list(characters["characters"])
+                params["_executed_character_ids"] = list(characters["character_ids"])
+                params["_executed_characters_uc"] = list(characters["uc"])
+            if isinstance(selected, dict):
+                record_session_pool_request_pick(self.context, selected)
         request.mark_processing()
         api_service = self._api_service()
         api_result = api_service.call_generation_api(
@@ -374,9 +696,18 @@ class HeadlessGenerationService:
             progress_callback=progress_callback,
             preview_callback=preview_callback,
         )
+        if api_result.get("status") == "cancelled":
+            # 사용자가 멈춘 로컬 생성(core/local_generation_cancel.py) - 실패가 아니다. 러너가 오류와 따로 처리한다.
+            from core.local_generation_cancel import CANCELLED_MESSAGE, GenerationCancelled
+
+            message = str(api_result.get("message") or CANCELLED_MESSAGE)
+            request.mark_failed(message)
+            raise GenerationCancelled(message)
         if api_result.get("status") == "error":
             error_message = str(api_result.get("message") or "Unknown API error")
             request.mark_failed(error_message)
+            if api_result.get("transient"):
+                raise TransientGenerationError(error_message)
             raise RuntimeError(error_message)
         # I.Sequence 캔버스 연쇄: 사용자가 보고 저장할 것은 **컷**이지 캔버스가 아니다.
         # 여기가 이미지가 저장물로 굳기 직전의 유일한 목이라, 자르려면 여기서 잘라야
@@ -384,11 +715,13 @@ class HeadlessGenerationService:
         # 안 자르면 2컷부터 [직전 절반 | 새 절반] 이 함께 남아 같은 인물이 두 번 쌓인
         # 그림이 된다(2026-08-28 라이브 실행에서 확인). 원본도 결과를 잘라 저장한다.
         _isq_crop_result(api_result, params)
+        strip_session_pool_controls(params)
         api_result["generation_params"] = params
         api_result["source_row"] = request.source_row
         # 읽기 전용 생성 추적(파이프라인 단계 델타 + 적용된 와일드카드)을 이 이미지에 붙인다.
         # current_prompt_context 는 process()와 _expand_input_wildcards를 거친 직후라 권위본.
-        trace_payload = self._build_generation_trace(request)
+        with pipeline_swap_lock(self.context):
+            trace_payload = self._build_generation_trace(request)
         if trace_payload:
             api_result["naia_generation_trace"] = trace_payload
         stored = self.context.result_store.add_api_result(api_result, request)
@@ -446,74 +779,18 @@ class HeadlessGenerationService:
             # 매 저장 PNG(naia_prompt_context 청크)와 모든 메타데이터 페이로드에 임베드되므로
             # 항목 수·문자열 길이를 캡해 비정상적으로 긴 프롬프트/다수 와일드카드에서도 바운드한다
             # (pipeline_trace 는 prompt_processor 에서 이미 캡됨).
-            _MAX_ITEMS = 60
-            _MAX_LEN = 200
-            _cap = lambda s: (s[:_MAX_LEN] + "…") if len(s) > _MAX_LEN else s
 
             if isinstance(meta, dict):
                 stages = meta.get("pipeline_trace")
                 if isinstance(stages, list) and stages:
                     trace["pipeline_trace"] = list(stages)
 
-            history: list[dict[str, Any]] = []
-            rolls = getattr(ctx, "wildcard_rolls", None)
-            if isinstance(rolls, list) and rolls:
-                # 위치 인식 롤(블록별 뷰/위치 스코핑 freeze). (location, key, slot) 단위로 마지막
-                # 값을 유지해 같은 키가 prefix·postfix 등 다른 블록에 있어도 따로 표시된다.
-                seen: dict = {}
-                for roll in rolls:
-                    if not isinstance(roll, dict):
-                        continue
-                    key = str(roll.get("key", ""))
-                    if not key:
-                        continue
-                    seen[(roll.get("location"), key, roll.get("slot"))] = roll
-                for (loc, key, slot), roll in seen.items():
-                    entry = {"name": _cap(key), "value": _cap(str(roll.get("value", "")))}
-                    if loc is not None:
-                        entry["location"] = str(loc)
-                    if slot is not None:
-                        entry["slot"] = slot
-                    slot_label = roll.get("slot_label")
-                    if slot_label is not None:
-                        entry["slot_label"] = slot_label
-                    history.append(entry)
-                    if len(history) >= _MAX_ITEMS:
-                        break
-            else:
-                # 폴백: 위치 인식 롤이 없으면(구 경로/캐릭터 스냅샷 재사용) 키-only 히스토리.
-                wc_history = getattr(ctx, "wildcard_history", None)
-                if isinstance(wc_history, dict):
-                    for name, values in wc_history.items():
-                        if not values:
-                            continue
-                        chosen = values[-1] if isinstance(values, (list, tuple)) else values
-                        history.append({"name": _cap(str(name)), "value": _cap(str(chosen))})
-                        if len(history) >= _MAX_ITEMS:
-                            break
+            # 와일드카드 기록은 Random 응답(PE 디버그 1차)과 **같은 함수**로 모은다 - 두 화면이 같은 모양을 받는다.
+            from core.headless_prompt_engineering_service import wildcard_trace_from_context
 
-            state: list[dict[str, Any]] = []
-            wc_state = getattr(ctx, "wildcard_state", None)
-            if isinstance(wc_state, dict):
-                for name, info in wc_state.items():
-                    if not isinstance(info, dict):
-                        continue
-                    entry: dict[str, Any] = {
-                        "name": _cap(str(name)),
-                        "current": int(info.get("current", 0) or 0),
-                        "total": int(info.get("total", 0) or 0),
-                    }
-                    if "master_name" in info:
-                        entry["dependent"] = True
-                    master = info.get("master_name")
-                    if master and str(master) not in {"", "unknown"}:
-                        entry["master"] = _cap(str(master))
-                    state.append(entry)
-                    if len(state) >= _MAX_ITEMS:
-                        break
-
-            if history or state:
-                trace["wildcards"] = {"history": history, "state": state}
+            wildcards = wildcard_trace_from_context(ctx)
+            if wildcards:
+                trace["wildcards"] = wildcards
         except Exception:
             pass
         return trace
@@ -526,6 +803,10 @@ class HeadlessGenerationService:
         이동, 와일드카드 라인의 global append 소비. 랜덤 경로 산출물처럼 토큰이 없는
         프롬프트는 빠르게 통과한다. ``params``는 execute_request의 로컬 복사본이므로
         요청 원본에는 토큰이 남아 반복 생성 시 매번 재전개(재롤)된다."""
+        if params.get("_literal_input") is True:
+            return
+        if params.get("_remote_queue_source") == "E621" and params.get("_e621_use_main_pipeline") is False:
+            return
         text = params.get("input")
         if not isinstance(text, str) or not text.strip():
             return
@@ -547,8 +828,7 @@ class HeadlessGenerationService:
                 and not any(part.strip().startswith("-") for part in text.split(","))):
             return
         try:
-            import weakref
-
+            from core.anima_engine.prompt_loras import split_lora_lines
             from core.prompt_context import PromptContext
             from core.wildcard_processor import WildcardProcessor, split_tags_smart
 
@@ -560,23 +840,21 @@ class HeadlessGenerationService:
                 )
                 self.context.current_prompt_context = prompt_context
 
-            wildcard_manager = getattr(self.context, "wildcard_manager", None)
-            if wildcard_manager is None:
-                from core.wildcard_manager import WildcardManager
+            # 없으면 세우고 청크(인스턴트 와일드카드)까지 싣는다 - 규칙은 한 곳(core/wildcard_runtime)
+            from core.wildcard_runtime import ensure_wildcard_manager
 
-                wildcard_manager = WildcardManager()
-                self.context.wildcard_manager = wildcard_manager
-            if getattr(wildcard_manager, "_app_context_ref", None) is None:
-                try:
-                    wildcard_manager._app_context_ref = weakref.ref(self.context)
-                except TypeError:
-                    pass
+            wildcard_manager = ensure_wildcard_manager(self.context)
 
             processor = WildcardProcessor(wildcard_manager)
 
+            restore_network_tokens = None
+            if params.get("api_mode", getattr(self.context, "current_api_mode", "")) == "WEBUI":
+                from core.webui_prompt_tokens import protect_webui_tokens
+                text, restore_network_tokens = protect_webui_tokens(text)
             negative = str(params.get("negative_prompt") or "")
             cleaned_tags: list[str] = []
-            for tag in split_tags_smart(text):
+            # lora:예약어 줄이 든 조각은 줄마다 - 여기서 개행을 먼저 지우면 뒤의 API 정리가 되살리지 못한다(Codex 09-30)
+            for tag in (piece for part in split_tags_smart(text) for piece in split_lora_lines(part)):
                 processed = tag.replace("\n", "").strip()
                 if not processed or processed.startswith("#"):
                     continue
@@ -596,7 +874,10 @@ class HeadlessGenerationService:
                 prompt_context.global_append_tags.clear()
 
             expanded_text = ", ".join(result_parts) if result_parts else text
-            if expanded_text != text:
+            if restore_network_tokens:
+                expanded_text = restore_network_tokens(expanded_text)
+                negative = restore_network_tokens(negative)
+            if expanded_text != params["input"]:
                 params["input"] = expanded_text
             params["negative_prompt"] = negative
         except Exception as exc:  # pragma: no cover - defensive
@@ -649,8 +930,7 @@ class HeadlessGenerationService:
         return normalized if normalized in TOKEN_KEYS else "NAI"
 
     def _credential_for_mode(self, api_mode: str) -> str:
-        token_key = TOKEN_KEYS.get(api_mode, "nai_token")
-        return str(self.context.secure_token_manager.get_token(token_key) or "")
+        return credential_for_mode(self.context, api_mode)
 
     def _normalized_params(self, command: dict[str, Any], api_mode: str, credential: str) -> dict[str, Any]:
         schema = self.context.generation_param_schema_payload()
@@ -659,10 +939,15 @@ class HeadlessGenerationService:
             for key, value in schema.items()
             if key not in SCHEMA_ONLY_KEYS and not key.startswith("options_")
         }
-        params.update(self.context.get_options())
+        # 저장 옵션만 싣는다 - 세션 옵션은 요청(-> 그림의 생성 정보)에 실을 것이 아니다.
+        params.update(self.context.persistent_options())
         params.update(self.context.remote_params)
 
         overrides = command.get("overrides") if isinstance(command.get("overrides"), dict) else {}
+        if overrides.get("preset_bench_request"):
+            # A bench item owns its entire cast, including an explicitly empty cast.
+            for key in (*self._EXPLICIT_CHARACTER_KEYS, "character_positions", "character_ids"):
+                params.pop(key, None)
         params.update(overrides)
 
         # Interactive 요청이면 충돌 플래그를 **요청 단위로** 끈다. 바로 위
@@ -694,6 +979,9 @@ class HeadlessGenerationService:
             params["seed"] = -1
 
         prompt = command.get("prompt")
+        from core.event_map.draft import active
+        if active(self.context) and str(params.get("_remote_queue_source") or "Web") == "Web":
+            prompt = self.context.prompt_text
         negative = command.get("negative_prompt")
         if prompt is not None:
             params["input"] = str(prompt)
@@ -705,19 +993,39 @@ class HeadlessGenerationService:
             params["negative_prompt"] = str(negative)
         elif "negative_prompt" not in params:
             params["negative_prompt"] = str(self.context.negative_prompt_text or "")
+        # 회수 안 된 슬래시 명령(`/seq` 를 치고 고르지 않은 채 둔 것)은 태그가 아니다 - 여기서
+        # 걷는다(사용자 지정 2026-09-13). 시퀀스 판정보다 **앞**이어야 `/seq, :begin …` 도 맞다.
+        params["input"] = self._strip_slash_commands(params.get("input"))
+        params["_raw_input"] = self._strip_slash_commands(params.get("_raw_input"))
 
         params["api_mode"] = api_mode
         params["credential"] = credential
+        from core.anima_engine import integration
+        managed = integration.is_managed_credential(credential)
         params["_remote_web_session_params"] = True
         params["_remote_queue_source"] = str(params.get("_remote_queue_source") or "Web")
 
         self._normalize_booleans(params)
-        self._normalize_resolution(params)
-        self._normalize_numbers(params, api_mode)
+        # Managed slots use strict parsing at the end; float/int fallback here
+        # would round uint64 seeds and hide malformed user input.
+        if not managed:
+            self._normalize_resolution(params)
+            self._normalize_numbers(params, api_mode)
+        # 모델이 고정하는 값(Medium: 14스텝 · Euler A · karras · rescale 0)으로 맞춘다 - 큐 요약 ·
+        # 유료 판정이 저장된 값(예: steps 40)이 아니라 **실제로 나갈 값**을 보게 한다.
+        # 요청 사본에만 쓴다(`remote_params` 는 그대로) - 다른 모델로 돌아가면 사용자 값이 되살아난다.
+        if api_mode == "NAI":
+            apply_nai_fixed_params(self.context, params)
         self._normalize_comfyui_workflow_type(params, api_mode)
         apply_image_modules = getattr(self.context, "apply_headless_image_module_params", None)
         if callable(apply_image_modules):
             apply_image_modules(params, api_mode)
+        if managed:
+            integration.snapshot_request(self.context, params)
+        elif api_mode == "COMFYUI" and params.get("sampler") == "euler_spd":
+            # euler_spd 는 관리형 ANIMA 만의 이름(Euler + SPD · 2026-11-06). 같은 COMFYUI 세션 값을 쓰는 외부 ComfyUI 는
+            # 이 이름을 모른다 - Euler 로 보낸다.
+            params["sampler"] = "euler"
         return params
 
     @staticmethod
@@ -847,7 +1155,54 @@ class HeadlessGenerationService:
             "meta": None,
         }, name="web_headless")
 
+    def _capture_pe_preset(self, params: dict[str, Any], api_mode: str) -> None:
+        """History provenance, captured once at dispatch, never a wire parameter."""
+        params.pop("_pe_preset", None)
+        if (api_mode != "NAI" or is_special_request(params, self._to_bool)
+                or params.get("image_bytes") is not None
+                or self.is_sequence_command_text(params.get("_raw_input"))):
+            return
+        try:
+            from core.prompt_engineering_settings import get_prompt_engineering_store
+
+            store = get_prompt_engineering_store(self.context)
+            name = str(store.state("NAI").get("current_preset") or "")
+            settings = store.collect_settings("NAI")
+            if name:
+                params["_pe_preset"] = {
+                    "name": name,
+                    "pre": str(settings.get("pre_prompt") or ""),
+                    "post": str(settings.get("post_prompt") or ""),
+                }
+        except Exception:
+            pass
+
+    def _capture_linked_artist(self, params: dict[str, Any], prompt_run_id: str) -> None:
+        """[메인 랜덤 버튼 연결] 이 이 프롬프트에 붙인 작가를 요청에 싣는다 - 히스토리가 그림마다 작가를 안다.
+
+        Auto Gen 은 다음 컷을 미리 만들므로 '마지막으로 뽑힌 작가' 는 보이는 그림의 작가가 아닐 수 있다.
+        그래서 요청을 만드는 지금 **같은 prompt run** 의 맥락에서만 옮긴다. 손으로 고쳐 작가를 지웠으면 싣지 않는다."""
+        params.pop("_linked_artist", None)       # 리플레이가 실어 온 옛 값은 이 요청의 것이 아니다
+        if not prompt_run_id:
+            return
+        ctx = getattr(self.context, "current_prompt_context", None)
+        meta = getattr(ctx, "metadata", None) if ctx is not None else None
+        if not isinstance(meta, dict) or str(meta.get("prompt_run_id") or "") != str(prompt_run_id):
+            return
+        linked = meta.get("linked_artist")
+        artist = str((linked or {}).get("artist") or "").strip() if isinstance(linked, dict) else ""
+        if not artist:
+            return
+        # 최종 서식이 괄호를 이스케이프한다(`nns \(sobchan\)`) - 역슬래시를 떼고 견준다.
+        prompt = str(params.get("input") or params.get("_raw_input") or "").replace("\\", "").casefold()
+        if artist.replace("\\", "").casefold() not in prompt:
+            return
+        params["_linked_artist"] = {"artist": artist, "weight": linked.get("weight")}
+
     def _prompt_run_id_for_command(self, command: dict[str, Any], params: dict[str, Any]) -> str:
+        # Matching the main text must never replay another run's conditional negative.
+        if params.get("preset_bench_request"):
+            return ""
         explicit = (
             command.get("prompt_run_id")
             or command.get("promptRunId")
@@ -898,7 +1253,12 @@ class HeadlessGenerationService:
         ops = self._conditional_negative_ops(prompt_run_id)
         if not ops:
             return
-        negative = str(params.get("negative_prompt") or "")
+        params["negative_prompt"] = self.merge_negative_ops(str(params.get("negative_prompt") or ""), ops)
+        params["_conditional_negative_applied"] = True
+
+    @staticmethod
+    def merge_negative_ops(negative: str, ops: list[dict[str, Any]]) -> str:
+        """Shared ordered set/append semantics for generation and Test previews."""
         for op in ops:
             kind = str(op.get("op") or "")
             tags = [str(tag).strip() for tag in (op.get("tags") or []) if str(tag).strip()]
@@ -910,8 +1270,7 @@ class HeadlessGenerationService:
                 if fresh:
                     joined = ", ".join(fresh)
                     negative = f"{negative}, {joined}" if negative.strip() else joined
-        params["negative_prompt"] = negative
-        params["_conditional_negative_applied"] = True
+        return negative
 
     def _conditional_negative_ops(self, prompt_run_id: str) -> list[dict[str, Any]]:
         if not prompt_run_id:
@@ -954,6 +1313,11 @@ class HeadlessGenerationService:
             or params.get("requestId")
             or ""
         )
+        # A manually edited prompt no longer belongs to the previous Random run.
+        # Evaluate only neg actions on this request, never replay the main pipeline.
+        from core.conditional_prompt_runtime import ConditionalPromptHeadlessHook
+
+        negative_ops = ConditionalPromptHeadlessHook(self.context).direct_negative_ops(params)
         run = starter(
             source="direct_generation",
             source_row=source_row,
@@ -967,6 +1331,8 @@ class HeadlessGenerationService:
             metadata={
                 "prompt_source": "direct_generation",
                 "api_mode": params.get("api_mode", ""),
+                "conditional_negative_ops": negative_ops,
+                "conditional_evaluation_scope": "request_negative_only",
             },
         )
         return run.prompt_run_id
@@ -976,6 +1342,45 @@ class HeadlessGenerationService:
             return 100
         priority = self._to_int(command.get("priority"), 0)
         return max(0, priority)
+
+    # 요청이 캐릭터를 직접 정한 경우 - 이 요청은 메인 슬롯을 읽지 않는다(api_service 의 캐릭터 출처 분기와 같은 목록).
+    _EXPLICIT_CHARACTER_KEYS = (
+        "_session_pool_character", "_session_pool_characters", "_temporary_character",
+        "sketchbook_character_prompts", "characters", "character_asset_request",
+        "_skip_character_late_binding", "_reference_inset_skip_characters",
+        "_inpaint_session_characters",
+    )
+
+    def _capture_queued_characters(self, params: dict[str, Any], api_mode: str,
+                                   shared_capture: dict | None = None, *, share_roll: bool = False) -> None:
+        """누른 순간의 캐릭터 설정을 요청에 떠 둔다(사용자 제보 2026-11-02).
+
+        메인 프롬프트는 누를 때의 글이 요청에 실려 나가는데, 캐릭터는 실행 직전에 지금 설정에서 읽혀
+        생성 중에 고친 캐릭터가 이미 쌓인 장에 들어갔다. 실행 쪽(api_service 5-1)이 이 사본으로 푼다.
+        ⚠️ 밖에서 온 같은 키는 믿지 않는다 - 늘 지우고 새로 뜬다(Enhance 등이 옛 params 를 통째로 싣는다).
+        ⚠️ 뜨지 못하면(캐릭터 서비스가 없는 맥락) 예전처럼 실행 때 읽는다.
+        """
+        from core.character_settings import QUEUED_CHARACTER_CAPTURE_KEY, capture_queued_characters
+
+        params.pop(QUEUED_CHARACTER_CAPTURE_KEY, None)
+        if api_mode != "NAI" or any(params.get(key) for key in self._EXPLICIT_CHARACTER_KEYS):
+            return
+        if shared_capture is not None:
+            # 시퀀스의 뒤 컷 - 첫 컷과 **같은 사본 객체**를 든다. 첫 컷이 굴리면 그 값을 사본에 적고(`shared_roll`)
+            # 뒤 컷이 그것을 쓴다(api_service 5-1).
+            params[QUEUED_CHARACTER_CAPTURE_KEY] = shared_capture
+            return
+        try:
+            capture = capture_queued_characters(self.context, params.get("api_mode") or api_mode)
+        except Exception as exc:  # noqa: BLE001 - 사본 실패가 생성을 막지 않는다(실행 때 읽기로 돌아간다)
+            print(f"Headless Remote: queued character capture failed: {exc}", flush=True)
+            capture = None
+        if capture is not None:
+            if share_roll:
+                # 시퀀스 첫 컷 - 큐에 들어가기 **전에** 표식을 단다. 러너가 이미 돌고 있으면 넣자마자 실행돼서,
+                # 넣은 뒤에 달면 첫 컷의 굴림이 공유되지 않는다(Codex 리뷰 2차: ROLL_1/ROLL_2/ROLL_2).
+                capture["share_roll"] = True
+            params[QUEUED_CHARACTER_CAPTURE_KEY] = capture
 
     def _extract_nai_data(
         self,
@@ -987,10 +1392,14 @@ class HeadlessGenerationService:
         nai_characters = None
         nai_vibe_transfer = None
         nai_character_reference = None
+        # ⚠️ 캐릭터 실패는 **삼키면 안 된다.** 예전에는 여기서 None 으로 눕혔는데,
+        #    그러면 캐릭터가 하나 빠지는 것이 아니라 **통째로 빠진 채** 그림이 나간다
+        #    (실측: 슬롯 6개 -> ValueError -> None -> 캐릭터 0명으로 생성).
+        #    사용자는 Anlas 를 쓰고 엉뚱한 그림을 받는다. 위로 올려 생성을 막는다.
         try:
             nai_characters = NAICharacterData.from_params(params)
-        except Exception:
-            nai_characters = None
+        except ValueError as exc:
+            raise NaiCharacterDataError(str(exc)) from exc
         try:
             nai_vibe_transfer = NAIVibeTransferData.from_params(params)
         except Exception:

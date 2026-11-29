@@ -51,6 +51,9 @@ def initialize_web_session_context(context: Any) -> None:
     initialize_runtime_state(context)
     apply_remote_ui_state(context)
     ensure_first_run_recommended_preset(context)
+    # Restore bypasses set_param("model"). Reuse its capability-based cleanup
+    # before the first module snapshot; future model support needs no V5 special case.
+    context._remote_state_service()._disable_unsupported_reference_frames("model")
     attach_wildcard_manager_context(context)
 
     if context.api_config_service is None:
@@ -105,6 +108,7 @@ def attach_wildcard_manager_context(context: Any) -> None:
 
 
 def create_api_config_service(context: Any) -> ApiConfigService:
+    from core.anima_engine import integration
     cloudflared_bin_dir = (
         context.runtime_paths.downloads_dir / "cloudflared"
         if context.runtime_paths is not None else None
@@ -124,6 +128,7 @@ def create_api_config_service(context: Any) -> ApiConfigService:
     )
     return ApiConfigService(
         context.secure_token_manager,
+        managed_ready=lambda: integration.managed_ready(context),
         cloudflared=cloudflared,
         # 진입점(NAIA_web_headless)이 기록한 실제 바인드 호스트. 키가 없으면
         # 패키지/포터블 기본(0.0.0.0)으로 간주해 LAN 링크를 노출한다.

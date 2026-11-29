@@ -8,6 +8,7 @@ import io
 from typing import Dict, Any, List, Optional, Set, Union
 from PIL import Image
 from pathlib import Path
+from types import SimpleNamespace
 try:
     import piexif
     import piexif.helper
@@ -15,6 +16,33 @@ try:
 except ImportError:
     PIEXIF_AVAILABLE = False
     print("Warning: piexif not available, EXIF metadata extraction limited")
+
+
+def _wrapped_png_texts(text: str) -> Optional[dict]:
+    if not text.lstrip().startswith("{"):
+        return None
+    try:
+        chunks = json.loads(text).get("naia_png_text")
+    except (ValueError, RecursionError):
+        return None
+    return chunks if isinstance(chunks, dict) else None
+
+
+def _decode_sub_ifd_comment(raw: bytes) -> str:
+    prefix, data = raw[:8], raw[8:]
+    # piexif defaults to UTF-16BE, but NAIA writes its wrapper as UTF-16LE.
+    # Restrict the override to that wrapper so existing WebUI files are unchanged.
+    if prefix == b"UNICODE\0" and data.startswith(b"{\0"):
+        candidate = data.decode("utf-16le", errors="replace")
+        if _wrapped_png_texts(candidate) is not None:
+            return candidate
+    if PIEXIF_AVAILABLE:
+        return piexif.helper.UserComment.load(raw)
+    encoding = {b"ASCII\0\0\0": "ascii", b"JIS\0\0\0\0\0": "shift_jis",
+                b"UNICODE\0": "utf-16be"}.get(prefix)
+    if not encoding:
+        raise ValueError("unknown EXIF UserComment prefix")
+    return data.decode(encoding, errors="replace")
 
 
 class ImageMetadataExtractor:
@@ -78,52 +106,22 @@ class ImageMetadataExtractor:
             else:
                 img = image_path
 
-            # NovelAI 메타데이터도 포함
-            result = {}
             info = img.info or {}
-
-            # img.info의 모든 필드를 먼저 수집
-            if hasattr(img, 'info') and info:
-                result.update(info)
-            
-            # 1. parameters 필드 확인 (Stable Diffusion WebUI) - 우선순위 높음
-            if any(key in info for key in ('prompt', 'workflow', 'workflow_api')):
-                parsed = ImageMetadataExtractor._parse_comfyui_metadata(info, img)
-                if parsed:
-                    result.update(parsed)
-
-            if any(key in info for key in ('naia_generation_params', 'naia_prompt_context', 'naia_api_metadata')):
-                parsed = ImageMetadataExtractor._parse_naia_metadata(info, img)
-                if parsed:
-                    result.update(parsed)
-
-            if 'parameters' in info:
-                parsed = ImageMetadataExtractor._parse_parameters(info['parameters'])
-                if parsed:
-                    result.update(parsed)
-            
-            # 2. EXIF 데이터 확인 (WebUI JPEG/PNG)
+            # PIL can discover post-IDAT chunks while getexif() loads a PNG.
+            # Only Comment/comment were consulted after that load in the original.
+            initial = dict(info)
+            size = getattr(img, 'size', None)
+            exif_text = None
             if 'exif' in info or hasattr(img, 'getexif'):
-                exif_data = ImageMetadataExtractor._extract_from_exif(img)
-                if exif_data:
-                    result.update(exif_data)
-            
-            # 3. Comment 필드 확인 (NovelAI 등)
-            if 'Comment' in info:
-                parsed = ImageMetadataExtractor._parse_comment(info['Comment'])
-                if parsed:
-                    result.update(parsed)
-            
-            # 4. GIF comment field
-            if 'comment' in info:
-                comment = info['comment']
-                if isinstance(comment, bytes):
-                    comment = comment.decode('utf8', errors="ignore")
-                if comment:
-                    parsed = ImageMetadataExtractor._parse_parameters(comment)
-                    if parsed:
-                        result.update(parsed)
-            
+                exif_text = ImageMetadataExtractor._read_exif_text(img)
+            if any(initial.get(k) is not info.get(k) for k in ('Comment', 'comment')):
+                early = {k: v for k, v in initial.items() if k not in ('Comment', 'comment')}
+                result = initial
+                result.update(parse_metadata_texts(early, exif_text, size) or {})
+                _merge_comments(result, info)
+            else:
+                result = parse_metadata_texts(initial, exif_text, size) or {}
+
             # 5. Stealth PNG 확인
             if img.mode == 'RGBA':
                 stealth_data = ImageMetadataExtractor._read_stealth_pnginfo(img)
@@ -279,6 +277,11 @@ class ImageMetadataExtractor:
             value = sampler_inputs.get(source_key)
             if value is not None:
                 parameters[target_key] = value
+        # 관리형 ANIMA 의 Euler + SPD(2026-11-06) - 엔진엔 euler + spd_scale < 1 로 간다. 되읽을 때 NAIA 이름으로 돌려
+        # 불러오기 · 다시 생성이 SPD 를 잃지 않게 한다.
+        if (sampler_node.get('class_type') == 'SpectrumSPDKSampler' and parameters.get('sampler') == 'euler'
+                and isinstance(sampler_inputs.get('spd_scale'), (int, float)) and sampler_inputs['spd_scale'] < 1):
+            parameters['sampler'] = 'euler_spd'
 
         if latent_node:
             latent_inputs = latent_node.get('inputs', {})
@@ -552,7 +555,7 @@ class ImageMetadataExtractor:
     def _find_primary_comfyui_sampler(nodes_by_id: Dict[str, Dict[str, Any]]) -> Optional[str]:
         """Find the sampler that feeds the main decode/output chain."""
         output_types = {'PreviewImage', 'SaveImage'}
-        sampler_types = {'KSampler', 'SamplerCustom'}
+        sampler_types = {'KSampler', 'SamplerCustom', 'SpectrumSPDKSampler'}
 
         for output_type in output_types:
             for node in nodes_by_id.values():
@@ -816,11 +819,19 @@ class ImageMetadataExtractor:
     @staticmethod
     def _extract_from_exif(img: Image.Image) -> Optional[Dict[str, Any]]:
         """EXIF 데이터에서 메타데이터 추출 - WebUI 호환"""
+        text = ImageMetadataExtractor._read_exif_text(img)
+        return parse_metadata_texts({}, text, img.size) if text else None
+
+    @staticmethod
+    def _read_exif_text(img: Image.Image) -> Optional[str]:
         try:
             # WebUI style EXIF extraction
             if PIEXIF_AVAILABLE and hasattr(img, 'info') and 'exif' in img.info:
                 exif_data = img.info['exif']
                 try:
+                    if exif_data.startswith((b"II*\0", b"MM\0*")):
+                        # WebP stores a bare TIFF; piexif also accepts the EXIF envelope.
+                        exif_data = b"Exif\0\0" + exif_data
                     exif = piexif.load(exif_data)
                     user_comment = (exif or {}).get("Exif", {}).get(piexif.ExifIFD.UserComment, b'')
                     
@@ -828,7 +839,7 @@ class ImageMetadataExtractor:
                         geninfo = None
                         try:
                             # Try piexif.helper first (AUTOMATIC1111 standard)
-                            geninfo = piexif.helper.UserComment.load(user_comment)
+                            geninfo = _decode_sub_ifd_comment(user_comment)
                         except ValueError:
                             # Fallback: UTF-8 decoding
                             try:
@@ -841,7 +852,7 @@ class ImageMetadataExtractor:
                         
                         if geninfo:
                             # Parse WebUI format parameters
-                            return ImageMetadataExtractor._parse_parameters(geninfo)
+                            return geninfo
                             
                 except Exception as e:
                     print(f"EXIF piexif parsing error: {e}")
@@ -863,17 +874,25 @@ class ImageMetadataExtractor:
                                 comment_text = user_comment
                             
                             if comment_text and comment_text.strip():
-                                return ImageMetadataExtractor._parse_parameters(comment_text)
+                                return comment_text
                         except Exception as e:
                             print(f"EXIF UserComment extraction failed: {e}")
                 
+                if 0x8769 in exif:
+                    user_comment = exif.get_ifd(0x8769).get(0x9286)
+                    if isinstance(user_comment, bytes) and user_comment:
+                        try:
+                            return _decode_sub_ifd_comment(user_comment)
+                        except ValueError:
+                            pass
+
                 # Check other EXIF tags
                 for tag_id, value in exif.items():
                     if isinstance(value, bytes):
                         try:
                             decoded = value.decode('utf-8', errors='ignore')
                             if 'prompt' in decoded.lower() or 'negative' in decoded.lower():
-                                return ImageMetadataExtractor._parse_parameters(decoded)
+                                return decoded
                         except:
                             continue
             
@@ -980,11 +999,12 @@ class ImageMetadataExtractor:
                             parsed['Comment'] = json.loads(parsed['Comment'])
                         except:
                             pass  # Comment가 JSON이 아니면 그대로 유지
-                    return parsed
+                    return ImageMetadataExtractor._lift_stealth_nai_comment(parsed)
                 except json.JSONDecodeError:
                     # 실패하면 백슬래시 제거 후 재시도 (구형 호환성)
                     try:
-                        return json.loads(data.replace("\\", ""))
+                        return ImageMetadataExtractor._lift_stealth_nai_comment(
+                            json.loads(data.replace("\\", "")))
                     except:
                         pass
         except Exception as e:
@@ -992,7 +1012,33 @@ class ImageMetadataExtractor:
 
         # NAI 형식으로 파싱 시도
         return ImageMetadataExtractor._parse_nai_format(data)
-    
+
+    @staticmethod
+    def _lift_stealth_nai_comment(parsed: Any) -> Any:
+        """스텔스 PNG 의 NAI 메타를 tEXt `Comment` 길과 **같은 모양**으로 편다.
+
+        스텔스 페이로드는 `{Software, Source, Description, Comment: {...}}` 봉투다. 예전에는
+        봉투를 그대로 돌려줘서 `prompt` · `uc` · `v4_prompt` · `characters` 가 전부
+        `Comment` 안에만 있었다. tEXt 청크가 살아 있는 그림은 3번 길이 먼저 펴 주므로
+        티가 안 났고, **청크가 벗겨지고 알파만 남은 그림**(커뮤니티 재업로드 등)에서만
+        백엔드 소비자가 빈 값을 읽었다 - 인페인트 창의 메인 · 가상 캐릭터 프롬프트가
+        통째로 비었다(사용자 제보 2026-10-09). 화면 쪽 뷰어는 `Comment` 안을 직접 읽어서
+        멀쩡해 보였다.
+
+        ⚠️ 펴는 일은 `_normalize_nai_comment_data` 하나가 한다 - 여기서 따로 짜면 두 길이
+           갈린다. 봉투 없이 Comment 본문만 든 페이로드(`v4_prompt` 가 맨 위)도 같이 편다.
+        """
+        if not isinstance(parsed, dict):
+            return parsed
+        comment = parsed.get('Comment')
+        if not isinstance(comment, dict):
+            if not isinstance(parsed.get('v4_prompt'), dict):
+                return parsed
+            comment = parsed
+        lifted = dict(parsed)
+        lifted.update(ImageMetadataExtractor._normalize_nai_comment_data(comment))
+        return lifted
+
     @staticmethod
     def detect_software(metadata: Dict[str, Any]) -> str:
         """메타데이터에서 소프트웨어 타입 감지"""
@@ -1015,6 +1061,53 @@ class ImageMetadataExtractor:
             return 'comfyui'
 
         return 'unknown'
+
+
+def parse_metadata_texts(
+    texts: dict[str, str], exif_user_comment: str | None = None,
+    size: tuple[int, int] | None = None,
+) -> dict | None:
+    """Interpret raw header fields in extractor precedence order; never inspect pixels."""
+    parser = ImageMetadataExtractor
+    if exif_user_comment:
+        wrapped = _wrapped_png_texts(exif_user_comment)
+        if wrapped is not None:
+            texts = {**wrapped, **texts}
+            exif_user_comment = None
+    result = dict(texts)
+    image = SimpleNamespace(size=size, width=size[0], height=size[1]) if size else None
+    graph_sampler = None
+    if any(key in texts for key in ('prompt', 'workflow', 'workflow_api')):
+        parsed = parser._parse_comfyui_metadata(texts, image)
+        if parsed:
+            result.update(parsed)
+            graph_sampler = (parsed.get('parameters') or {}).get('sampler')
+    if any(key in texts for key in ('naia_generation_params', 'naia_prompt_context', 'naia_api_metadata')):
+        parsed = parser._parse_naia_metadata(texts, image)
+        if parsed:
+            result.update(parsed)
+            # Older NAIA chunks say Euler even when the graph ran with SPD.
+            merged = result.get('parameters')
+            if graph_sampler == 'euler_spd' and isinstance(merged, dict):
+                for key in ('sampler', 'sampler_name'):
+                    if merged.get(key) == 'euler':
+                        merged[key] = 'euler_spd'
+    if 'parameters' in texts:
+        result.update(parser._parse_parameters(texts['parameters']) or {})
+    if exif_user_comment:
+        result.update(parser._parse_parameters(exif_user_comment) or {})
+    _merge_comments(result, texts)
+    return result or None
+
+
+def _merge_comments(result: dict, info: dict) -> None:
+    if 'Comment' in info:
+        result.update(ImageMetadataExtractor._parse_comment(info['Comment']) or {})
+    comment = info.get('comment')
+    if isinstance(comment, bytes):  # PIL GIF info retains the original binary field.
+        comment = comment.decode('utf8', errors='ignore')
+    if comment:
+        result.update(ImageMetadataExtractor._parse_parameters(comment) or {})
 
 
 def json_safe_generation_params(value: Any, _depth: int = 0) -> Any:
@@ -1135,7 +1228,7 @@ def character_prompts_from_embedded(embedded: Optional[Dict[str, Any]]) -> list:
                         position = None
             slots.append({'prompt': prompt, 'uc': uc, 'active': True, 'position': position})
     else:
-        # v4 원본이 없는 그림(스텔스 PNG · 외부 도구)은 압축된 목록밖에 없다. 이때는
+        # v4 원본이 없는 그림(정규식으로 긁은 옛 형식 · 외부 도구)은 압축된 목록밖에 없다. 이때는
         # 좌표를 아예 쓰지 않는다 - 자리가 맞는지 보증할 방법이 없기 때문이다.
         texts = embedded.get('characters') or []
         ucs = embedded.get('characters_uc') or []

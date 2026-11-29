@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import dataclass, field
 import os
+import random
+import threading
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
 from typing import Any
-import weakref
 
 import pandas as pd
 
@@ -53,6 +54,10 @@ class HeadlessRandomPromptResult:
     detected_resolution: tuple[int, int] | None = None
     reset_resolution_detected: bool = False
     extra_messages: list[dict[str, Any]] = field(default_factory=list)
+    event_map_revision: int | None = None
+    draft_rev: int | None = None
+    # [메인 랜덤 버튼 연결] 이 무작위로 뽑은 작가 - 화면(아티스트 창)이 그 작가로 격자를 넘겨 고른다.
+    random_artist: dict[str, Any] | None = None
 
     def websocket_payload(self) -> dict[str, Any]:
         if not self.success:
@@ -72,6 +77,8 @@ class HeadlessRandomPromptResult:
         if self.random_request_id:
             payload["random_request_id"] = self.random_request_id
             payload["requestId"] = self.random_request_id
+        if self.random_artist:
+            payload["random_artist"] = dict(self.random_artist)
         if self.prompt_run_id:
             payload["prompt_run_id"] = self.prompt_run_id
             payload["promptRunId"] = self.prompt_run_id
@@ -81,9 +88,22 @@ class HeadlessRandomPromptResult:
             payload["resolution"] = f"{width} x {height}"
         context_metadata = getattr(self.context, "metadata", None) if self.context is not None else None
         if isinstance(context_metadata, dict):
+            # [메인 랜덤 버튼 연결] 이 이 글에 붙인 작가 - 출처(탭 · 관심 · 그룹 · 고정)와 상관없이 싣는다. 결과 화면 작가 패널이
+            # 그림이 나오기 전에 '다음' 작가로 보인다(사용자 지정 2026-11-14). `random_artist`(탭에서 뽑았을 때만 ·
+            # 아티스트 창 격자 넘기기)와는 따로다 - 그것을 넓히면 관심 · 그룹 · 고정에서도 격자가 넘어간다.
+            linked = context_metadata.get("linked_artist")
+            if isinstance(linked, dict) and str(linked.get("artist") or "").strip():
+                payload["linked_artist"] = {"artist": str(linked["artist"]).strip(), "weight": linked.get("weight")}
             from core.headless_prompt_engineering_service import HeadlessPromptEngineeringService
 
             payload["debug_snapshot"] = HeadlessPromptEngineeringService._debug_snapshot_from_metadata(context_metadata)
+            # `<와일드카드>` 는 Random 에서도 펼쳐진다 - 디버그 1차에 실어 생성 전에도 보이게 한다(사용자 제보 2026-10-17).
+            # 생성하면 그림의 기록(같은 모양)이 이것을 대신한다 - 생성 때 다시 굴리는 캐릭터 슬롯은 거기서 바뀐다.
+            from core.headless_prompt_engineering_service import wildcard_trace_from_context
+
+            wildcards = wildcard_trace_from_context(self.context)
+            if wildcards:
+                payload["debug_snapshot"]["wildcards"] = wildcards
         return payload
 
 
@@ -105,6 +125,42 @@ def ensure_filter_data_manager(context):
         pass
     return getattr(context, "filter_data_manager", None)
 
+def pipeline_swap_lock(context: Any) -> Any:
+    """공용 current_prompt_context/current_source_row 를 잠깐 바꿔 두는 부작용 없는 파이프라인 실행과,
+    그 값을 읽는 생성 조립(execute_request)이 함께 쓰는 잠금(컨텍스트당 하나)."""
+    lock = getattr(context, "_pipeline_swap_lock", None)
+    if lock is None:
+        with _SEARCH_POOL_LOCK_CREATE_GUARD:
+            lock = getattr(context, "_pipeline_swap_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                context._pipeline_swap_lock = lock
+    return lock
+
+
+# [메인 랜덤 버튼 연결] 의 작가 토큰 - 생성 한 번(한 스레드)에만 산다. PE 훅이 `current_random_artist_token()` 으로 읽는다.
+_RANDOM_ARTIST = threading.local()
+
+
+def current_random_artist_token() -> str:
+    return str(getattr(_RANDOM_ARTIST, "token", None) or "")
+
+
+def current_random_artist_exclusive() -> bool:
+    """[다른 작가 숨김](결과 화면 작가 패널 · 2026-11-06) - 이번에 붙이는 작가만 남기고 다른 작가를 걷는가."""
+    picked = getattr(_RANDOM_ARTIST, "picked", None)
+    return isinstance(picked, dict) and picked.get("exclusive") is True
+
+
+def current_random_artist() -> dict[str, Any] | None:
+    """지금 붙이는 작가 {artist, weight} - PE 훅이 프롬프트 맥락에 적는다(히스토리가 그림마다 작가를 안다)."""
+    picked = getattr(_RANDOM_ARTIST, "picked", None)
+    artist = str((picked or {}).get("artist") or "").strip() if isinstance(picked, dict) else ""
+    if not artist:
+        return None
+    return {"artist": artist, "weight": picked.get("weight")}
+
+
 class HeadlessRandomPromptService:
     """Generate Remote Web random prompts without RemoteBridge or Qt widgets."""
 
@@ -115,6 +171,13 @@ class HeadlessRandomPromptService:
 
     def warmup(self) -> bool:
         """Preload the expensive headless prompt runtime without generating."""
+        self.context._search_warmup_active = True
+        try:
+            return self._warmup_search_runtime()
+        finally:
+            self.context._search_warmup_active = False
+
+    def _warmup_search_runtime(self) -> bool:
 
         self._ensure_headless_runtime()
         # announce=True: stream chunk progress so a large startup pool shows the
@@ -132,6 +195,57 @@ class HeadlessRandomPromptService:
                 ])
         return ready
 
+    @staticmethod
+    def _combo_ratings(value: Any) -> set[str]:
+        """조합의 등급 - 이벤트 맵 연결은 'g,s' 글, 스테이징은 ['g', 's'] 목록이다."""
+        if isinstance(value, (list, tuple, set)):
+            return {str(v).strip()[:1] for v in value if str(v).strip()}
+        return set(str(value or "").replace(",", "").replace(" ", ""))
+
+    @staticmethod
+    def _staging_sample(service: Any, store: Any, label: str) -> tuple[list, dict, list]:
+        """[ST Random] - 스테이징 조합 중 **맞는 게시물이 있는 것** 하나를 같은 확률로 골라 그 게시물 하나.
+
+        조합을 섞어 차례로 해 보고 처음 나온 것을 쓴다(= 게시물이 있는 조합들 사이에서 같은 확률). 넣은 뒤 영구 제외가
+        늘었거나 색인이 바뀌어 0건이 된 조합을 뽑아도 실패로 끝내지 않는다 - 실패하면 Auto Gen 이 꺼진다(리뷰 2026-10-14).
+        조합은 **목록 그대로** 넘긴다 - 쉼표로 이었다 다시 자르면 쉼표가 든 태그가 갈라진다.
+        셋째 값 = 그 조합의 추가 프롬프트 태그(공통 · 개별 · 방식 - 뽑은 **뒤** 읽은 파일 기준, 사용자 지시 2026-10-19).
+        """
+        from core.event_map.extra_prompt import resolve
+        from core.event_map.service import MapQueryError
+        items = [r for r in store.list()["items"] if r.get("enabled", True)]   # 꺼진 조합은 후보가 아니다
+        if not items:
+            raise MapQueryError("no_match", f"{label}: 켜진 스테이징 조합이 없습니다.")
+        random.shuffle(items)
+        for item in items:
+            combo = {k: list(item["selection"].get(k) or []) for k in ("pins", "exclude", "ratings", "persons")}
+            if item["selection"].get("filters"):
+                combo["filters"] = item["selection"]["filters"]
+            if item["selection"].get("compress"):   # 압축한 조합 = 이벤트 단위로 뽑는다
+                combo["compress"] = item["selection"]["compress"]
+                if item["selection"].get("compress_cut"):
+                    combo["compress_cut"] = item["selection"]["compress_cut"]
+                if item["selection"].get("compress_output"):
+                    combo["compress_output"] = item["selection"]["compress_output"]
+            try:
+                body = service.sample(**combo, n=1, permanent=True)
+            except MapQueryError as exc:
+                if exc.code in ("bad_rating", "bad_person", "too_many_pins", "too_many_exclude", "bad_request"):
+                    continue   # 이 조합만 못 쓴다 - 다음 조합
+                raise          # 색인이 없다 등 - 어느 조합으로도 안 된다
+            samples = body.get("samples") or []
+            if not samples:
+                continue
+            # 뽑는 사이에 이 조합을 [제외] 했으면 버리고 다음 조합으로(리뷰 2026-10-14). 연결 판 번호를 올려 취소하면
+            # 실패로 끝나 Auto Gen 이 꺼지므로 그 길은 쓰지 않는다.
+            # 그 사이에 끈 조합도 같다(Codex 3차 2026-10-15).
+            now = store.list()
+            row = next((r for r in now["items"] if r["id"] == item["id"] and r.get("enabled", True)), None)
+            if row is None:
+                continue
+            return samples, combo, resolve(now.get("extra"), row.get("extra"))
+        raise MapQueryError("no_match", f"{label}: 스테이징된 조합 모두 맞는 게시물이 없습니다.")
+
     def generate(
         self,
         *,
@@ -140,6 +254,119 @@ class HeadlessRandomPromptService:
         random_request_id: str = "",
         source_row_override: Any = None,
     ) -> HeadlessRandomPromptResult:
+        """메인 Random. [메인 랜덤 버튼 연결](아티스트 리모컨 · 사용자 지시 2026-10-19)이 켜져 있으면 이번 한 번만
+        뽑은 작가를 PE 프리픽스 앞에 얹는다(`random_artist_link`).
+        ⚠️ 부른 쪽이 이미 PE 오버라이드를 걸었으면(아티스트 창 · 외부 ComfyUI) 얹지 않는다 - 그쪽이 작가를 정했다."""
+        owner = getattr(self.context, "prompt_owner_gen", 0)
+        from core.event_map.draft import active, session
+        from core.event_map.random_link import link_state
+        link = link_state(self.context)
+        if link.get("enabled") and link.get("mode") == "draft":
+            from core.event_map.service import MapQueryError
+            try:
+                with self.random_artist_link() as picked:
+                    return self.attach_random_artist(session(self.context).random(random_request_id, overrides=overrides), picked)
+            except MapQueryError as exc:
+                return HeadlessRandomPromptResult(False, error=str(exc), random_request_id=random_request_id,
+                                                 event_map_revision=link["revision"])
+        with self.random_artist_link() as picked:
+            with pipeline_swap_lock(self.context):
+                if owner != getattr(self.context, "prompt_owner_gen", 0) or active(self.context):
+                    return HeadlessRandomPromptResult(False, error="cancelled", random_request_id=random_request_id)
+                result = self._generate(active_ratings=active_ratings, overrides=overrides,
+                                        random_request_id=random_request_id, source_row_override=source_row_override)
+                return self.attach_random_artist(result, picked)
+
+    @staticmethod
+    def attach_random_artist(result, picked):
+        """무작위로 뽑은 작가면 결과에 싣는다(화면이 그 작가를 고른다). 고른 작가를 붙인 것이면 화면이 이미 그것을 보고 있다."""
+        if isinstance(picked, dict) and picked.get("pick") and getattr(result, "success", False):
+            result.random_artist = {key: picked.get(key) for key in ("artist", "weight", "page", "image_url")}
+        return result
+
+    @contextmanager
+    def random_artist_link(self):
+        """[메인 랜덤 버튼 연결] - 켜져 있으면 이 안에서 한 번만 뽑은 작가 토큰을 **이 스레드에만** 싣는다. PE 훅이 그 토큰을
+        프리픽스 맨 앞에 붙인다(`core.prompt_engineering_runtime`).
+        메인 Random(`generate`)과 Auto Gen 이 미리 만드는 다음 컷(`generation_runner._prefetch_v2_cut`)이 같이 쓴다 -
+        미리 만든 컷을 수동 Random 이 그대로 가져가므로 한쪽만 걸면 작가가 빠진다(Codex 리뷰).
+        ⚠️ 공용 `session_p_eng_override` 를 쓰지 않는다 - 겹친 요청끼리 되돌리기가 엇갈려 오버라이드가 남았고, PE 설정을
+           미리 베껴 두어 `*randomized` 프리셋이 한 번 늦게 먹었다(Codex 재리뷰)."""
+        provider = getattr(self.context, "random_artist_override_provider", None)
+        picked = None
+        if callable(provider) and getattr(self.context, "session_p_eng_override", None) is None:
+            try:
+                picked = provider()
+            except Exception as exc:
+                print(f"[WARN] random artist link skipped: {type(exc).__name__}")
+        if isinstance(picked, str):            # 옛 공급자(토큰만) 호환
+            picked = {"token": picked, "pick": False}
+        token = str((picked or {}).get("token") or "")
+        if not token:
+            yield None
+            return
+        previous = getattr(_RANDOM_ARTIST, "token", None)
+        previous_picked = getattr(_RANDOM_ARTIST, "picked", None)
+        _RANDOM_ARTIST.token = token
+        _RANDOM_ARTIST.picked = picked
+        try:
+            yield picked
+        finally:
+            _RANDOM_ARTIST.token = previous
+            _RANDOM_ARTIST.picked = previous_picked
+
+    def _generate(
+        self,
+        *,
+        active_ratings: set[str] | None = None,
+        overrides: dict[str, Any] | None = None,
+        random_request_id: str = "",
+        source_row_override: Any = None,
+    ) -> HeadlessRandomPromptResult:
+        from core.event_map.random_link import ensure_event_map_service, link_state, staging_store
+        link = link_state(self.context)
+        if link["enabled"]:
+            from core.event_map.service import MapQueryError
+            revision = link["revision"]
+            # 갈래: event = 이벤트 맵의 지금 조합(EV Random) · staging = 스테이징 풀에서 조합 하나(ST Random).
+            label = "ST Random" if link.get("mode") == "staging" else "EV Random"
+            if link.get("pending"):
+                return HeadlessRandomPromptResult(False, error=f"{label}: 선택 조건을 반영하는 중입니다.",
+                                                 event_map_revision=revision)
+            stream = getattr(self.context, "event_stream_runtime", None)
+            if getattr(stream, "is_active", False) or (overrides or {}).get("_storyteller_page"):
+                return HeadlessRandomPromptResult(False, error="Story 실행 중에는 랜덤 버튼 연결을 해제해주세요.",
+                                                 event_map_revision=revision)
+            try:
+                service = ensure_event_map_service(self.context)
+                extra: list = []
+                if link.get("mode") == "staging":
+                    samples, combo, extra = self._staging_sample(service, staging_store(self.context), label)
+                else:
+                    combo = {k: link.get(k, "") for k in ("pins", "exclude", "ratings", "persons", "compress",
+                                                          "compress_cut", "compress_output", "filters")}
+                    body = service.sample(**combo, n=1, permanent=True)
+                    samples = body.get("samples") or []
+                if not samples:
+                    raise MapQueryError("no_match", f"{label}: 이 조건에 맞는 게시물이 없습니다.")
+                if link_state(self.context)["revision"] != revision:
+                    raise MapQueryError("cancelled", f"{label}: 선택 조건이 변경되어 취소했습니다.")
+                sample = samples[0]
+                row = {"general": ", ".join(sample["tags"]),
+                       "rating": str(sample.get("partition") or "s")[:1],
+                       "character": None, "copyright": None, "artist": None, "meta": None,
+                       "event_map_combo": True}
+                if extra:   # 스테이징 추가 프롬프트 - 파이프라인이 PE 필터 뒤 · 와일드카드 앞에 붙인다(prompt_processor)
+                    row["staging_extra"] = extra
+                result = self.generate_from_source_row(
+                    row, overrides={**(overrides or {}), "wildcard_standalone": False},
+                    active_ratings=self._combo_ratings(combo.get("ratings")) or set(DEFAULT_RATINGS),
+                    random_request_id=random_request_id, source="random", update_context=True)
+                result.event_map_revision = revision
+                return result
+            except MapQueryError as exc:
+                return HeadlessRandomPromptResult(False, error=str(exc), random_request_id=random_request_id,
+                                                 event_map_revision=revision)
         settings = self._random_settings(overrides)
         ratings = self._normalize_ratings(active_ratings)
         self._ensure_headless_runtime()
@@ -152,6 +379,9 @@ class HeadlessRandomPromptService:
                 random_request_id=random_request_id,
                 rating_counts=self._rating_counts(),
             )
+
+        from core.event_compress import check_event_compress
+        check_event_compress(self.context)
 
         # source_row_override(외부 주입 = 프리페치 오버랩이 예약해 둔 행)가 있으면 story/
         # tag-filter 산정과 풀 pop을 건너뛴다 — 프리페치는 일반 Auto Gen 한정이라 story/
@@ -302,11 +532,43 @@ class HeadlessRandomPromptService:
         random_request_id: str = "",
         source: str = "result_reroll",
         update_context: bool = True,
+        roll_characters: bool = True,
+    ) -> HeadlessRandomPromptResult:
+        owner = getattr(self.context, "prompt_owner_gen", 0)
+        if update_context:
+            from core.event_map.draft import active
+            with pipeline_swap_lock(self.context):
+                if (owner != getattr(self.context, "prompt_owner_gen", 0)
+                        or (active(self.context) and source != "event_map_draft")):
+                    return HeadlessRandomPromptResult(False, error="cancelled", random_request_id=random_request_id)
+                return self._generate_from_source_row(
+                    source_row, active_ratings=active_ratings, overrides=overrides,
+                    random_request_id=random_request_id, source=source, update_context=True,
+                    roll_characters=roll_characters,
+                )
+        # 부작용 없는 실행(Auto Gen 다음 컷 미리 만들기)은 파이프라인 동안 공용 current_* 를 잠깐
+        # 바꿔 둔다. 그 사이 현재 컷의 전송 조립(execute_request)이 그 값을 읽지 않도록 잠근다.
+        with pipeline_swap_lock(self.context):
+            return self._generate_from_source_row(
+                source_row, active_ratings=active_ratings, overrides=overrides,
+                random_request_id=random_request_id, source=source, update_context=False,
+            )
+
+    def _generate_from_source_row(
+        self,
+        source_row: Any,
+        *,
+        active_ratings: set[str] | None,
+        overrides: dict[str, Any] | None,
+        random_request_id: str,
+        source: str,
+        update_context: bool,
+        roll_characters: bool = True,
     ) -> HeadlessRandomPromptResult:
         settings = self._random_settings(overrides)
         ratings = self._normalize_ratings(active_ratings)
         self._ensure_headless_runtime()
-        self._apply_character_settings(settings)
+        self._apply_character_settings(settings, roll_characters=roll_characters)
 
         normalized_source = self._normalize_source_row(source_row)
         if normalized_source is None:
@@ -406,6 +668,8 @@ class HeadlessRandomPromptService:
             sr = getattr(self.context, "search_results", None)
             if sr is None:
                 return None
+            from core.event_compress import check_event_compress
+            check_event_compress(self.context)
             return sr.pop_random_row(self._normalize_ratings(active_ratings))
         except Exception:
             return None
@@ -494,6 +758,11 @@ class HeadlessRandomPromptService:
                 self.context._tag_filter_revision = int(
                     getattr(self.context, "_tag_filter_revision", 0) or 0
                 ) + 1
+            self.context._tag_filter_consumption = int(
+                getattr(self.context, "_tag_filter_consumption", 0) or 0
+            ) + 1
+            from core.event_compress import notify_event_compress_state
+            notify_event_compress_state(self.context, consumption=True)
             return True
         except Exception as exc:
             safe_print(f"Headless Remote: tag filter consume update failed - {exc}", flush=True)
@@ -624,7 +893,7 @@ class HeadlessRandomPromptService:
                 return pd.Series(data)
         return None
 
-    def _apply_character_settings(self, settings: dict[str, Any]) -> None:
+    def _apply_character_settings(self, settings: dict[str, Any], *, roll_characters: bool = True) -> None:
         from core.character_settings import (
             read_character_roll_snapshot,
             read_reroll_on_generate,
@@ -641,7 +910,7 @@ class HeadlessRandomPromptService:
         #   - True: RANDOM does NOT touch the character wildcards (snapshot stays);
         #     Generate re-rolls once and updates the snapshot.
         # Either way we ALWAYS publish the (just-rolled or reused) snapshot into
-        # settings["characters"]/["uc"] so the random prompt + Ollama boost ground
+        # settings["characters"]/["uc"] so the random prompt grounds
         # on exactly the same characters Generate will use. The override-first and
         # active-frame checks live inside character_params_from_settings/roll_*, so a
         # disabled module / active conditional override is honored here too:
@@ -653,13 +922,11 @@ class HeadlessRandomPromptService:
         # frames, not the previous run's conditional result. Drop the stale conditional
         # override first so a rule like `char:1+=__wc__` does not re-append every run.
         self._clear_conditional_character_override()
-        # Drop legacy Ollama freeze field — superseded by the SSOT snapshot.
-        self.context._ollama_frozen_character_params = None
 
         mode = self.context.get_api_mode()
         reroll_on_generate = read_reroll_on_generate(self.context, mode)
 
-        if reroll_on_generate:
+        if reroll_on_generate or not roll_characters:
             # Roll deferred to Generate — reuse the existing snapshot (if any) for
             # the random prompt / boost grounding; do NOT advance the roll here and
             # do NOT create one if absent (Generate makes the first roll).
@@ -721,23 +988,11 @@ class HeadlessRandomPromptService:
             self._runtime_registered = True
 
     def _ensure_wildcard_manager(self) -> None:
-        if getattr(self.context, "wildcard_manager", None) is not None:
-            return
-        from core.wildcard_manager import WildcardManager
+        # 기동 워밍업이 맨 먼저 부른다 - 관리자를 세우고 청크(인스턴트 와일드카드)도 함께 싣는다(사용자 제보
+        # 2026-09-30: Chunk 창을 한 번 열어야 캐릭터가 제대로 나갔다). 규칙은 한 곳(core/wildcard_runtime).
+        from core.wildcard_runtime import ensure_wildcard_manager
 
-        runtime_paths = getattr(self.context, "runtime_paths", None)
-        use_runtime_wildcards = bool(os.environ.get("NAIA_USER_DATA_DIR") or os.environ.get("NAIA_PORTABLE"))
-        wildcards_dir = (
-            getattr(runtime_paths, "wildcards_dir", None)
-            if runtime_paths is not None and use_runtime_wildcards
-            else None
-        )
-        manager = WildcardManager(wildcards_dir=wildcards_dir)
-        try:
-            manager._app_context_ref = weakref.ref(self.context)
-        except TypeError:
-            pass
-        self.context.wildcard_manager = manager
+        ensure_wildcard_manager(self.context)
 
     def _ensure_filter_data_manager(self) -> None:
         if getattr(self.context, "filter_data_manager", None) is not None:
@@ -773,6 +1028,7 @@ class HeadlessRandomPromptService:
         return lock
 
     def _ensure_search_results(self, settings: dict[str, Any], *, announce: bool = False) -> bool:
+        from core.event_compress import notify_event_compress_state
         if settings.get("wildcard_standalone", False):
             return True
 
@@ -782,8 +1038,13 @@ class HeadlessRandomPromptService:
         snapshot = getattr(self.context, "search_results_snapshot", None)
         if snapshot is not None and not getattr(snapshot, "empty", True):
             self.context.search_results = SearchResultModel(share_frame(snapshot))
+            notify_event_compress_state(self.context)
             safe_print(f"🌐 Headless Remote: search_results restored from memory snapshot ({self.context.search_results.get_count()} rows)")
             return True
+
+        from core.temporary_search import is_temporary_search
+        if is_temporary_search(self.context):
+            return False  # An empty temporary search must not load the normal disk pool.
 
         # 탈출구: 풀이 이 기계에 안 들어가면 **앱이 아예 못 뜬다.** 복원은 기동 경로라
         # 커널 OOM killer 가 프로세스를 SIGKILL 하면 파이썬은 손쓸 새도 없고, 컨테이너
@@ -803,6 +1064,7 @@ class HeadlessRandomPromptService:
             snapshot = getattr(self.context, "search_results_snapshot", None)
             if snapshot is not None and not getattr(snapshot, "empty", True):
                 self.context.search_results = SearchResultModel(share_frame(snapshot))
+                notify_event_compress_state(self.context)
                 safe_print(f"🌐 Headless Remote: search_results restored from memory snapshot ({self.context.search_results.get_count()} rows)")
                 return True
 
@@ -826,7 +1088,10 @@ class HeadlessRandomPromptService:
             progress, done = _new_progress()
             try:
                 if self.context.restore_last_search(progress=progress):
+                    notify_event_compress_state(self.context)
                     safe_print(f"🌐 Headless Remote: search_results restored from last-search cache ({self.context.search_results.get_count()} rows)")
+                    # 옛 설치에서 가져온 마지막 검색이 먼저 채워졌다 - 사용자의 것이라 첫 실행 필터를 걸지 않고 끝낸다.
+                    self._consume_first_run(apply=False)
                     return True
             finally:
                 if done is not None:
@@ -857,6 +1122,10 @@ class HeadlessRandomPromptService:
                         if callable(marker):
                             marker()
                     safe_print(f"🌐 Headless Remote: search_results restored from {label} ({self.context.search_results.get_count()} rows)")
+                    # 첫 설치의 첫 풀(태그 아카이브의 마지막 조각)이면 Tag Filter "1girl, solo" 를 건다 - **풀을 다
+                    # 읽은 뒤**다(빈 풀에 칩만 걸면 아무 일도 없다). 거는 것은 get_search_state 의 재조립이 한다.
+                    self._consume_first_run(apply="tag archive" in label)
+                    notify_event_compress_state(self.context)
                     return True
                 except Exception as exc:
                     safe_print(f"🌐 Headless Remote: search_results restore failed from {path} — {exc}")
@@ -864,6 +1133,16 @@ class HeadlessRandomPromptService:
                     if done is not None:
                         done()
             return False
+
+    def _consume_first_run(self, *, apply: bool) -> None:
+        """첫 설치 표식을 소비한다(core/first_run_state). 실패해도 풀은 산다."""
+        try:
+            from core.first_run_state import consume
+
+            if consume(self.context, apply=apply):
+                safe_print("🌐 Headless Remote: first-run Tag Filter set (1girl, solo)")
+        except Exception as exc:  # noqa: BLE001
+            safe_print(f"🌐 Headless Remote: first-run Tag Filter skipped - {exc}")
 
     def _should_skip_fallback_source(self, label: str, frame: Any | None) -> bool:
         if label not in {

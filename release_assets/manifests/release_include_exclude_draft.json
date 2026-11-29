@@ -5,6 +5,7 @@
   "include": {
     "backend_runtime": [
       "NAIA_web_headless.py",
+      "NAIA_cli.py",
       "app/__init__.py",
       "app/backend/**",
       "app/web/__init__.py",
@@ -34,7 +35,10 @@
     ],
     "clean_machine_data": [
       "data/KR_tags.parquet",
+      "data/event_map_subcategories.json",
       "data/e621_KR_tags.parquet",
+      "data/e621_KR_wiki_bodies.parquet",
+      "data/e621_count_profile.parquet",
       "data/interactive_tags.json",
       "data/interactive_axis_tags.json",
       "data/interactive_preset_facts.json",
@@ -43,13 +47,32 @@
       "data/tag_bucket_dates.json",
       "data/character_analysis.json",
       "data/character_presets.json",
+      "data/outfit_presets.json",
+      "data/event_presets.json",
+      "data/expression_presets.json",
+      "data/scene_presets.json",
+      "data/outfit_states.json",
+      "data/outfit_tag_index.json",
+      "data/preset_browse_taxonomy.json",
+      "data/preset_cooccur.json",
+      "data/preset_outfit_concepts.json",
+      "data/character_debut.json",
+      "data/character_group_ko.json",
+      "data/character_group_membership.json",
+      "data/tag_relation_pack.json",
       "data/interactive_thumbnails.json",
       "data/tag_cooccurrence.json",
       "data/interactive_clothing_harmony.json",
       "data/interactive_tag_harmony.json",
       "data/interactive_adult_tags.json",
+      "data/character_parts.json",
       "data/character_preview_thumbs.json",
       "data/e621_data",
+      "data/e621_research_annotations.json",
+      "data/e621_relations.pack",
+      "data/artist_tag_affinity.naiapack",
+      "data/artist_tag_general.naiapack",
+      "data/assist/**",
       "artist_dictionary.py",
       "danbooru_character.py",
       "result_dict_copyright.py"
@@ -60,6 +83,9 @@
     ]
   },
   "exclude": {
+    "authoring_catalogs": [
+      "data/e621_catalog/**"
+    ],
     "desktop_legacy": [
       "legacy_desktop/**",
       "NAIA_cold_v4.py",

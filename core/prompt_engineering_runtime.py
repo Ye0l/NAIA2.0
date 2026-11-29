@@ -3,9 +3,11 @@ import random
 import re
 from typing import Any, Set
 
+from core.artist_anchor import expand_tags as expand_anchor_tags
 from core.prompt_context import PromptContext
 from core.prompt_engineering_settings import (
     get_prompt_engineering_store,
+    is_randomized_preset_name,
     normalize_preset_main_settings,
 )
 from core.tag_filter_helpers import apply_tag_filters
@@ -287,6 +289,10 @@ class PromptEngineeringHeadlessPostHook:
                 "post_prompt": split_tags_smart(session_override.get("post_prompt", "")),
                 "auto_hide": split_tags_smart(session_override.get("auto_hide", "")),
                 "preprocessing_options": dict(session_override.get("preprocessing_options") or {}),
+                # 앵커 그룹은 오버라이드에 얹혀 온다 - 수명·복원 경로를 하나로 둔다.
+                "anchor_groups": dict(session_override.get("anchor_groups") or {}),
+                # [이 작가만](휴대폰 Artists) - 삽입 솔로가 다른 작가를 다시 넣지 않게 한다.
+                "exclusive_artist": session_override.get("exclusive_artist") is True,
             }
 
         controller = getattr(self.app_context, "middle_section_controller", None)
@@ -325,11 +331,57 @@ class PromptEngineeringHeadlessPostHook:
             return context
 
         options = self._current_options()
-        skip_preprocessing = bool(getattr(self.app_context, "skip_prompt_engineering_auto_hide", False))
+        # [메인 랜덤 버튼 연결](아티스트 리모컨 · 2026-10-19) - 이번 생성에 뽑힌 작가를 프리픽스 맨 앞에. 토큰은 이 스레드의
+        # 생성 한 번에만 실려 있다(`core.headless_random_prompt_service.random_artist_link`).
+        from core.headless_random_prompt_service import (
+            current_random_artist,
+            current_random_artist_exclusive,
+            current_random_artist_token,
+        )
+
+        # 삽입 솔로는 생성 사본에만 적용한다. 프리셋·모드가 바뀌었으면 자동 확정.
+        tracker = getattr(self.app_context, "artist_insert_tracker", None)
+        tracker_state = tracker.snapshot() if tracker is not None else None
+        solo = tracker_state and tracker_state["solo"] and not options.get("exclusive_artist")
+        if solo:
+            from core.artist_insert_tracker import solo_options
+
+            options = solo_options(self.app_context, options, tracker_state)
+            if isinstance(getattr(context, "metadata", None), dict):
+                context.metadata.pop("linked_artist", None)
+        artist_token = "" if solo else current_random_artist_token()
+        if artist_token:
+            # 붙인 작가를 이 프롬프트의 맥락에 적는다 - 생성 요청이 같은 프롬프트일 때 그림에 옮겨 담는다
+            # (`HeadlessGenerationService._capture_linked_artist`). 미리 만든 컷도 이 맥락째 설치된다.
+            linked = current_random_artist()
+            if linked and isinstance(getattr(context, "metadata", None), dict):
+                context.metadata["linked_artist"] = linked
+            options = dict(options)
+            if current_random_artist_exclusive():
+                # [다른 작가 숨김](작가 패널) - 붙일 작가만 남기고 PE · 랜덤 행의 다른 작가를 이번 사본에서 걷는다.
+                from core.artist_insert_tracker import exclusive_options
+
+                options = exclusive_options(self.app_context, options)
+            pre = options.get("pre_prompt")
+            if isinstance(pre, list):
+                options["pre_prompt"] = [artist_token, *pre]
+            else:
+                pre_text = str(pre or "").strip()
+                options["pre_prompt"] = split_tags_smart(f"{artist_token}, {pre_text}" if pre_text else artist_token)
+        # E621 directly authored selections/templates are authoritative, unlike
+        # sampled source tags. Still run this hook's prefix/suffix and wildcards.
+        skip_preprocessing = bool(getattr(self.app_context, "skip_prompt_engineering_auto_hide", False)
+                                  or context.settings.get("e621_explicit_tags", False))
         filter_manager = getattr(self.app_context, "filter_data_manager", None)
 
         prefix_tags = list(options.get("pre_prompt") or []) + list(context.prefix_tags)
         postfix_tags = list(context.postfix_tags) + list(options.get("post_prompt") or [])
+        # `<anchor:ID>` 를 그 그룹의 아티스트 태그로 갈아 끼운다(사용자 지정).
+        # ⚠️ 그룹이 없어도 부른다 - 짝 없는 표식을 **반드시** 걷어내야 한다.
+        #    남겨 두면 `<anchor:1>` 이 그대로 모델에 그려 달라고 나간다.
+        anchor_groups = options.get("anchor_groups") or {}
+        prefix_tags = expand_anchor_tags(prefix_tags, anchor_groups)
+        postfix_tags = expand_anchor_tags(postfix_tags, anchor_groups)
         main_tags = context.main_tags
         removed_tags = context.removed_tags
         source_row = context.source_row
@@ -347,7 +399,8 @@ class PromptEngineeringHeadlessPostHook:
         if not skip_preprocessing:
             api_mode = context.settings.get("api_mode")
             sampling_mode = context.settings.get("comfyui_sampling_mode")
-            is_anima_mode = api_mode == "COMFYUI" and sampling_mode == "anima"
+            from core.anima_engine.integration import managed_anima
+            is_anima_mode = api_mode == "COMFYUI" and (managed_anima(self.app_context) or sampling_mode == "anima")
 
             if not checkbox_options.get("remove_work_title"):
                 copyright = source_row.get("copyright")
@@ -602,20 +655,27 @@ class PromptEngineeringRandomizedSubscriber:
             return
         store = get_prompt_engineering_store(self.app_context)
         state = store.state()
-        if state.get("current_preset") != "*randomized":
+        # 기본 칸이든 더한 칸이든 - 지금 고른 **그 칸의** 풀과 Inject 로 굴린다.
+        current = str(state.get("current_preset") or "")
+        if not is_randomized_preset_name(current):
             return
-        pool = list(state.get("randomized_preset_list") or [])
+        view = store.randomized_view(current)
+        pool = list(view["pool"])
         if not pool:
+            state["randomized_picked"] = {"slot": current, "preset": ""}
             print("⚠️ 랜덤 프리셋 목록이 비어있습니다")
             return
         selected = random.choice(pool)
+        # 무엇을 뽑았는지 적어 둔다 - 화면의 Prefix · Postfix 는 이 프리셋의 글이고(읽기 전용), 이름이 없으면
+        # 사용자는 그 글이 어디서 왔는지 알 길이 없다(사용자 지적 2026-10-05). 세션 상태일 뿐 저장하지 않는다.
+        state["randomized_picked"] = {"slot": current, "preset": selected}
         preset_data = store.read_preset_data(selected, store.mode())
         module_settings = dict(preset_data.get("module_settings") or {})
         updates = {}
         base_pre = str(module_settings.get("pre_prompt", ""))
-        wc_front = str(state.get("randomized_wildcard_front") or "").strip()
-        wc_back = str(state.get("randomized_wildcard_back") or "").strip()
-        wc_on = bool(state.get("randomized_wildcard_enabled"))
+        wc_front = str(view["wildcard_front"] or "").strip()
+        wc_back = str(view["wildcard_back"] or "").strip()
+        wc_on = bool(view["wildcard_enabled"])
         if wc_on and (wc_front or wc_back):
             # Rebuild the leading prompt as: <front wildcard>, <rolled preset Prefix>, <back wildcard>.
             # 1.5 컨벤션: artist 류는 앞(front), character 류는 뒤(back). 토큰(__character__ 등)은

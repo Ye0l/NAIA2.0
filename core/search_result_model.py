@@ -1,4 +1,6 @@
 import random
+from contextlib import nullcontext
+from functools import wraps
 import re
 from array import array
 from dataclasses import dataclass, field
@@ -19,6 +21,25 @@ def _text_series(series: pd.Series) -> pd.Series:
     if isinstance(series.dtype, pd.StringDtype):
         return series.fillna("nan")
     return series.astype(str)
+
+
+def _pool_locked(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with getattr(self, "_event_compress_guard", None) or nullcontext():
+            result = method(self, *args, **kwargs)
+            if method.__name__.startswith("pop_") and result is not None:
+                self._event_compress_consumption = getattr(self, "_event_compress_consumption", 0) + 1
+            if method.__name__ in {"append_dataframe", "set_dataframe"}:
+                changed = getattr(self, "_event_compress_on_change", None)
+                if changed is not None:
+                    changed()
+        if method.__name__.startswith("pop_") and result is not None:
+            consumed = getattr(self, "_event_compress_on_consume", None)
+            if consumed is not None:
+                consumed()
+        return result
+    return call
 
 
 def _has_prompt_text(value) -> bool:
@@ -59,11 +80,63 @@ def _normalize_row_id_set(values) -> set:
     return out
 
 
+def _consolidate_arrow_chunks(frame: pd.DataFrame) -> pd.DataFrame:
+    """arrow 기반 열의 청크를 하나로 합친 얕은 사본. 버킷 분할 전에만 쓴다.
+
+    버킷 분할은 버킷마다 `frame.loc[mask]` = 열마다 pyarrow take 다. 청크 불러오기(10만 행
+    배치)·concat 으로 만든 풀은 열마다 청크가 수십 개라 take 가 느렸다(1.3M 행 · 20 버킷 1.6s).
+    청크를 먼저 합치면 0.7s, 결과 동일(실측).
+
+    ⚠️ 합친 복사본은 **시스템 메모리 풀**에 둔다 - 분할이 끝나면 버려지는 임시본인데, 기본
+       풀(mimalloc)은 해제한 메모리를 OS 에 돌려주지 않는다.
+    ⚠️ pandas 내부(`_pa_array`)를 쓴다 - 모양이 다르거나 dtype 이 보존되지 않으면 그 열은
+       건드리지 않는다(느릴 뿐 결과는 같다)."""
+    if frame is None or frame.empty or not frame.columns.is_unique:
+        return frame
+    try:
+        import pyarrow as pa
+    except Exception:
+        return frame
+    replaced = {}
+    for name in frame.columns:
+        try:
+            arr = frame[name].array
+            chunked = getattr(arr, "_pa_array", None)
+            if not isinstance(chunked, pa.ChunkedArray) or chunked.num_chunks <= 1:
+                continue
+            combined = pa.chunked_array([chunked.combine_chunks(memory_pool=pa.system_memory_pool())])
+            try:
+                new_arr = type(arr)(combined, dtype=arr.dtype)
+            except TypeError:
+                new_arr = type(arr)(combined)
+            if new_arr.dtype != arr.dtype or len(new_arr) != len(arr):
+                continue
+            replaced[name] = new_arr
+        except Exception:
+            continue
+    if not replaced:
+        return frame
+    out = frame.copy(deep=False)
+    for name, new_arr in replaced.items():
+        out[name] = pd.Series(new_arr, index=out.index, name=name)
+    return out
+
+
 @dataclass
 class _SearchResultBucket:
     bucket_id: int
     df: pd.DataFrame
     consumed_indices: set[int] = field(default_factory=set)
+    dropped_indices: set[int] = field(default_factory=set)
+
+    @property
+    def excluded_indices(self):
+        if not self.dropped_indices:
+            return self.consumed_indices
+        if not self.consumed_indices:
+            return self.dropped_indices
+        return self.consumed_indices | self.dropped_indices
+
     valid_prompt_mask_cache: Optional[pd.Series] = None
     random_pools_by_rating: Optional[dict[Optional[str], array]] = None
     rating_counts_cache: Optional[dict[str, int]] = None
@@ -78,39 +151,41 @@ class _SearchResultBucket:
 
     def reset_consumed(self):
         self.consumed_indices.clear()
+        self.dropped_indices.clear()
 
     def append_dataframe(self, new_df: pd.DataFrame):
         if new_df is None or new_df.empty:
             return
-        base_df = self.remaining_dataframe()
+        if self.dropped_indices:
+            base_df = self.df
+        else:
+            base_df = self.remaining_dataframe()
+            self.reset_consumed()
         self.df = pd.concat([base_df, new_df.reset_index(drop=True)], ignore_index=True)
-        self.reset_consumed()
         self.invalidate_caches()
 
     def has_rating_column(self) -> bool:
         return "rating" in self.df.columns
 
     def remaining_count(self) -> int:
-        if not self.consumed_indices:
-            return len(self.df)
-        consumed_present = sum(1 for index in self.consumed_indices if index in self.df.index)
-        return max(0, len(self.df) - consumed_present)
+        # Both masks contain valid, disjoint positions (pops reject dropped rows).
+        return max(0, len(self.df) - len(self.consumed_indices) - len(self.dropped_indices))
 
     def is_empty(self) -> bool:
         return self.remaining_count() <= 0
 
     def remaining_dataframe(self) -> pd.DataFrame:
-        if not self.consumed_indices:
+        if not self.excluded_indices:
             return self.df
-        # Same rows/order/labels as ``df.drop(index=consumed)``, but gathered to
+        # Same rows/order/labels as ``df.drop(index=excluded)``, but gathered to
         # disk in chunks when the bucket is large — a drop() is a full take and
         # would rebuild the whole remaining pool on the heap.
         keep = np.ones(len(self.df), dtype=bool)
-        consumed = np.fromiter(
-            (index for index in self.consumed_indices if 0 <= index < len(self.df)),
+        excluded = np.fromiter(
+            (index for index in self.excluded_indices if 0 <= index < len(self.df)),
             dtype=np.int64,
         )
-        keep[consumed] = False
+        keep[excluded] = False
         return take_frame(self.df, np.flatnonzero(keep), tag="remaining")
 
     def valid_prompt_mask(self) -> pd.Series:
@@ -136,8 +211,8 @@ class _SearchResultBucket:
             return
 
         mask = self.valid_prompt_mask()
-        if self.consumed_indices:
-            mask = mask & ~self.df.index.isin(self.consumed_indices)
+        if self.excluded_indices:
+            mask = mask & ~self.df.index.isin(self.excluded_indices)
         if not bool(mask.any()):
             return
 
@@ -150,7 +225,7 @@ class _SearchResultBucket:
             self.random_pools_by_rating[str(rating)] = array('q', indices)
 
     def row_matches_random_filter(self, index: int, active_rating_keys: Optional[set[str]]) -> bool:
-        if index in self.consumed_indices:
+        if index in self.consumed_indices or index in self.dropped_indices:
             return False
         if index not in self.df.index:
             return False
@@ -281,7 +356,7 @@ class _SearchResultBucket:
         return None
 
     def pop_row_at_index(self, index: int) -> Optional[pd.Series]:
-        if index in self.consumed_indices or index not in self.df.index:
+        if index in self.consumed_indices or index in self.dropped_indices or index not in self.df.index:
             return None
         popped_row = self.df.loc[index].copy()
         self.consumed_indices.add(index)
@@ -299,6 +374,7 @@ class SearchResultModel:
     _bucket_starts_array_cache: Optional[np.ndarray] = None
 
     def __init__(self, dataframe: Optional[pd.DataFrame] = None, *, lazy_bucketize: bool = False):
+        self._event_compress_version = 0
         self._buckets: dict[int, _SearchResultBucket] = {}
         self._bucket_order: list[int] = []
         self._rating_counts_cache: Optional[dict[str, int]] = None
@@ -307,6 +383,17 @@ class SearchResultModel:
         self.df = pd.DataFrame()
         if dataframe is not None:
             self.set_dataframe(dataframe, lazy_bucketize=lazy_bucketize)
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        cloned = type(self).__new__(type(self))
+        memo[id(self)] = cloned
+        hooks = {"_event_compress_guard", "_event_compress_in_flight",
+                 "_event_compress_on_change", "_event_compress_on_consume"}
+        for key, value in self.__dict__.items():
+            if key not in hooks:
+                setattr(cloned, key, deepcopy(value, memo))
+        return cloned
 
     @classmethod
     def _candidate_tag_dirs(cls) -> list[Path]:
@@ -476,7 +563,7 @@ class SearchResultModel:
             return
         if len(self._buckets) == 1:
             bucket = self._buckets[self._bucket_order[0]]
-            if not bucket.consumed_indices:
+            if not bucket.excluded_indices:
                 self.df = bucket.df
                 self._materialized_current = True
                 return
@@ -548,11 +635,13 @@ class SearchResultModel:
             self._add_bucketed_dataframe(pending)
         self._refresh_legacy_df_pointer()
 
+    @_pool_locked
     def append_dataframe(self, new_df: pd.DataFrame):
         """기존 결과에 새로운 데이터프레임을 추가합니다."""
         if new_df is None or new_df.empty:
             return
         if self._pending_dataframe is not None:
+            self._event_compress_version += 1
             self._pending_dataframe = pd.concat(
                 [self._pending_dataframe, new_df.reset_index(drop=True)],
                 ignore_index=True,
@@ -560,13 +649,17 @@ class SearchResultModel:
             self._rating_counts_cache = None
             self._refresh_legacy_df_pointer()
             return
+        self._event_compress_version += 1
         self._add_bucketed_dataframe(new_df)
         self._rating_counts_cache = None
         self._refresh_legacy_df_pointer()
 
+    @_pool_locked
     def set_dataframe(self, new_df: pd.DataFrame, *, lazy_bucketize: bool = False):
         """기존 데이터프레임을 안전하게 제거하고 새로운 데이터프레임으로 교체합니다."""
         import gc
+
+        self._event_compress_version += 1
 
         if new_df is self.df or new_df is self._pending_dataframe:
             new_df = share_frame(new_df)
@@ -677,6 +770,7 @@ class SearchResultModel:
         return int(sum(bucket.get_filtered_count(active_rating_keys) for bucket in self._buckets.values()))
 
     # [신규] 무작위 행을 추출하고 제거하는 메서드
+    @_pool_locked
     def pop_random_row(self, active_ratings: set = None) -> Optional[pd.Series]:
         """
         데이터프레임에서 무작위로 행 하나를 선택하여 반환하고, 원본에서는 제거합니다.
@@ -737,6 +831,7 @@ class SearchResultModel:
 
         return None
 
+    @_pool_locked
     def pop_random_row_matching(
         self,
         active_ratings: set = None,
@@ -868,6 +963,7 @@ class SearchResultModel:
             mask &= ~general.str.contains(pattern, regex=True, na=False)
         return mask
 
+    @_pool_locked
     def pop_random_row_matching_tags(
         self,
         active_ratings: set = None,
@@ -966,6 +1062,7 @@ class SearchResultModel:
             total += int(mask.sum())
         return total
 
+    @_pool_locked
     def pop_random_row_with_id_filter(
         self,
         active_ratings: set = None,
@@ -1033,6 +1130,7 @@ class SearchResultModel:
         self._invalidate_caches()
         return None
 
+    @_pool_locked
     def deduplicate(self, subset: Optional[List[str]] = None):
         """데이터프레임의 중복된 행을 제거합니다."""
         if self.is_empty():
@@ -1044,3 +1142,25 @@ class SearchResultModel:
         df = self.get_dataframe()
         df = df.drop_duplicates(subset=subset, keep="first").reset_index(drop=True)
         self.set_dataframe(df)
+
+    @_pool_locked
+    def event_compress_snapshot(self):
+        """Immutable frame references and copied consumption masks; no string work."""
+        self._ensure_bucketized()
+        return [(key, self._buckets[key].df,
+                 set(self._buckets[key].consumed_indices),
+                 set(self._buckets[key].dropped_indices)) for key in self._bucket_order]
+
+    @_pool_locked
+    def set_event_compress_dropped(self, dropped):
+        """Apply a separate exclusion mask, preserving consumed rows and frames."""
+        self._ensure_bucketized()
+        by_bucket = {}
+        for key, index in dropped:
+            by_bucket.setdefault(key, set()).add(index)
+        for key, bucket in self._buckets.items():
+            bucket.dropped_indices = {i for i in by_bucket.get(key, ())
+                                      if i in bucket.df.index and i not in bucket.consumed_indices}
+            bucket.invalidate_caches()
+        self._mark_bucket_data_changed()
+        self._refresh_legacy_df_pointer()

@@ -4,14 +4,25 @@
   "scope": "Remote Web feature ownership, route coverage, and migration smoke contract",
   "route_source": "core/web_session_app.py",
   "route_sources": [
+    "app/backend/server/agent_discovery_routes.py",
     "core/web_session_app.py",
+    "app/backend/server/anima_engine_routes.py",
     "app/backend/server/artist_thumbnail_routes.py",
+    "app/backend/server/assist_v2_routes.py",
+    "app/backend/server/boost_v2_routes.py",
     "app/backend/server/character_asset_routes.py",
+    "app/backend/server/character_instant_routes.py",
     "app/backend/server/character_viewer_routes.py",
+    "app/backend/server/comfyui_server_log_routes.py",
     "app/backend/server/data_migration_routes.py",
     "app/backend/server/danbooru_routes.py",
+    "app/backend/server/event_compress_routes.py",
+    "app/backend/server/event_map_routes.py",
     "app/backend/server/event_preset_routes.py",
+    "app/backend/server/preset_bench_routes.py",
+    "app/backend/server/fast_search_routes.py",
     "app/backend/server/font_routes.py",
+    "app/backend/server/guide_editor_routes.py",
     "app/backend/server/install_manager_routes.py",
     "app/backend/server/interactive_advice_routes.py",
     "app/backend/server/interactive_assets_routes.py",
@@ -21,12 +32,14 @@
     "app/backend/server/params_workflow_routes.py",
     "app/backend/server/prompt_engineering_filter_routes.py",
     "app/backend/server/prompt_tools_routes.py",
+    "app/backend/server/output_index_routes.py",
     "app/backend/server/result_display_routes.py",
     "app/backend/server/state_routes.py",
     "app/backend/server/style_thumbnail_routes.py",
-    "app/backend/server/translation_history_routes.py",
     "app/backend/server/websocket_session.py",
-    "app/backend/server/web_shell_routes.py"
+    "app/backend/server/webui_routes.py",
+    "app/backend/server/web_shell_routes.py",
+    "app/backend/server/wireflow_routes.py"
   ],
   "legacy_dependency_policy": {
     "none": "Feature is implemented by the headless backend without desktop imports.",
@@ -55,6 +68,109 @@
   ],
   "feature_groups": [
     {
+      "id": "output_image_index",
+      "name": "Header-only metadata index of saved output images",
+      "legacy_dependency": "none",
+      "source_files": [
+        "core/output_index/__init__.py", "core/output_index/head_reader.py", "core/output_index/tags.py",
+        "core/output_index/store.py", "core/output_index/bits.py", "core/output_index/scanner.py",
+        "core/output_index/service.py", "core/output_index/thumbs.py", "app/backend/server/output_index_routes.py",
+        "core/output_index/saved_searches.py", "core/generation_mode.py",
+        "app/web/remote/js/features/outputSearch.mjs", "app/web/remote/js/features/outputSearchWindow.mjs",
+        "app/web/remote/output-search.html"
+      ],
+      "routes": [
+        {"method": "GET", "path": "/api/output-index/status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/output-index/roots", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/output-index/rescan", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/output-index/query", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/output-index/folders", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/output-index/saved", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/output-index/saved", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/output-index/suggest", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/output-index/file", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/output-index/thumb", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/output-index/meta", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/output-index/metadata", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/output-index/delete", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/output-index/open-location", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/history/query", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/history/suggest", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/history/open-location", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/output-search.html", "smoke": "static"}
+      ]
+    },
+    {
+      "id": "agent_discovery",
+      "name": "Agent capability discovery, usage schemas, coverage audit and correlated WebSocket calls",
+      "legacy_dependency": "none",
+      "source_files": [
+        "NAIA_cli.py", "core/agent_cli.py", "core/agent_catalog.py", "core/agent_client.py",
+        "core/agent_protocol.py", "core/agent_local_session.py", "core/agent_setup.py", "app/backend/server/agent_discovery_routes.py",
+        "app/backend/server/websocket_session.py"
+      ],
+      "routes": [
+        {"method": "GET", "path": "/api/agent/catalog", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/agent/audit", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/agent/assets", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/agent/models", "smoke": "non_destructive"}
+      ]
+    },
+    {
+      "id": "anima_managed_engine",
+      "name": "ANIMA managed ComfyUI engine (install, runtime, fixed SPD profile, serial LoRA)",
+      "legacy_dependency": "none",
+      "source_files": [
+        "core/anima_engine/__init__.py", "core/anima_engine/manifest.py", "core/anima_engine/profile.py",
+        "core/anima_engine/settings.py", "core/anima_engine/install.py", "core/anima_engine/runtime.py",
+        "core/anima_engine/integration.py", "core/anima_engine/diagnostics.py", "core/anima_engine/mode_release.py", "core/anima_engine/ref_adapter.py", "core/anima_engine/reference.py",
+        "core/anima_engine/nodes/naia_ref_spectrum_key.py",
+        "app/backend/server/anima_engine_service.py", "app/backend/server/anima_engine_routes.py",
+        "app/web/remote/js/features/animaSetupPanel.mjs", "app/web/remote/js/features/animaLoraPanel.mjs",
+        "app/web/remote/js/features/animaEngineConsole.mjs", "app/web/remote/js/features/animaModelManage.mjs"
+      ],
+      "routes": [
+        {"method": "GET", "path": "/api/anima-engine/status", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/anima-engine/licenses", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/anima-engine/licenses/{id}", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/anima-engine/inspect", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/anima-engine/prepare", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/anima-engine/cancel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/select", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/engine/start", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/engine/stop", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/vcredist/open", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/anima-engine/loras", "smoke": "non_destructive"},
+        {"method": "PUT", "path": "/api/anima-engine/loras", "smoke": "state_mutation"},
+        {"method": "PUT", "path": "/api/anima-engine/loras/keyword", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/anima-engine/loras/thumb", "smoke": "non_destructive"},
+        {"method": "PUT", "path": "/api/anima-engine/loras/thumb", "smoke": "state_mutation"},
+        {"method": "DELETE", "path": "/api/anima-engine/loras/thumb", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/anima-engine/loras/history", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/anima-engine/loras/thumb/history", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/loras/open-folder", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/anima-engine/models", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/anima-engine/models/refresh", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/models/open-folder", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/anima-engine/ref-adapter/install", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/anima-engine/settings", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/anima-engine/diagnostics", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/anima-engine/engine/log", "smoke": "non_destructive"}
+      ]
+    },
+    {
+      "id": "comfyui_external_server_log",
+      "name": "External ComfyUI server output console during Generate (read-only /internal/logs/raw relay)",
+      "legacy_dependency": "none",
+      "source_files": [
+        "app/backend/server/comfyui_server_log_service.py", "app/backend/server/comfyui_server_log_routes.py",
+        "app/web/remote/js/features/comfyServerConsole.mjs"
+      ],
+      "routes": [
+        {"method": "GET", "path": "/api/comfyui/server-log", "smoke": "non_destructive"}
+      ]
+    },
+    {
       "id": "web_shell",
       "name": "Remote Web shell",
       "source_files": [
@@ -68,7 +184,10 @@
         "app/web/remote/index.html",
         "app/web/remote/style.css",
         "app/web/remote/app.js",
-        "app/web/remote/js/features/studioTab.mjs"
+        "app/web/remote/js/features/studioTab.mjs",
+        "app/web/remote/js/features/temporarySearchPreview.mjs",
+        "core/temporary_search.py",
+        "app/backend/server/temporary_search_commands.py"
       ],
       "legacy_dependency": "none",
       "routes": [
@@ -77,7 +196,8 @@
         {"method": "GET", "path": "/style.css", "smoke": "static"},
         {"method": "GET", "path": "/app.js", "smoke": "static"},
         {"method": "GET", "path": "/js/{asset_path:path}", "smoke": "static"}
-      ]
+      ],
+      "temporary_search": "Search opens one app-wide temporary workspace owned by its websocket. The original Search is hidden and its exact remaining pool, filters, depth staging, inputs and history restore on close/disconnect without re-searching. Temporary searches, filter/depth assignment and Random consume only the cloned workspace. History and automatic search persistence remain isolated; Custom Parquets, permanent exclusions and saved Filters remain shared. Transitions drain in-flight workers and generation before switching; stale workspace messages and other browser sessions cannot mutate the active search. Existing REST/ComfyUI generation bridges use the active pool and finish before transitions; browser parquet uploads require the owning session token."
     },
     {
       "id": "core_status_queue",
@@ -86,18 +206,23 @@
         "core/web_session_app.py",
         "app/backend/server/state_routes.py",
         "core/web_session_context.py",
+        "core/local_generation_cancel.py",
+        "core/local_generation_timeout.py",
+        "app/web/remote/js/features/localTimeoutSetting.mjs",
         "app/web/remote/js/features/queuePanel.mjs",
         "app/web/remote/js/features/setupController.mjs"
       ],
       "legacy_dependency": "none",
       "routes": [
         {"method": "GET", "path": "/api/status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/generation/cancel", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/runtime/capabilities", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/system/memory", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/pipeline/prompt-runs", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/pipeline/prompt-runs/{prompt_run_id}", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/queue/state", "smoke": "non_destructive"},
-        {"method": "POST", "path": "/api/queue/action", "smoke": "state_mutation"}
+        {"method": "POST", "path": "/api/queue/action", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/session/prepare-shutdown", "smoke": "state_mutation"}
       ]
     },
     {
@@ -106,6 +231,7 @@
       "source_files": [
         "app/backend/server/install_manager_routes.py",
         "core/runtime_install_manager.py",
+        "core/character_preview_pack.py",
         "app/web/remote/js/features/setupController.mjs",
         "app/electron/renderer/maintenance.html"
       ],
@@ -117,7 +243,15 @@
         {"method": "POST", "path": "/api/install-manager/tag-archive/download/cancel", "smoke": "state_mutation"},
       {"method": "POST", "path": "/api/install-manager/tag-archive-increment/download", "smoke": "asset_runtime"},
         {"method": "POST", "path": "/api/install-manager/corpus-archive/download", "smoke": "asset_runtime"},
-        {"method": "POST", "path": "/api/install-manager/corpus-archive/download/cancel", "smoke": "state_mutation"}
+        {"method": "POST", "path": "/api/install-manager/corpus-archive/download/cancel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/install-manager/character-pack/auto-start", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/install-manager/character-pack/download", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/install-manager/event-map/download", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/install-manager/event-map/download/cancel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/install-manager/style-variants/download", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/install-manager/style-variants/download/cancel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/install-manager/preset-thumbs/download", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/install-manager/preset-thumbs/download/cancel", "smoke": "state_mutation"}
       ]
     },
     {
@@ -126,12 +260,26 @@
       "source_files": [
         "core/web_session_app.py",
         "app/backend/server/params_workflow_routes.py",
+        "app/backend/server/webui_routes.py",
+        "core/webui_custom_payload.py",
+        "core/webui_prompt_tokens.py",
+        "core/webui_lora_service.py",
+        "app/web/remote/js/features/webuiLoraPanel.mjs",
+        "app/web/remote/js/features/webuiCustomPayload.mjs",
         "core/web_session_context.py",
         "app/web/remote/js/features/resolutionManagerPanel.mjs",
         "app/web/remote/js/features/setupController.mjs"
       ],
       "legacy_dependency": "legacy_compat",
       "routes": [
+        {"method": "POST", "path": "/api/webui/custom-payload/check", "smoke": "external_live"},
+        {"method": "GET", "path": "/api/webui/loras", "smoke": "external_live"},
+        {"method": "GET", "path": "/api/webui/loras/thumb", "smoke": "external_live"},
+        {"method": "DELETE", "path": "/api/webui/loras/thumb", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/webui/loras/thumb/history", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/webui/loras/history", "smoke": "non_destructive"},
+        {"method": "PUT", "path": "/api/webui/loras/meta", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/webui/loras/open-folder", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/resolutions", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/resolutions", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/search/parquet/upload", "smoke": "state_mutation"},
@@ -149,6 +297,7 @@
       "source_files": [
         "core/web_session_app.py",
         "app/backend/server/prompt_tools_routes.py",
+        "core/tag_rating_dist.py",
         "core/web_session_context.py",
         "app/web/remote/js/features/promptEngineeringPanel.mjs",
         "app/web/remote/js/features/promptHighlighter.mjs"
@@ -156,10 +305,127 @@
       "legacy_dependency": "legacy_compat",
       "routes": [
         {"method": "GET", "path": "/api/prompt-highlight-index", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/startup-status", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/tag/lookup", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/prompt-engineering/preset-thumbnail", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/prompt-engineering/preset-detail", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/prompt-engineering/preset-thumbnail/upload", "smoke": "asset_runtime"},
         {"method": "POST", "path": "/api/prompt-engineering/preset-thumbnail/generate", "smoke": "external_live"}
+      ]
+    },
+    {
+      "id": "fast_search",
+      "tag_search_handoff": "Autocomplete and Fast Search offer 더보기+ to open Tag Search with the current query and ALL selected; opening never inserts or generates.",
+      "events": "Read observed event sets from the shared naiamap service; only 3-8 tags, including neighbors. Bounded scans label sampled counts. Copy leaves the prompt unchanged; Event Map handoff restores the selected tags, rating, and person without generating.",
+      "name": "Fast Search (Ctrl+F) across tags, artists, characters, wildcards, presets, events",
+      "source_files": [
+        "app/backend/server/fast_search_routes.py",
+        "app/backend/server/autocomplete_commands.py",
+        "app/backend/server/character_search.py",
+        "core/named_entity_aliases.py",
+        "core/event_map/quick_search.py",
+        "core/event_map/service.py",
+        "app/web/remote/js/features/fastSearch.mjs"
+      ],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "GET", "path": "/api/fast-search", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/fast-search/event-neighbors", "smoke": "non_destructive"}
+      ]
+    },
+    {
+      "id": "event_compress",
+      "name": "Live pool event compression under current Prompt Engineering filters",
+      "source_files": ["core/event_compress.py", "app/backend/server/event_compress_routes.py"],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "GET", "path": "/api/event-compress/state", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-compress/toggle", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/event-compress/events", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-compress/commit", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/event-compress/tags", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-compress/random", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-compress/generate", "smoke": "external_live"}
+      ]
+    },
+    {
+      "id": "event_map",
+      "window": "Shared draggable window with title-bar movement, resizing and device-local geometry. Outside clicks keep it open; E/Ctrl+E, Escape and close button close it. No pinned layout toggle or left/right move buttons.",
+      "name": "Event Map (Ctrl+E) pinned tag co-occurrence over the observed corpus",
+      "unclassified_exploration": "GET explore excludes unsorted candidates by default. Explicit groups=unsorted requires at least two distinct resolved pins. unclassified_available/unclassified_count expose the opt-in entry; group_counts include unsorted while candidate_pool and paging describe the selected list. Minimum observed co-occurrence remains five; sampled responses are labelled, and unsampled responses show exact co-occurrence alongside observed_total. Reviewed candidate_exclusions in the bundled compact mapping remove color/ambiguous recommendations without deleting posts or blocking explicit search.",
+      "subcategories": "GET explore/browse accept subcategory with a single selected group. subcategories counts cover the entire matching group before the subcategory filter; unknown and pending tags remain accessible. Compact mapping is bundled as data/event_map_subcategories.json.",
+      "tree_3depth": "New-version 3-level map (d1 section > d2 group > d3 section > tags) bundled as core/event_map/tree_3depth.json (names and hierarchy only; built by tools/export_event_map_tree.py from the curated Danbooru wiki tag_groups draft). GET tree returns the skeleton with Korean labels and tag counts even without the index (indexed=false). GET tree/browse returns, for the chosen ratings/persons, a section page (d2+d3, offset paging), per-section top candidates for a group (d2) or per-group top candidates for a branch (d1) from one counting pass. GET explore with tree=1 restricts candidates to map tags (optionally d1/d2/d3), attaches candidate path and tree_counts per d1, and ignores groups/subcategory.",
+      "permanent_exclude": "The Search permanent exclusion (search_filter_state.exclude_permanent) also applies to the event map: posts carrying a matched tag are not counted in explore/browse/tree/sample (event map screen and random link only; Assist keeps its own rules) and matched tags are never candidates. Each term matches one tag exactly (a trailing * is ignored; the entry field only offers vocabulary tags). GET permanent-exclude returns the text and matched tags; POST saves only that field.",
+      "staging": "Staging (save/event_map/staging.json) freezes event map selections into a random pool. GET/POST staging lists and changes it (add, stage_saved incl. bundles, remove, clear, save_bundle into the saved library as kind=bundle). The random link has one mode at a time: event (current map selection, EV Random) or staging (ST Random picks one staged selection uniformly, then one real post). Emptying staging disables a staging link. Extra prompt (2026-10-19, core/event_map/extra_prompt.py): staging keeps a shared extra {on,text,mode} and a per-selection extra {on,text} (POST actions extra/common, no recount); mode merge (default, set union) / common_only / item_first decides what is appended to the drawn post's tags for ST Random, the staging row random (apply + stagingId) and a saved bundle random (apply + savedId + index). The pipeline appends it after the PE post_processing hook and before wildcard expansion, skipping tags already present. save_bundle stores extras; stage_saved restores them and adopts the bundle's shared extra only when the current shared text is empty.",
+      "pagination": "GET explore/browse accept zero-based offset and bounded limit; return offset, next_offset and has_more. The panel appends 40 candidates on bottom scroll and resets on query changes.",
+      "source_files": [
+        "core/event_map/draft.py",
+        "app/web/remote/js/features/draftMode.mjs",
+        "app/web/remote/js/features/draftTagFinder.mjs",
+        "app/web/remote/js/features/draftChipCard.mjs",
+        "app/web/remote/js/features/draftPermExclude.mjs",
+        "app/backend/server/event_map_routes.py",
+        "core/event_map/__init__.py",
+        "core/event_map/index.py",
+        "core/event_map/pack.py",
+        "core/event_map/policy.py",
+        "core/event_map/service.py",
+        "core/event_map/random_link.py",
+        "core/event_map/library.py",
+        "app/web/remote/js/features/eventMapLibrary.mjs",
+        "core/event_map/categories.py",
+        "data/event_map_subcategories.json",
+        "core/event_map/kr_category_fold.json",
+        "core/event_map/pe_filter.py",
+        "core/event_map/tree.py",
+        "core/event_map/permanent.py",
+        "core/event_map/staging.py",
+        "core/event_map/staging_presets.py",
+        "core/event_map/compress.py",
+        "core/event_map/extra_prompt.py",
+        "app/web/remote/js/features/eventMapStaging.mjs",
+        "core/event_map/tree_3depth.json",
+        "app/web/remote/js/features/eventMapPanel.mjs",
+        "app/web/remote/js/features/draggablePanel.mjs"
+      ],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "GET", "path": "/api/event-map/draft", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/draft/suggest", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/draft/remaining", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/draft/counts", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/draft/enter", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/exit", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/check", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/draft/chips", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/extra", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/drawn", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/rebuild", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/to-staging", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/draft/from-staging", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/event-map/state", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/random-link", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/library", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/library", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/random-link", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/event-map/suggest", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/explore", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/sample", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/describe", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/resolve", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/browse", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/tree", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/tree/browse", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/permanent-exclude", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/staging", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/staging", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/staging/search", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/event-map/staging/presets", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/staging/presets", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/permanent-exclude", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/event-map/pe-filter", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/event-map/apply", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/event-map/generate", "smoke": "external_live"}
       ]
     },
     {
@@ -168,15 +434,38 @@
       "source_files": [
         "core/web_session_app.py",
         "app/backend/server/event_preset_routes.py",
+        "core/preset_bench_service.py",
+        "core/preset_bench_generation.py",
+        "core/preset_thumbs.py",
+        "core/outfit_tag_semantics.py",
+        "core/preset_thumb_key.py",
+        "app/backend/server/preset_bench_routes.py",
         "app/backend/server/preset_services.py",
         "core/event_preset_service.py",
         "core/clothes_preset_service.py",
         "core/expression_preset_service.py",
         "core/preset_composer_service.py",
-        "app/web/remote/js/features/eventPresetPanel.mjs"
+        "app/web/remote/js/features/eventPresetPanel.mjs",
+        "app/web/remote/js/features/presetBenchWindow.mjs",
+        "app/web/remote/js/features/presetBenchModel.mjs",
+        "app/web/remote/js/features/presetMiniPopup.mjs"
       ],
       "legacy_dependency": "legacy_compat",
       "routes": [
+        {"method": "GET", "path": "/api/presets/catalog", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/sets", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/search", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/thumb/{key}", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/presets/thumb-pack/status", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/outfit-related", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/bench/bases", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/bench/subject", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/bench/db-character", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/presets/bench/direct", "smoke": "non_destructive"},
+        {"method": "PUT", "path": "/api/presets/bench/direct/{name:path}", "smoke": "state_mutation"},
+        {"method": "DELETE", "path": "/api/presets/bench/direct/{name:path}", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/presets/bench/direct/export", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/presets/bench/generate", "smoke": "external_live"},
         {"method": "GET", "path": "/api/event-preset/status", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/event-preset/download", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/event-preset/download", "smoke": "asset_runtime"},
@@ -220,21 +509,71 @@
         "core/web_session_app.py",
         "app/backend/server/artist_thumbnail_routes.py",
         "core/artist_thumbnail_service.py",
-        "app/web/remote/js/features/artistThumbTab.mjs"
+        "core/artist_insert_tracker.py",
+        "core/artist_bench_views.py",
+        "core/artist_groups.py",
+        "core/artist_mixes.py",
+        "core/artist_mix_preset.py",
+        "core/artist_affinity.py",
+        "core/artist_search.py",
+        "core/artist_pack_index.py",
+        "app/web/remote/js/features/artistThumbTab.mjs",
+        "app/web/remote/js/features/artistTagWindow.mjs",
+        "app/web/remote/js/features/artistSearchPanel.mjs",
+        "app/web/remote/js/features/artistLinkPanel.mjs",
+        "app/web/remote/artist-viewer.html"
       ],
       "legacy_dependency": "legacy_compat",
       "routes": [
+        {"method": "GET", "path": "/artist-viewer.html", "smoke": "static"},
         {"method": "GET", "path": "/api/artist-thumb/state", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/open-folder", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/artist-thumb/list", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/artist-thumb/load-status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/load-cancel", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/artist-thumb/image", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/artist-thumb/used", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/artist-thumb/used-solo", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/used-reweight", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-thumb/used-image", "smoke": "asset_runtime"},
         {"method": "GET", "path": "/api/artist-thumb/favorite-image", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/artist-thumb/group-image", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/artist-thumb/view-image", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/artist-bench-views", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-bench-views", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-thumb/generated-image", "smoke": "asset_runtime"},
         {"method": "POST", "path": "/api/artist-thumb/favorite", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/artist-thumb/ban", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/artist-thumb/options", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/artist-thumb/download", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/artist-thumb/download", "smoke": "asset_runtime"},
         {"method": "POST", "path": "/api/artist-thumb/download/cancel", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-thumb/random-tools", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-thumb/link-panel", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/link-panel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/artist-thumb/link-pending-weight", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-thumb/random-sources", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/random-sources", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-thumb/insert-tracker", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/insert-tracker", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/artist-thumb/random-pick", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/artist-thumb/random-prompt", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-thumb/describe", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes/current", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes/name", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes/one", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes/thumb", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-mixes/candidates", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-mixes", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-mixes/presets", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-mixes/from-preset", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-mixes/export-preset", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/artist-affinity/state", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-affinity/search", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-affinity/suggest", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/artist-groups", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/artist-groups", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/artist-thumb/generate", "smoke": "external_live"}
       ]
     },
@@ -244,26 +583,62 @@
       "source_files": [
         "core/web_session_app.py",
         "app/backend/server/character_viewer_routes.py",
+        "app/backend/server/character_instant_routes.py",
+        "core/character_instant_service.py",
         "app/backend/server/style_thumbnail_routes.py",
+        "core/style_thumbnail_service.py",
+        "core/style_variants.py",
         "core/character_viewer_service.py",
+        "core/character_search_index.py",
+        "core/character_preview_index.py",
         "app/web/remote/js/features/thumbTab.mjs",
-        "app/web/remote/js/features/characterViewerTab.mjs"
+        "app/web/remote/js/features/thumbWindow.mjs",
+        "app/web/remote/js/features/characterViewerTab.mjs",
+        "app/web/remote/character-viewer.html"
       ],
       "legacy_dependency": "legacy_compat",
       "routes": [
         {"method": "GET", "path": "/api/thumb/state", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/thumb/search", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/thumb/category/{category_key}", "smoke": "asset_runtime"},
         {"method": "GET", "path": "/api/thumb/image", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/thumb/variants", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/thumb/variant-image", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/character-viewer.html", "smoke": "static"},
         {"method": "GET", "path": "/api/character-viewer/state", "smoke": "non_destructive"},
         {"method": "GET", "path": "/api/character-viewer/groups", "smoke": "asset_runtime"},
         {"method": "GET", "path": "/api/character-viewer/list", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/character-viewer/catalog", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/character-viewer/feature-suggest", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/character-viewer/session-wildcard", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/character-viewer/session-pool", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/add", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/remove", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/merge", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/clear", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/pin", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pool/generate", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/character-viewer/main-generate", "smoke": "external_live"},
+        {"method": "GET", "path": "/api/character-viewer/session-pool/images", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/character-viewer/session-pool/history", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/character-viewer/session-pool/file", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/character-viewer/session-roll", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/character-viewer/session-options", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/session-pin", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/quick-generate", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/character-viewer/session-save", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/character-viewer/session-save", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/character-viewer/hidden", "smoke": "asset_runtime"},
+        {"method": "POST", "path": "/api/character-viewer/hidden", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/character-viewer/detail", "smoke": "asset_runtime"},
         {"method": "POST", "path": "/api/character-viewer/prompt", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/character-viewer/options", "smoke": "state_mutation"},
         {"method": "GET", "path": "/api/character-viewer/thumbnail", "smoke": "asset_runtime"},
         {"method": "GET", "path": "/api/character-preset", "smoke": "non_destructive"},
         {"method": "POST", "path": "/api/character-viewer/thumbnail/delete", "smoke": "state_mutation"},
-        {"method": "POST", "path": "/api/character-viewer/generate", "smoke": "external_live"}
+        {"method": "POST", "path": "/api/character-viewer/favorite", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/character-viewer/generate", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/character/instant-generate", "smoke": "external_live"}
       ]
     },
     {
@@ -272,15 +647,65 @@
       "source_files": [
         "app/backend/server/character_asset_routes.py",
         "core/headless_character_asset_service.py",
+        "core/character_builder_v5.py",
+        "core/nai_background_removal.py",
         "utils/character_asset_storage.py",
         "utils/inpaint_mask.py",
         "app/web/remote/js/features/characterAssetTab.mjs",
+        "app/web/remote/js/features/referenceInsetWindow.mjs",
+        "core/reference_inset_storage.py",
         "app/web/remote/js/features/benchCandidates.mjs",
         "app/web/remote/js/features/characterCreationBench.mjs",
+        "app/web/remote/js/features/characterBuilderV5.mjs",
         "app/web/remote/js/features/maskCanvas.mjs"
       ],
       "legacy_dependency": "none",
       "routes": [
+        {
+          "method": "GET",
+          "path": "/api/character-parts",
+          "smoke": "non_destructive"
+        },
+        {
+          "method": "GET",
+          "path": "/api/character-asset/v5/spec",
+          "smoke": "non_destructive"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/generate",
+          "smoke": "external_live"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/variation/generate",
+          "smoke": "external_live"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/annotate",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/candidate/apply",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/migrate",
+          "smoke": "external_live"
+        },
+        {
+          "method": "GET",
+          "path": "/api/character-asset/v5/candidate-check",
+          "smoke": "asset_runtime"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/v5/update-builder",
+          "smoke": "asset_runtime"
+        },
         {
           "method": "GET",
           "path": "/api/character-asset/list",
@@ -387,6 +812,106 @@
           "smoke": "state_mutation"
         },
         {
+          "method": "POST",
+          "path": "/api/character-asset/inset/canvas",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/box",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/upscale",
+          "smoke": "external_live"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/source",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "GET",
+          "path": "/api/character-asset/inset/source",
+          "smoke": "asset_runtime"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/crop",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/background",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/orientation",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/character",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/extract-features",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/remove-bg",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/auto-upscale",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/reset",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/enabled",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/open-folder",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "GET",
+          "path": "/api/character-asset/inset/storage",
+          "smoke": "non_destructive"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/storage",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "POST",
+          "path": "/api/character-asset/inset/storage/apply",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/character-asset/inset/storage/{item_id}",
+          "smoke": "state_mutation"
+        },
+        {
+          "method": "GET",
+          "path": "/api/character-asset/inset/storage/{item_id}/image",
+          "smoke": "asset_runtime"
+        },
+        {
           "method": "GET",
           "path": "/api/character-asset/random-character",
           "smoke": "non_destructive"
@@ -425,17 +950,36 @@
     },
     {
       "id": "image_module_storage",
-      "name": "Character Reference and Vibe Transfer storage thumbnails",
+      "name": "Character Reference and Vibe Transfer storage thumbnails and REF & VIBE library",
       "source_files": [
         "app/backend/server/module_storage_routes.py",
         "core/headless_character_reference_service.py",
         "core/headless_vibe_transfer_service.py",
-        "app/web/remote/js/features/imageModulePanels.mjs"
+        "core/ref_vibe_library.py",
+        "core/ref_prompt_resolver.py",
+        "core/wd_tagger_service.py",
+        "core/inset_feature_extract.py",
+        "app/web/remote/js/features/imageModulePanels.mjs",
+        "app/web/remote/js/features/refVibeWindow.mjs",
+        "app/web/remote/js/features/refHoverCard.mjs",
+        "app/web/remote/js/features/refHistoryWindow.mjs",
+        "app/web/remote/js/features/animaCharPrompt.mjs"
       ],
       "legacy_dependency": "none",
       "routes": [
         {"method": "GET", "path": "/api/module-storage/character-reference/thumb", "smoke": "asset_runtime"},
-        {"method": "GET", "path": "/api/module-storage/vibe/thumb", "smoke": "asset_runtime"}
+        {"method": "GET", "path": "/api/module-storage/vibe/thumb", "smoke": "asset_runtime"},
+        {"method": "GET", "path": "/api/ref-vibe/library", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/ref-vibe/library/describe", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/ref-vibe/library/item", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/ref-vibe/library/character-prompt", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/ref-vibe/library/extract-features", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/ref-vibe/library/category", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/ref-vibe/library/move", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/ref-vibe/library/duplicate", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/ref-vibe/library/delete", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/ref-vibe/clusters", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/ref-vibe/clusters", "smoke": "state_mutation"}
       ]
     },
     {
@@ -446,12 +990,14 @@
         "core/web_session_app.py",
         "core/web_session_context.py",
         "core/result_image_payload_service.py",
+        "core/generation_mode.py",
         "core/headless_img2img_service.py",
         "app/backend/server/generation_commands.py",
         "app/backend/server/generation_runner.py",
         "app/web/remote/js/features/resultImageActions.mjs",
         "app/web/remote/js/features/resultHistory.mjs",
         "app/web/remote/js/features/metadataViewer.mjs",
+        "app/web/remote/js/features/generationModeGate.mjs",
         "app/web/remote/js/features/img2imgPanel.mjs",
         "app/web/remote/js/features/resultEnhance.mjs"
       ],
@@ -497,27 +1043,56 @@
         {"method": "POST", "path": "/api/result/action/queue", "smoke": "external_live"},
         {"method": "POST", "path": "/api/result/action/save", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/result/action/delete", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/img2img/restore-prompts", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/img2img/layer", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/img2img/prompt-swap/preview", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/img2img/prompt-swap/apply", "smoke": "state_mutation"},
         {"method": "POST", "path": "/api/image-action/{action}", "smoke": "external_live"}
       ]
     },
     {
       "id": "websocket_shared_state",
       "name": "WebSocket shared Remote Web state and generation commands",
+      "prompt_engineering_quick_favorites": {
+        "module": "prompt_engineering",
+        "option_keys": ["preset_quick_toggle", "preset_quick_remove"],
+        "state_payload_keys": ["quick_favorites", "quick_categories"],
+        "favorite_fields": ["name", "category", "model_label", "thumbnail_url"],
+        "quick_categories": ["NAI5F", "NAI5M", "NAI5C", "NAI4.5F", "NAI4.5C", "ETC"],
+        "storage": "<save_root>/presets/pe_quick_favorites.json",
+        "behavior": "NAI saved presets only; registration order; category from saved model badge; non-NAI payload empty; remove allowed in any mode; NAI rename/delete propagation; external deletions filtered without writes; atomic replace and one-time .broken backup; preserve unknown keys."
+      },
       "source_files": [
+        "core/headless_prompt_engineering_service.py",
+        "core/prompt_engineering_settings.py",
         "core/web_session_app.py",
         "app/backend/server/websocket_session.py",
         "core/web_session_context.py",
+        "core/generation_access_policy.py",
+        "app/backend/server/api_control_commands.py",
+        "app/web/remote/js/features/setupController.mjs",
         "app/backend/server/event_corpus_commands.py",
         "core/event_corpus_index.py",
         "core/event_corpus_search_service.py",
+        "core/e621_event_service.py",
+        "core/e621_prompt_composer.py",
+        "core/e621_tag_repository.py",
+        "core/e621_research_metadata.py",
+        "core/e621_wiki_bodies.py",
+        "core/e621_count_profile.py",
+        "core/e621_research_index.py",
+        "core/e621_relation_repository.py",
         "app/web/remote/js/core/remoteWsClient.mjs",
-        "app/web/remote/js/core/wsDispatcher.mjs"
+        "app/web/remote/js/core/wsDispatcher.mjs",
+        "app/backend/server/temporary_search_commands.py",
+        "core/temporary_search.py"
       ],
       "legacy_dependency": "none",
       "routes": [
         {"method": "WEBSOCKET", "path": "/ws", "smoke": "non_destructive"}
       ],
       "websocket_commands": [
+        "startup_ui_batch_end",
         "sync",
         "set_mode",
         "set_param",
@@ -530,6 +1105,8 @@
         "verify_api",
         "clear_api",
         "probe_api",
+        "enter_no_api",
+        "open_api_setup",
         "set_cloudflared_enabled",
         "image_action",
         "result_image_action",
@@ -537,7 +1114,10 @@
         "set_result_enhance_config",
         "queue_action",
         "event_corpus_status",
-        "event_corpus_query"
+        "event_corpus_query",
+        "begin_temporary_search",
+        "end_temporary_search",
+        "get_temporary_search_state"
       ]
     },
     {
@@ -556,18 +1136,84 @@
       ]
     },
     {
-      "id": "translation_history",
-      "name": "Translation history (Ollama assist KR->EN log)",
+      "id": "boost_v2_llamacpp",
+      "name": "Boost v2 + app-owned llama.cpp shared with Assist (HauhauCS Gemma 4 E2B/E4B/26B, CPU/GPU mode), model and engine download, API setup AI model section",
       "source_files": [
-        "app/backend/server/translation_history_routes.py",
-        "core/translation_history.py",
-        "app/web/remote/js/features/ollamaAssistantPopup.mjs"
+        "app/backend/server/boost_v2_routes.py",
+        "app/backend/server/boost_v2_service.py",
+        "app/web/remote/js/features/boostV2Panel.mjs",
+        "app/web/remote/js/features/llmSetupPanel.mjs",
+        "core/boost_v2.py",
+        "core/llama_engine_install.py",
+        "core/llama_install_checks.py",
+        "core/llama_models.py",
+        "core/llama_runtime.py",
+        "core/llama_model_download.py"
       ],
       "legacy_dependency": "none",
       "routes": [
-        {"method": "GET", "path": "/api/translation-history", "smoke": "non_destructive"},
-        {"method": "DELETE", "path": "/api/translation-history/{record_id}", "smoke": "state_mutation"},
-        {"method": "POST", "path": "/api/translation-history/{record_id}/pin", "smoke": "state_mutation"}
+        {"method": "GET", "path": "/api/boost-v2/status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/boost-v2/model/download", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/boost-v2/model/download/cancel", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/boost-v2/engine/download", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/boost-v2/vcredist/open", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/boost-v2/unload", "smoke": "state_mutation"}
+      ]
+    },
+    {
+      "id": "assist_v2_oneshot",
+      "name": "Assist v2 - one-shot Korean assistant (Kiwi Korean layer + shared llama.cpp E2B + Event Map pool)",
+      "source_files": [
+        "app/backend/server/assist_v2_routes.py",
+        "app/backend/server/assist_v2_service.py",
+        "app/web/remote/js/features/assistPanel.mjs",
+        "core/assist_candidates.py",
+        "core/assist_compose.py",
+        "core/assist_direct.py",
+        "core/assist_english.py",
+        "core/assist_followup.py",
+        "core/assist_kiwi.py",
+        "core/assist_korean.py",
+        "core/assist_rag.py",
+        "core/assist_recover.py",
+        "core/assist_refine.py",
+        "core/assist_senses.py",
+        "core/assist_slang.py",
+        "core/assist_translate.py",
+        "core/assist_v2.py",
+        "data/assist/korean_rules.json",
+        "data/assist/slang_glossary_wiktionary.json"
+      ],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "POST", "path": "/api/assist", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/assist/warm", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/assist/names", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/assist/generate", "smoke": "external_live"},
+        {"method": "POST", "path": "/api/assist/apply", "smoke": "state_mutation"},
+        {"method": "GET", "path": "/api/assist/status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/assist/kiwi/install", "smoke": "external_live"}
+      ]
+    },
+    {
+      "id": "wire_flow",
+      "name": "Wire-Flow conditional wildcard workflows (node graph window, shared list, one active, mode suspends the conditional prompt)",
+      "window": "Shared draggable window: node palette (left), canvas (right), collapsible workflow list (top right). [Prompt tools] > Wire-Flow row opens it; its checkbox toggles the mode. While the mode is on the result edge hides E and S and shows W, and ConditionalPromptHeadlessHook returns no settings. Draft stage: generation does not execute graphs yet. POST /api/wireflow/test runs the canvas graph once (core/wireflow_runner.py, same condition evaluator and wildcard processor as the conditional prompt) and returns per-node probes, shown only in the window's debug mode.",
+      "source_files": [
+        "app/backend/server/wireflow_routes.py",
+        "core/wireflow_store.py",
+        "core/wireflow_runner.py",
+        "core/conditional_prompt_runtime.py",
+        "app/web/remote/js/features/wireFlowWindow.mjs",
+        "app/web/remote/js/features/moduleLauncher.mjs",
+        "app/web/remote/js/features/draggablePanel.mjs"
+      ],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "GET", "path": "/api/wireflow", "smoke": "non_destructive"},
+        {"method": "GET", "path": "/api/wireflow/workflow", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/wireflow/test", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/wireflow", "smoke": "state_mutation"}
       ]
     },
     {
@@ -589,12 +1235,32 @@
       ]
     },
     {
+      "id": "guide_editor",
+      "name": "Guide viewer editor (dev checkout only: registered when .git exists, loopback only)",
+      "source_files": [
+        "app/backend/server/guide_editor_routes.py",
+        "app/web/remote/guides/index.html",
+        "app/web/remote/guides/viewer.js",
+        "app/web/remote/guides/editor.js",
+        "app/web/remote/guides/catalog.json"
+      ],
+      "legacy_dependency": "none",
+      "routes": [
+        {"method": "GET", "path": "/api/guide-editor/status", "smoke": "non_destructive"},
+        {"method": "POST", "path": "/api/guide-editor/assets", "smoke": "state_mutation"},
+        {"method": "PUT", "path": "/api/guide-editor/docs/{doc_id}", "smoke": "state_mutation"},
+        {"method": "POST", "path": "/api/guide-editor/docs", "smoke": "state_mutation"},
+        {"method": "PUT", "path": "/api/guide-editor/catalog", "smoke": "state_mutation"}
+      ]
+    },
+    {
       "id": "nai_custom_models",
       "name": "User-defined NovelAI model registry and provider routing",
       "source_files": [
         "app/backend/server/nai_model_routes.py",
         "core/nai_model_registry.py",
         "core/nai_model_contract.py",
+        "core/nai_character_reference_spec.py",
         "core/generation_request.py",
         "core/headless_generation_service.py",
         "core/headless_session_state_service.py",
@@ -673,6 +1339,47 @@
   ],
   "data_dependencies": [
     {
+      "feature": "presets",
+      "description": "Optional preset bench WebP pack. Installed on explicit loopback request and indexed on demand.",
+      "paths": ["<user-data>/data/preset_thumbs/preset_thumbs.json", "<user-data>/data/preset_thumbs/preset_thumbs.source", "<user-data>/data/preset_thumbs/preset_thumbs.sha256", "<user-data>/data/preset_thumbs/preset-thumbs-key-index.json"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/install-manager/preset-thumbs/download"
+    },
+    {
+      "feature": "thumb_character_viewer",
+      "description": "Optional Thumb A|B variants JSON (311249091 bytes). Explicit loopback download only, never auto-started. Metadata and PreviewKeyIndex offsets are loaded lazily from user-data and refreshed when the file changes.",
+      "paths": ["<user-data>/data/style_variants/style_variants.json", "<user-data>/data/style_variants/style_variants.source", "<user-data>/data/style_variants/style_variants.sha256", "<user-data>/data/style_variants/variants-key-index.json"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/install-manager/style-variants/download"
+    },
+    {
+      "feature": "anima_managed_engine",
+      "description": "Optional pinned 7.6 GB engine/model download outside the app; status is not_installed without a verified receipt. Registered model folders are read-only.",
+      "paths": ["<engine-root>/runtime", "<engine-root>/models", "<engine-root>/receipt.json"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/anima-engine/prepare"
+    },
+    {
+      "feature": "anima_managed_engine",
+      "description": "Offline license texts and notices pinned by the ANIMA manifest.",
+      "paths": ["core/anima_engine/licenses/**"],
+      "provisioning": "bundled"
+    },
+    {
+      "feature": "thumb_character_viewer",
+      "description": "Optional character preview extension pack (single JSON in the bundled-pack format, V5 18,235 thumbnails, ~419MB). Never started on the startup path: the local page requests POST character-pack/auto-start once ~15s after load, and the server also starts it once in the background ~20s after the first install-manager initialize (or the warmup delay) - once per process; explicit loopback retry after failure. Staging validates JSON structure, base64 and Pillow decode before replacing; the install SHA-256 receipt binds the key-offset sidecar. Precedence: user thumbnails, then this extension pack, then the bundled previews. Status snapshots never wait for the pack lock or re-verify the pack. GET install-manager downloads provides shared progress; completion invalidates the pack index and the page re-reads Find and the Characters window.",
+      "paths": ["<user-data>/data/character_preview/character_pack.json", "<user-data>/data/character_preview/character_pack.source", "<user-data>/data/character_preview/character_pack.sha256", "<user-data>/data/character_preview/ext-key-index.json"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/install-manager/character-pack/download"
+    },
+    {
+      "feature": "event_map",
+      "description": "Optional event map index (single 879MB .naiamap file, not a zip) downloaded on demand by the install manager into the user data root; also buildable with tools/build_event_map_index.py. Absent by default: GET /api/event-map/state reports state=missing plus an install block describing the download, state=downloading while it runs, and the query routes answer 503 unavailable. NAIA_EVENT_MAP_INDEX overrides the path for development.",
+      "paths": ["<user-data>/data/event_map/event_map.naiamap"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/install-manager/event-map/download"
+    },
+    {
       "feature": "character_asset",
       "description": "Creation bench random slot pools (one comma-separated tag set per line).",
       "paths": ["data/random_character.txt", "data/random_outfits.txt"],
@@ -711,6 +1418,8 @@
         "data/e621_KR_tags.parquet",
         "data/interactive_tags.json",
         "data/tag_index/**",
+        "data/tag_index/korean_alias_supplement.json",
+        "data/tag_index/named_entity_aliases.json",
         "artist_dictionary.py",
         "danbooru_character.py",
         "result_dict_copyright.py"
@@ -719,10 +1428,17 @@
     },
     {
       "feature": "install_manager",
-      "description": "Tag search parquet archive downloaded by the first-run install manager.",
+      "description": "Base tag search parquet archive (buckets 0-149) downloaded by the first-run install manager. The route chains the increment below so a clean install ends with 175 files; base readiness stays at 150 so existing users are never judged incomplete.",
       "paths": ["data/tags/**"],
       "provisioning": "downloader",
       "provisioned_by": "POST /api/install-manager/tag-archive/download"
+    },
+    {
+      "feature": "install_manager",
+      "description": "Tag corpus increment (buckets 150-174, 275MB). Same tags/ directory as the base, so readiness is decided by the last file name (tags_174.parquet), never by count. Fetched as the second leg of the bootstrap install and offered again by the search panel update button.",
+      "paths": ["data/tags/**"],
+      "provisioning": "downloader",
+      "provisioned_by": "POST /api/install-manager/tag-archive-increment/download"
     },
     {
       "feature": "install_manager",
@@ -739,8 +1455,8 @@
     },
     {
       "feature": "websocket_shared_state",
-      "description": "E621 Event module corpus bundled for clean-machine availability (module driven through WebSocket module commands).",
-      "paths": ["data/e621_data"],
+      "description": "E621 research corpus, site-specific Korean descriptions and evidence-bound reading annotations bundled for clean-machine availability. The research index is lazy on first module use, with deterministic (match grade, -count, exact tag) ordering and 300-row pages deduplicated before slicing. Existing module-state fields remain compatible; additive match_grade, match_fields and match_compact_fields identify tag/Korean name, keywords, description and stored-body matches. Cross-site links do not rewrite prompts.",
+      "paths": ["data/e621_data", "data/e621_KR_tags.parquet", "data/e621_KR_wiki_bodies.parquet", "data/e621_count_profile.parquet", "data/e621_research_annotations.json", "data/e621_relations.pack"],
       "provisioning": "bundled"
     },
     {
@@ -755,7 +1471,7 @@
       "description": "Character viewer thumbnails generated by the user. Written under the user data root, never the install tree.",
       "paths": ["<user-data>/data/character_thumbnails/**"],
       "provisioning": "runtime_generated",
-      "provisioned_by": "POST /api/character-viewer/thumbnail"
+      "provisioned_by": "POST /api/character-viewer/generate"
     },
     {
       "feature": "interactive_mode",

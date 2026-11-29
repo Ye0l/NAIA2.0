@@ -4,11 +4,13 @@ import pandas as pd
 import weakref
 from collections import Counter
 from typing import Dict, Any
+from core.anima_artist_tags import add_anima_artist_at, artist_names
 from core.prompt_category_annotation import build_annotated_main_tags
 from core.prompt_context import PromptContext
+from core.webui_prompt_tokens import WEBUI_NETWORK_TOKEN, protect_webui_tokens
 from core.safe_console import safe_print
 from core.seam_observer import seam_observer  # 관측 전용(기본 OFF) 파이프라인 seam 계측
-from core.wildcard_processor import WildcardProcessor # 이전 단계에서 생성
+from core.wildcard_processor import WildcardProcessor, split_tags_smart # 이전 단계에서 생성
 from core.resolution_utils import (
     MAX_1MP_PIXELS,
     nearest_anima_preset_resolution,
@@ -287,6 +289,10 @@ def _is_comfyui_anima_mode(app_context, settings: Dict[str, Any]) -> bool:
     if api_mode != 'COMFYUI':
         return False
 
+    from core.anima_engine.integration import managed_anima
+    if managed_anima(app_context):
+        return True
+
     sampling_mode = str(
         settings.get('comfyui_sampling_mode')
         or settings.get('sampling_mode')
@@ -332,6 +338,123 @@ def _get_random_prompt_weight_raw(app_context, settings: Dict[str, Any], *, allo
     return raw
 
 
+def _source_sentence(context: PromptContext, *, webui=False) -> str:
+    """source_row['sentence'] — 태그 뒤의 자연어 문장(Assist 결과의 '태그들, 문장'). 없으면 ''."""
+    row = getattr(context, 'source_row', None)
+    try:
+        value = row.get('sentence') if row is not None else None
+    except Exception:
+        return ''
+    if not isinstance(value, str):
+        return ''
+    if webui:
+        text, restore = protect_webui_tokens(value)
+        return restore(_escape_parens_in_content(' '.join(text.split())))
+    return ' '.join(value.split())
+
+
+def _source_rating_tags(context: PromptContext) -> list[str]:
+    """source_row['rating_tags'] — Assist [생성] 이 붙이는 등급 태그(safe · rating:general …). 목록 또는 쉼표 글. 없으면 []."""
+    row = getattr(context, 'source_row', None)
+    try:
+        value = row.get('rating_tags') if row is not None else None
+    except Exception:
+        return []
+    if isinstance(value, str):
+        value = value.split(',')
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [t.strip() for t in value if isinstance(t, str) and t.strip()]
+
+
+def _protected_key(tag: str) -> str:
+    """Compare protected tags without changing their weighted representation."""
+    value = str(tag).strip().lower()
+    previous = None
+    while value != previous:
+        previous = value
+        value = re.sub(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)::(.*?)\s*::$", r"\1", value).strip()
+        if value.startswith("(") and value.endswith(")"):
+            value = re.sub(r":[+-]?(?:\d+(?:\.\d*)?|\.\d+)$", "", value[1:-1]).strip()
+        elif (value.startswith("{") and value.endswith("}")) or (value.startswith("[") and value.endswith("]")):
+            value = value[1:-1].strip()
+    return value.replace("_", " ")
+
+
+def _protect_draft(context, *, webui=False):
+    row = context.source_row
+    protected = row.get("draft_protected") if row is not None else None
+    if protected is None:
+        return
+    keys = {_protected_key(t) for t in protected}
+    seen = set()
+    kept = []
+    for tag in context.main_tags:
+        key = _protected_key(tag)
+        if key in keys:
+            if key in seen and not (webui and WEBUI_NETWORK_TOKEN.search(tag)):
+                continue
+            seen.add(key)
+        kept.append(tag)
+    at = next((i for i, t in enumerate(kept) if _protected_key(t) not in ALL_PERSON_TAGS), len(kept))
+    for tag in protected:
+        key = _protected_key(tag)
+        if key in seen:
+            at = max(at, next(i for i, t in enumerate(kept) if _protected_key(t) == key) + 1)
+        else:
+            kept.insert(at, tag)
+            seen.add(key)
+            at += 1
+    context.main_tags = kept
+
+
+def _staging_extra_key(tag: str) -> str:
+    """core/event_map/extra_prompt.tag_key 와 같은 규칙 - 와일드카드 구문은 글 그대로(`__sweat__` != sweat)."""
+    text = tag.strip().lower()
+    return text if any(m in text for m in ('__', '<', '$', '{')) else ' '.join(text.replace('_', ' ').split())
+
+
+def _apply_staging_extra(context: PromptContext, expand, *, webui=False) -> PromptContext:
+    """source_row['staging_extra'] — S · 조합 창의 추가 프롬프트(core/event_map/extra_prompt.py · 사용자 지시 2026-10-19).
+
+    PE(post_processing) **뒤**에 메인 끝으로 붙인다: 사용자가 쓴 글이라 Auto Hide · remove_* 에 지워지지 않는다.
+    ⚠️ 메인 태그는 Random 단계의 와일드카드 전개(_step_3)를 **안 탄다**(prefix/postfix 만 - 메인 칸의 와일드카드는 Generate 때
+    펼친다). 그래서 붙이는 태그만 `expand`(= wildcard_processor.expand_tags, location main)로 여기서 펼친다 - PE 앞뒤 칸처럼
+    Random 결과에 실제 태그가 보인다(Codex 5차). 앞뒤 칸 · 메인에 이미 있는 태그는 다시 붙이지 않는다(집합 - 펼치기 전 · 후 둘 다).
+    """
+    row = getattr(context, 'source_row', None)
+    try:
+        value = row.get('staging_extra') if row is not None else None
+    except Exception:
+        return context
+    if not isinstance(value, (list, tuple)) or not value:
+        return context
+    present = {_staging_extra_key(t) for t in list(context.prefix_tags) + list(context.main_tags)
+               + list(context.postfix_tags) if isinstance(t, str)}
+    fresh = []
+    for tag in value:
+        if isinstance(tag, str) and tag.strip() and (_staging_extra_key(tag) not in present or (webui and WEBUI_NETWORK_TOKEN.search(tag))):
+            present.add(_staging_extra_key(tag))
+            fresh.append(tag.strip())
+    if not fresh:
+        return context
+    expanded = []
+    for item in expand(fresh):
+        # `__wc__` 는 한 줄(쉼표로 이은 글)로 돌아온다 - 태그로 다시 나눈다
+        expanded.extend(split_tags_smart(item) if isinstance(item, str) and ',' in item else [item])
+    seen = {_staging_extra_key(t) for t in list(context.prefix_tags) + list(context.main_tags)
+            + list(context.postfix_tags) if isinstance(t, str)}
+    for tag in expanded:
+        if isinstance(tag, str) and tag.strip() and (_staging_extra_key(tag) not in seen or (webui and WEBUI_NETWORK_TOKEN.search(tag))):
+            seen.add(_staging_extra_key(tag))
+            context.main_tags.append(tag.strip())
+    return context
+
+
+# LoRA 예약어 조각(lora:KW:강도, 관리형 ANIMA - core/anima_engine/prompt_loras.py)은 태그가 아니라 지시어다.
+_LORA_CONTROL_RE = re.compile(r"\s*lora:", re.IGNORECASE)
+
+
 def _wrap_unweighted_main_tag_runs(tags: list, first_non_hash: int, weighted_indices: set, weight: float) -> int:
     if not tags or first_non_hash >= len(tags):
         return 0
@@ -356,10 +479,10 @@ def _wrap_unweighted_main_tag_runs(tags: list, first_non_hash: int, weighted_ind
     return len(runs)
 
 
-def _escape_main_tags_parens(tags: list, weighted: set):
+def _escape_main_tags_parens(tags: list, weighted: set, network_indices=()):
     """main_tags 리터럴 괄호를 in-place 이스케이프. weighted 인덱스의 가중치 구문은 보존."""
     for i, tag in enumerate(tags):
-        if tag.startswith('#'):
+        if tag.startswith('#') or i in network_indices:
             continue
 
         if i in weighted:
@@ -395,10 +518,10 @@ class PromptProcessor:
             main_window = getattr(app_context, 'main_window', None)
             wildcard_manager = getattr(main_window, 'wildcard_manager', None) if main_window else None
         if wildcard_manager is None:
-            from core.wildcard_manager import WildcardManager
+            # 없으면 세우고 청크(인스턴트 와일드카드)까지 싣는다 - 규칙은 한 곳(core/wildcard_runtime)
+            from core.wildcard_runtime import ensure_wildcard_manager
 
-            wildcard_manager = WildcardManager()
-            setattr(app_context, 'wildcard_manager', wildcard_manager)
+            wildcard_manager = ensure_wildcard_manager(app_context)
         if getattr(wildcard_manager, '_app_context_ref', None) is None:
             try:
                 wildcard_manager._app_context_ref = weakref.ref(app_context)
@@ -428,6 +551,16 @@ class PromptProcessor:
 
         context = self._run_hooks('post_processing', context)
         tracer.record('post_processing', context)
+        if context.source_row is not None and context.source_row.get('draft_protected') is not None:
+            context.metadata['draft_after_pe'] = {_protected_key(t) for t in context.main_tags}
+
+
+        _main_before = len(context.main_tags or [])
+        webui = _is_webui_weight_mode(self.app_context, context.settings)
+        context = _apply_staging_extra(
+            context, lambda tags: self.wildcard_processor.expand_tags(tags, context, location='main'), webui=webui)
+        if len(context.main_tags or []) != _main_before:   # 붙인 것이 있을 때만 - 없으면 트레이스 단계를 늘리지 않는다
+            tracer.record('staging_extra', context)
 
         context = self._step_3_expand_wildcards(context)
         _wc_rolls = _trace_wildcard_rolls(context)
@@ -441,7 +574,17 @@ class PromptProcessor:
         tracer.record('after_wildcard', context)
 
         context = self._run_hooks('final_hookpoint', context)
+        _protect_draft(context, webui=webui)
         tracer.record('final_hookpoint', context)
+
+        # Boost v2 접지 스냅샷: 모든 훅(조건부 after_wildcard 포함) 이후, 최종 포맷(인물수→prefix 이동)
+        # 전의 main. 위 boost_main_tags(와일드카드 직후)는 조건부 *이전*이라 조건부가 지운 태그를
+        # 부스트가 되살린다 — v2 는 이 값만 쓴다.
+        try:
+            if isinstance(getattr(context, "metadata", None), dict):
+                context.metadata["boost_v2_main_tags"] = list(context.main_tags or [])
+        except Exception:
+            pass
 
         context.final_prompt = self._step_final_format(context)
         tracer.record_note_only('final_format', context, note=_trace_final_note(context))
@@ -584,25 +727,18 @@ class PromptProcessor:
 
     def _step_3_expand_wildcards(self, context: PromptContext) -> PromptContext:
         """와일드카드를 실제 태그로 치환하는 단계"""
-        # Ollama Boost([기능3])용: prefix/postfix의 *와일드카드 출력만* 캡처한다(고정 아티스트/
-        # 퀄리티 태그 제외). 실제 전개와 동일 draw를 써야 하므로 여기서 sink로 수집한다.
-        prefix_wc_sink: list[str] = []
-        postfix_wc_sink: list[str] = []
         context.prefix_tags = self.wildcard_processor.expand_tags(
-            context.prefix_tags, context, wildcard_sink=prefix_wc_sink, location='prefix')
+            context.prefix_tags, context, location='prefix')
         context.prefix_tags = self._expand_preset_tokens(context.prefix_tags, context)
         context.main_tags = self._expand_preset_tokens(context.main_tags, context)
         context.postfix_tags = self.wildcard_processor.expand_tags(
-            context.postfix_tags, context, wildcard_sink=postfix_wc_sink, location='postfix')
+            context.postfix_tags, context, location='postfix')
         context.postfix_tags = self._expand_preset_tokens(context.postfix_tags, context)
         try:
             if isinstance(getattr(context, "metadata", None), dict):
-                context.metadata["prefix_wildcard_tags"] = list(prefix_wc_sink)
-                context.metadata["postfix_wildcard_tags"] = list(postfix_wc_sink)
-                # Ollama Boost 접지용: 후처리(remove_color/object/features 등) + 와일드카드 전개 후,
-                # 최종 포맷(인물수→prefix 이동) 전의 main 스냅샷. raw source_row['general'] 대신 이걸
-                # 근거로 써서, 사용자가 전처리로 제거한 색/객체/특징을 부스트가 prose로 재주입해
-                # remove_* 설정을 무력화하던 버그를 막는다(사용자 지정: prefix+main+postfix 처리 단계).
+                # 후처리(remove_color/object/features 등) + 와일드카드 전개 후, 최종 포맷(인물수→prefix 이동)
+                # 전의 main 스냅샷 — V5 Scene 이 인물 수를 읽는다(core/headless_v5_scene_service). 이름은 옛 Ollama
+                # Boost 접지용이던 시절 것이다(Ollama 회수 2026-09-26).
                 context.metadata["boost_main_tags"] = list(context.main_tags or [])
         except Exception:
             pass
@@ -674,25 +810,29 @@ class PromptProcessor:
         # 이 작업은 다른 모든 처리보다 먼저 수행되어야 합니다.
         if context.global_append_tags:
             context.main_tags.extend(context.global_append_tags)
+        is_webui_weight_mode = _is_webui_weight_mode(self.app_context, context.settings)
+        _protect_draft(context, webui=is_webui_weight_mode)  # Final append tags must not reintroduce protected duplicates.
 
         # 인물 태그 세트 — 모듈 상수(PERSON_TAG_SETS/ALL_PERSON_TAGS)를 쓴다.
         person_sets = PERSON_TAG_SETS
         all_person_tags = ALL_PERSON_TAGS
         
+        draft = context.source_row is not None and context.source_row.get('draft_protected') is not None
+        person_key = _protected_key if draft else lambda tag: tag
         person_tags_found = []
         new_main_tags = []
 
         # 1. main_tags에서 인물 관련 태그와 나머지 태그 분리
         for tag in context.main_tags:
-            if tag in all_person_tags:
+            if person_key(tag) in all_person_tags:
                 person_tags_found.append(tag)
             else:
                 new_main_tags.append(tag)
 
         # 2. 찾은 인물 태그들을 boys -> girls -> others 순서로 정렬
         sorted_person_tags = sorted(person_tags_found, key=lambda tag: 
-                                    0 if tag in person_sets["boys"] else 
-                                    1 if tag in person_sets["girls"] else 2)
+                                    0 if person_key(tag) in person_sets["boys"] else
+                                    1 if person_key(tag) in person_sets["girls"] else 2)
 
         # 3. 태그 자동 변환 적용
         tag_conversion_map = {
@@ -742,15 +882,24 @@ class PromptProcessor:
                 index for index, tag in enumerate(context.main_tags)
                 if isinstance(tag, str) and tag.startswith('#')
             }
+            # LoRA 예약어 조각도 구간을 끊는다 - 묶음 `(... :1.2)` 에 끼면 강도가 둘이 되어(lora:wc:0.8:1.2) 생성이
+            # 멈추거나, 강도를 뺀 조각(lora:wc)은 묶음의 강도를 제 강도로 읽혔다(Codex 09-30).
+            weighted_indices |= {
+                index for index, tag in enumerate(context.main_tags)
+                if isinstance(tag, str) and _LORA_CONTROL_RE.match(tag)
+            }
 
         # 4-0b. non-NAI 모드: main_tags 리터럴 괄호 이스케이프 (인덱스 기반)
         if not is_nai:
-            _escape_main_tags_parens(context.main_tags, weighted_indices)
+            network_indices = {
+                i for i, tag in enumerate(context.main_tags) if WEBUI_NETWORK_TOKEN.search(tag)
+            } if is_webui_weight_mode else set()
+            weighted_indices.update(network_indices)
+            _escape_main_tags_parens(context.main_tags, weighted_indices, network_indices)
 
         # 4-1. 인원수 태그 배치 (ANIMA 모드 고려)
         is_anima_mode = _is_comfyui_anima_mode(self.app_context, context.settings)
         is_comfyui = self.app_context.current_api_mode == 'COMFYUI'
-        is_webui_weight_mode = _is_webui_weight_mode(self.app_context, context.settings)
         apply_prompt_weight = is_webui_weight_mode or is_comfyui
         raw_prompt_weight = _get_random_prompt_weight_raw(
             self.app_context,
@@ -868,6 +1017,27 @@ class PromptProcessor:
             else:
                 safe_print(f"🎨 {label} 모드: main_tags 가중치 입력 {raw_prompt_weight} → 래핑 생략")
 
+        # 자연어 문장(source_row['sentence'] — Assist 의 '태그들, 문장')은 태그가 아니다. 태그 필터(저빈도 · 자동 숨김 · 사물 …) ·
+        # 가중치 래핑을 거치지 않고 여기서 메인 끝에 둔다 — 문장 조각이 '사전에 없는 태그' 로 지워졌다(사용자 제보 09-30,
+        # Remove Low-freq Tags). 비-NAI 는 리터럴 괄호만 이스케이프한다(태그와 같다 — 괄호가 가중치 문법이다).
+        # Boost v2 는 그 뒤에 붙는다(inject_block = 메인 끝 · 접지는 위의 boost_v2_main_tags = 태그만).
+        # 등급 태그(source_row['rating_tags'] — Assist [생성])도 같은 까닭으로 필터 밖에서 문장 앞에 — Remove Low-freq Tags 가
+        # rating:sensitive 를 지웠다(사용자 결정 09-30). 앞뒤 칸에 이미 있으면(PE pre/post · 적힌 태그) 다시 붙이지 않는다
+        present = {t.strip().lower() for t in context.prefix_tags + context.main_tags + context.postfix_tags
+                   if isinstance(t, str)}
+        for tag in _source_rating_tags(context):
+            network = is_webui_weight_mode and WEBUI_NETWORK_TOKEN.search(tag)
+            if network or tag.lower() not in present:
+                context.main_tags.append(tag if is_nai or network else _escape_parens_in_content(tag))
+                present.add(tag.lower())
+        sentence = _source_sentence(context, webui=is_webui_weight_mode)
+        if sentence:
+            context.main_tags.append(sentence if is_nai or is_webui_weight_mode else _escape_parens_in_content(sentence))
+
+        draft_extra = context.source_row.get('draft_extra', '') if draft else ''
+        extra_marker = "\x00NAIA_DRAFT_EXTRA\x00"
+        if draft_extra:
+            context.main_tags.append(extra_marker)
         # --- 이하 기존 로직 ---
         all_tags = context.get_all_tags()
         seen_person = set()
@@ -902,7 +1072,15 @@ class PromptProcessor:
             formatted_prompt = self._apply_prompt_squeeze(formatted_prompt)
 
         final_string = ', '.join(formatted_prompt)
+        # ANIMA 는 작가를 '@이름' 으로 알아본다 - @ 없이 들어온 작가 태그(손으로 친 프리픽스 · 와일드카드가 뱉은 이름 등)에
+        # 조용히 붙인다. 가중치로 감싼 것도(사용자 지정 09-29, core/anima_artist_tags.py). 생성 단계도 같은 함수로 한 번 더
+        # (api_service._call_comfyui_api - 손으로 친 프롬프트로 바로 Generate 하는 길).
+        if is_comfyui and is_anima_mode:
+            final_string = add_anima_artist_at(final_string, artist_names(self.app_context))
 
+        if draft_extra:
+            context.main_tags = [draft_extra if t == extra_marker else t for t in context.main_tags]
+            final_string = final_string.replace(extra_marker, draft_extra)
         return final_string
 
     def _apply_prompt_squeeze(self, formatted_prompt: list) -> list:

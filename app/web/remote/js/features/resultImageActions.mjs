@@ -20,6 +20,8 @@ export function createResultImageActions({
   onCanvasSession = () => {},
   // 세션을 요청했지만 아직 계열을 모른다 - 상태가 도착하면 화면이 고른다.
   onCanvasSessionPending = () => {},
+  // 서버가 돌려준 모듈 상태를 화면에 넣는다(WS 방송을 못 받아도 화면이 세션을 안다).
+  applyModuleState = () => {},
   onLoadPrompt = () => {},
   applyMetadataSettings = () => {},
   switchRightTab = () => {},
@@ -177,11 +179,16 @@ export function createResultImageActions({
         throw new Error(data.error || `HTTP ${response.status}`);
       }
       const data = await response.json().catch(() => ({}));
+      if (isDesktopImg2ImgAction(action) && data && data.state && data.state.module_id === 'img2img') {
+        // ⚠️ WS 방송에만 기대지 않는다 - 그 사이 소켓이 끊겼으면 화면은 세션이 열린 줄 모른다
+        //    (Codex 조사 2026-11-14 F5). 늦게 온 옛 응답은 순번(`session_revision`)으로 버려진다.
+        applyModuleState(data.state);
+      }
       if (isDesktopImg2ImgAction(action)) {
-        // V5 인페인트는 팝업을 열지 않는다 - Result 안 가상 캔버스에서 바로 고친다
-        // (사용자 지정 2026-08-26). 백엔드가 세션을 열면서 계열을 판정하므로
-        // 여기서 모델 표를 한 벌 더 들고 있지 않는다.
-        if (data && data.state && data.state.canvas_active) {
+        // NAI 인페인트는 팝업을 열지 않는다 - Result 안 가상 캔버스에서 바로 고친다
+        // (사용자 지정 2026-08-26 V5 · 2026-11-05 모든 모델로 통합). 백엔드가 세션을 열면서 정하므로
+        // 여기서 모델 표를 한 벌 더 들고 있지 않는다. 판정은 다른 진입점과 같은 `canvas_supported` 로 본다.
+        if (data && data.state && data.state.canvas_supported) {
           // ⚠️ 토스트만 띄우고 끝내면 안 된다. 도크가 접혀 있거나 직전 세션이
           //    `결과 보기` 로 끝났으면 화면에 아무 변화가 없어 "버튼이 안 먹는다" 가
           //    된다(사용자 제보 2026-08-26).
@@ -192,10 +199,10 @@ export function createResultImageActions({
           showToast(data.message || `${action === 'inpaint' ? 'Inpaint' : 'Img2Img'} session ready`, 'success');
         }
       } else if (action === 'vibe' && currentMode() === 'NAI') {
-        openModule('vibe_transfer');
+        openModule('vibe_transfer', {forceOpen: true});
         showToast(data.message || 'Vibe Transfer image added', 'success');
       } else if (action === 'character_reference' && currentMode() === 'NAI') {
-        openModule('character_reference');
+        openModule('character_reference', {forceOpen: true});
         showToast(data.message || 'Character Reference image added', 'success');
       }
     } catch (error) {
@@ -918,6 +925,8 @@ export function createResultImageActions({
 
   return {
     bindDragSource,
+    // 우클릭 '불러오기 > 생성 설정' 이 메타데이터 뷰어 값에 덧싣는다(WEBUI hires 칸은 이쪽만 읽는다).
+    buildMetadataActionPayload,
     requestPopupImageAction,
     insertExternalToHistory,
     requestMetadataImageAction,

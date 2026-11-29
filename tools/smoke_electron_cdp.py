@@ -26,6 +26,14 @@ DEFAULT_ELECTRON_ROOT = ROOT / "app" / "electron"
 DEFAULT_PACKAGE_ROOT = DEFAULT_ELECTRON_ROOT / "dist" / "win-unpacked"
 DEFAULT_DEBUG_PORT = 9336
 DEFAULT_BACKEND_PORT = 7243
+# 포장본 스모크는 빈 임시 user-data 로 뜬다. 앱은 그것을 첫 실행으로 보고 태그 묶음(1.4GB)을 허깅페이스에서 받는다 -
+# 게이트는 포장본 스모크를 **두 번** 돌리므로(작업 공간 러너 + 증거 보고서) 빌드 한 번에 두 번 받았다(v2.0.50 게이트
+# 실측: 197초 + 182초 = 12분 중 6분 남짓, 2.8GB). 그래서 띄우기 전에 저장소의 태그 폴더를 임시 user-data 에 넣어 둔다.
+# 앱은 "이미 설치됨" 으로 보고 바로 뜬다. 첫 실행의 내려받기를 **실제로** 보고 싶을 때만 NAIA_SMOKE_TAG_DOWNLOAD=1.
+DEFAULT_TAG_SEED_DIR = ROOT / "data" / "tags"
+TAG_SEED_DIR_ENV = "NAIA_SMOKE_TAG_SEED_DIR"
+TAG_DOWNLOAD_ENV = "NAIA_SMOKE_TAG_DOWNLOAD"
+TAG_SEED_GLOB = "tags_*.parquet"
 SMOKE_IMAGE_DATA_URL = (
     "data:image/png;base64,"
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/"
@@ -103,6 +111,33 @@ def _find_source_electron(electron_root: Path) -> str | None:
 
 def _packaged_exe(package_root: Path, exe_name: str) -> Path:
     return package_root / exe_name
+
+
+def _seed_tag_data(user_data: str | Path, seed_dir: str | Path | None = None) -> dict[str, Any]:
+    """로컬 태그 폴더를 `<user-data>/data/tags` 로 복사한다. 무엇을 했는지 그대로 돌려준다(증거에 남는다).
+
+    하드링크 · 정션이 아니라 **복사**다 - 앱이 그 파일을 고쳐 쓰는 일이 생겨도 저장소의 원본(다시 받으려면 1.4GB)은
+    안 다친다. 넣을 것이 없거나 복사가 도중에 깨지면 그대로 둔다 - 앱이 모자라다고 보고 예전처럼 내려받는다.
+    """
+    source = Path(seed_dir or os.environ.get(TAG_SEED_DIR_ENV) or DEFAULT_TAG_SEED_DIR)
+    report: dict[str, Any] = {"seeded": False, "source": str(source), "files": 0, "seconds": 0.0, "reason": ""}
+    files = sorted(path for path in source.glob(TAG_SEED_GLOB) if path.is_file()) if source.is_dir() else []
+    if not files:
+        report["reason"] = "no local tag files; the app downloads the archive"
+        return report
+    target = Path(user_data) / "data" / "tags"
+    started = time.monotonic()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for path in files:
+            shutil.copyfile(path, target / path.name)
+            report["files"] += 1
+    except OSError as exc:
+        report["reason"] = f"{type(exc).__name__}: {exc}"
+    else:
+        report["seeded"] = True
+    report["seconds"] = round(time.monotonic() - started, 3)
+    return report
 
 
 def build_launch_config(
@@ -376,6 +411,62 @@ def _wait_for_active_websocket(client: CdpClient, timeout: float) -> dict[str, A
             return state
         time.sleep(0.25)
     raise TimeoutError(f"active websocket did not become open; last state={last_state}")
+
+
+POOL_READY_MAX_WAIT_S = 120.0
+# 풀 잠금이 **잠잠한 채로** 이만큼 이어져야 준비된 것으로 본다. 새로고침 뒤 소켓이 열리고 나서 잠금이 걸리기까지
+# 틈이 있다 - 그 틈에 한 번 들여다보고 '안 걸려 있다' 로 넘어가면 바로 뒤에 잠금이 걸려 Random 이 막힌다
+# (2026-10-05 v2.0.49 게이트 1회차: 15ms 만에 통과 -> Random 미전송 -> 바로 뒤 검사는 2,031ms 를 기다렸다).
+POOL_READY_SETTLE_S = 3.0
+# 소스 모드에서 태그 묶음이 없을 때 Random 의 답을 기다리는 상한. 답이 오는 환경에서는 1초 안에 온다.
+SOURCE_RANDOM_WITHOUT_ARCHIVE_WAIT_S = 30.0
+
+
+def _wait_for_pool_ready(client: CdpClient, timeout: float, settle: float | None = None) -> dict[str, Any]:
+    """검색 풀을 적재하는 동안(poolLoad) 앱은 Random 을 **조용히 막는다**(토스트만 띄운다). 첫 기동 · 새로고침 직후
+    소켓이 열리는 순간부터 약 2초 걸린다(2026-10-01 실측: 새 user-data 첫 기동에서 7.1초에 걸려 8.9초에 풀림). 스모크는
+    소켓이 열리자마자 Random 을 **한 번** 보내고 600초를 기다려, 그 2초에 걸리면 게이트가 떨어졌다(09-30~10-01 게이트
+    4회 중 3회 - 같은 빌드를 풀이 풀린 뒤에 보내면 3/3 통과).
+    풀릴 때까지 기다렸다가 보낸다. 끝내 안 풀리면 ready=False 와 그 까닭을 남긴다 - 검사를 약하게 하지 않는다
+    (뒤의 Random 검사가 그대로 떨어진다).
+    '풀렸다' 는 한 번 들여다본 순간이 아니라 **잠잠한 채로 settle 초**다(POOL_READY_SETTLE_S 의 까닭 참고) -
+    잠금이 아직 걸리기 전에 들여다본 것을 '풀렸다' 로 읽지 않는다. 그사이 잠금이 걸리면 처음부터 다시 센다.
+    """
+    settle_s = POOL_READY_SETTLE_S if settle is None else max(0.0, float(settle))
+    started = time.monotonic()
+    deadline = started + max(1.0, min(float(timeout), POOL_READY_MAX_WAIT_S))
+    last: dict[str, Any] = {}
+    quiet_since: float | None = None
+    saw_load = False
+    while True:
+        state = client.evaluate("""
+(() => {
+  /* __naia_cdp_pool_ready_probe */
+  try {
+    if (typeof poolLoad === "undefined") return {known: false, active: false, phase: null};
+    return {known: true, active: !!poolLoad.isActive(), phase: poolLoad.curPhase ? poolLoad.curPhase() : null};
+  } catch (error) {
+    return {known: false, active: false, phase: null, error: String(error)};
+  }
+})()
+""") or {}
+        last = state
+        now = time.monotonic()
+        waited_ms = round((now - started) * 1000)
+        if state.get("active"):
+            saw_load = True
+            quiet_since = None
+        else:
+            if quiet_since is None:
+                quiet_since = now
+            # 풀 잠금을 모르는 화면(옛 판 · 다른 페이지)은 기다릴 것이 없다.
+            if not state.get("known") or now - quiet_since >= settle_s or now >= deadline:
+                return {"ready": True, "waitedMs": waited_ms, "poolLoadKnown": bool(state.get("known")),
+                        "sawLoad": saw_load, "reason": ""}
+        if now >= deadline:
+            return {"ready": False, "waitedMs": waited_ms, "poolLoadKnown": True, "phase": last.get("phase"),
+                    "reason": f"search pool still loading after {waited_ms} ms"}
+        time.sleep(0.25)
 
 
 def _wait_for_result_image_input_surface(client: CdpClient, timeout: float) -> dict[str, Any]:
@@ -1135,6 +1226,7 @@ def _collect_runtime_checks(
     timeout: float,
     skip_download: bool,
     skip_restart: bool,
+    mode: str = "packaged",
 ) -> dict[str, Any]:
     def run_check(name: str, callback):
         try:
@@ -1182,9 +1274,22 @@ def _collect_runtime_checks(
     run_check("storage", lambda: _verify_storage_persistence(client, timeout))
     run_check("shellStateAfterReload", lambda: _wait_for_shell_state(client, timeout))
     run_check("activeWebsocketBeforeActions", lambda: _wait_for_active_websocket(client, timeout))
+    # 검색 풀 잠금 중에는 Random 이 조용히 막힌다 - 풀린 뒤에 보낸다(_wait_for_pool_ready 참고).
+    run_check("poolReadyBeforeActions", lambda: _wait_for_pool_ready(client, timeout))
     run_check("actionDispatch", lambda: _measure_action_dispatch(client))
     run_check("installManager", lambda: _verify_install_manager_surface(client))
-    run_check("randomPromptRoundTrip", lambda: _measure_random_prompt_roundtrip(client, timeout))
+    run_check("poolReadyBeforeRandom", lambda: _wait_for_pool_ready(client, timeout))
+    # 태그 묶음이 없으면 Random 의 답은 안 올 수 있다. 그때 답을 **끝까지**(게이트는 600초) 기다리면 창이 뜬 채
+    # 10분을 서 있고, CDP 소켓의 제한 시간과 같아 예외로 끝난다(2026-10-05: 태그 폴더가 없는 사본에서 빌드할 때마다).
+    # 소스 모드는 저장소의 태그 폴더를 빌려 쓰므로 있으면 1초 안에 답이 온다 - 없을 때만 짧게 기다리고, 못 받은 것은
+    # 받지 못했다고 그대로 남긴다(`_runtime_check_violations` 는 묶음이 준비됐을 때만 답을 요구한다).
+    # 포장본은 그대로 끝까지 기다린다 - 첫 실행의 내려받기가 그 안에 끝나는지가 그 검사다.
+    install_state = checks.get("installManager")
+    archive_ready = isinstance(install_state, dict) and bool(install_state.get("tagArchiveReady"))
+    roundtrip_timeout = timeout
+    if mode == "source" and not archive_ready:
+        roundtrip_timeout = min(float(timeout), SOURCE_RANDOM_WITHOUT_ARCHIVE_WAIT_S)
+    run_check("randomPromptRoundTrip", lambda: _measure_random_prompt_roundtrip(client, roundtrip_timeout))
     run_check("websocketReconnect", lambda: _verify_websocket_reconnect(client, timeout))
     run_check("activeWebsocketAfterReconnect", lambda: _wait_for_active_websocket(client, timeout))
     run_check("featureWorkflows", lambda: _verify_feature_workflows_surface(client, timeout))
@@ -1361,6 +1466,7 @@ def smoke_electron_cdp(
     skip_download: bool = False,
     skip_restart: bool = False,
     dry_run: bool = False,
+    download_tags: bool = False,
 ) -> dict[str, Any]:
     temp_user_data: tempfile.TemporaryDirectory[str] | None = None
     if user_data is None:
@@ -1385,6 +1491,15 @@ def smoke_electron_cdp(
                 "launch": config,
                 "violations": [] if dry_run and config.get("ok") else [{"path": "electron", "reason": config.get("reason", "")}] if not config.get("ok") else [],
             }
+
+        # 내가 만든 빈 임시 user-data 일 때만 넣는다(남이 준 user-data 는 건드리지 않는다). 소스 모드는 설치 관문이
+        # 없어 내려받지 않는다 - 저장소의 태그 폴더를 그대로 읽는다.
+        tag_seed: dict[str, Any] = {"seeded": False, "source": "", "files": 0, "seconds": 0.0, "reason": "not applicable"}
+        if mode == "packaged" and temp_user_data is not None:
+            if download_tags or os.environ.get(TAG_DOWNLOAD_ENV) == "1":
+                tag_seed["reason"] = "real first-run download requested"
+            else:
+                tag_seed = _seed_tag_data(user_data)
 
         timings: dict[str, float] = {}
         started = time.monotonic()
@@ -1416,6 +1531,7 @@ def smoke_electron_cdp(
                     timeout=timeout,
                     skip_download=skip_download,
                     skip_restart=skip_restart,
+                    mode=mode,
                 )
                 # OS window visibility — a CDP page target is not proof of a visible window
                 # (the v2.0.19 hidden-window regression). Assert a real visible HWND.
@@ -1434,6 +1550,7 @@ def smoke_electron_cdp(
                         "title": target.get("title"),
                     },
                     "timings": timings,
+                    "tagSeed": tag_seed,
                     "state": state,
                     "checks": checks,
                     "violations": violations,
@@ -1452,6 +1569,7 @@ def smoke_electron_cdp(
                         "title": target.get("title"),
                     },
                     "timings": timings,
+                    "tagSeed": tag_seed,
                     "state": state,
                     "checks": {},
                     "violations": [{"path": "electron_cdp_runtime", "reason": f"{type(exc).__name__}: {exc}"}],
@@ -1478,6 +1596,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--user-data", default=None)
     parser.add_argument("--skip-download", action="store_true", help="Do not trigger a synthetic browser download.")
     parser.add_argument("--skip-restart", action="store_true", help="Do not restart the backend through the shell API.")
+    parser.add_argument(
+        "--download-tags",
+        action="store_true",
+        help="Packaged mode: let the app download the tag archive instead of seeding the temp user-data from data/tags.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1494,6 +1617,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_download=args.skip_download,
         skip_restart=args.skip_restart,
         dry_run=args.dry_run,
+        download_tags=args.download_tags,
     )
     json.dump(payload, sys.stdout, ensure_ascii=True, indent=2)
     sys.stdout.write("\n")

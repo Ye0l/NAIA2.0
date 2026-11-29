@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from functools import wraps
 import re
 import threading
 import time
@@ -10,9 +12,8 @@ from typing import Any
 
 import numpy as np
 
+from core.search_pool_writer import search_pool_writer
 from core.web_session_context import WebSessionContext
-from concurrent.futures import ThreadPoolExecutor
-
 from core.byte_budget_cache import ByteBudgetCache
 from core.cpu_budget import available_cpus, pool_workers
 from core.parquet_chunk_loader import release_arrow_pool
@@ -54,15 +55,22 @@ _POOL_LOADING_THRESHOLD = 200_000
 # to one batch of (per-column str + cat + lower) instead of holding the whole
 # pool's columns materialized at once, and yields a progress heartbeat per batch.
 _TAGS_TEXT_BATCH = 100_000
-# Tag matching is split across cores only when there is enough work to pay for
-# the split; below this many rows one kernel call is already the cheaper answer.
-_TAG_MATCH_MIN_ROWS_PER_WORKER = 100_000
-# Ceiling on match threads. The kernels are CPU-bound with no per-thread buffer,
-# so this only guards against pathological core counts, not memory.
-_TAG_MATCH_MAX_WORKERS = 32
 # Archive scan workers. Each holds one streamed row batch, so this caps the
 # transient far more than it caps parallelism.
 _ARCHIVE_SCAN_MAX_WORKERS = 16
+
+# Tag Filter 색인 빌드·칩 매칭 스레드 수. pyarrow 가 GIL 을 풀어 배치 병렬이 실제로 먹힌다.
+# 기계 전체가 아니라 컨테이너에 주어진 코어(cgroup 할당 · cpuset)를 기준으로 센다.
+_TAG_FILTER_WORKERS = max(1, min(8, available_cpus() // 2))
+_TAG_FILTER_POOL: ThreadPoolExecutor | None = None
+_TAG_FILTER_POOL_GUARD = threading.Lock()
+
+# 파이썬 re 의 `\s`(str) 와 같은 문자 집합을 RE2 로 쓴 것 = str.isspace() 가 참인 문자 전부.
+# RE2 의 `\s` 는 [\t\n\f\r ] 뿐이라 NBSP(\xa0)·전각 공백(　) 등을 못 먹는다.
+_RE2_PY_WS = (
+    r"[\t\n\x{0b}\f\r\x{1c}-\x{1f} \x{85}\x{a0}\x{1680}\x{2000}-\x{200a}"
+    r"\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]"
+)
 
 
 def search_pool_state_guard(context: WebSessionContext):
@@ -72,6 +80,47 @@ def search_pool_state_guard(context: WebSessionContext):
         return getter()
     lock = getattr(context, "_search_pool_state_lock", None)
     return lock if lock is not None else nullcontext()
+
+
+def is_pool_busy(context) -> bool:
+    return bool(getattr(context, "_event_compress_pool_busy", 0))
+
+
+@contextmanager
+def pool_busy(context):
+    """Give archive scans/pool writers priority; nested operations defer once."""
+    with search_pool_state_guard(context):
+        context._event_compress_pool_busy = getattr(context, "_event_compress_pool_busy", 0) + 1
+        if context._event_compress_pool_busy == 1:
+            _notify_pool_busy(context)
+    try:
+        yield
+    finally:
+        with search_pool_state_guard(context):
+            context._event_compress_pool_busy -= 1
+            if not context._event_compress_pool_busy:
+                _notify_pool_busy(context)
+
+
+def _notify_pool_busy(context) -> None:
+    # Called under the pool guard. A failing event-compress notification must never fail the
+    # search/pool operation nor leak the busy count (Codex review 2026-10-24) - log and go on.
+    service = getattr(context, "_event_compress", None)
+    if service is None:
+        return
+    try:
+        service.pool_busy_changed()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[event_compress] pool_busy_changed failed: {type(exc).__name__}: {exc}"
+              .encode("ascii", "replace").decode("ascii"))
+
+
+def _pool_operation(function):
+    @wraps(function)
+    def wrapped(context, *args, **kwargs):
+        with pool_busy(context):
+            return function(context, *args, **kwargs)
+    return wrapped
 
 
 def current_search_pool_generation(context: WebSessionContext) -> int:
@@ -87,6 +136,8 @@ def mark_search_pool_replaced(context: WebSessionContext) -> int:
         return int(marker() or 0)
     value = current_search_pool_generation(context) + 1
     setattr(context, "_search_pool_generation", value)
+    from core.event_compress import request_event_compress
+    request_event_compress(context)
     return value
 
 
@@ -164,6 +215,9 @@ def normalize_custom_parquet_frame(frame):
 
 
 def _reset_active_tag_filter_assignment(context: WebSessionContext) -> None:
+    from core.tag_filter_remaining import clear_committed
+
+    clear_committed(context)
     context.active_tag_filter_ids = None
     # 스냅샷도 함께 버린다 - 남겨 두면 해제한 조건이 되살아난다.
     context.active_tag_filter_snapshot = None
@@ -185,8 +239,95 @@ def reset_active_tag_filter_assignment(context: WebSessionContext) -> None:
     _reset_active_tag_filter_assignment(context)
 
 
-def install_custom_parquet_frame(context: WebSessionContext, frame) -> None:
+def merge_base_frame(context: WebSessionContext):
+    """합치기의 기준 = 현재 데이터셋 전체(snapshot).
+
+    ⚠️ `search_results.get_dataframe()` 은 **남은 풀**이다 - 등급·태그필터가 걸려 있고 Random 이
+    뽑아 쓴 행도 빠져 있다. 거기에 합치면 필터 중 합치기가 행을 조용히 잃고(1.3M 풀 + 5만 행 합치기
+    → 67만 행), 뽑아 쓴 행이 데이터셋에서 영영 사라진다.
+    ⚠️ master_base 도 아니다 - 심층검색으로 좁힌 셋(snapshot ⊂ master_base)이 합치기에서 풀린다.
+    snapshot 은 Tag Filter 가 훑는 풀·last-search 가 쓰는 풀과 같은 것이다."""
+    snapshot = getattr(context, "search_results_snapshot", None)
+    if snapshot is not None and not getattr(snapshot, "empty", True):
+        return snapshot
+    return search_base_frame(context)
+
+
+def pool_provenance(context: WebSessionContext) -> Any:
+    """지금 풀(snapshot)이 어떻게 만들어졌나 - 저장할 때 명함 recipe 의 뿌리가 된다."""
+    return getattr(context, "search_pool_provenance", None)
+
+
+def _set_pool_provenance(context: WebSessionContext, recipe: Any, *, base: bool = False) -> None:
+    """풀을 바꾸는 모든 자리에서 부른다. base=True 면 복원 기준(master_base)의 출처도 같이.
+
+    ⚠️ 풀을 바꾸는 자리(mark_search_pool_replaced 호출처)마다 빠짐없이 걸어야 한다 - 하나라도
+    빠지면 명함이 거짓말을 한다(tests/test_custom_parquet_provenance.py 가 진입점을 전수한다)."""
+    context.search_pool_provenance = recipe
+    if base:
+        context.search_pool_base_provenance = recipe
+
+
+def join_exclude_terms(exclude: Any, permanent: Any) -> str:
+    """제외어 + 영구 제외 = 실제로 거는 제외어. 둘 다 같은 문법(쉼표 목록)이라 쉼표로 잇는다."""
+    parts = [str(part or "").strip().strip(",").strip() for part in (exclude, permanent)]
+    return ", ".join(part for part in parts if part)
+
+
+def _search_recipe(
+    context: WebSessionContext, query: str, exclude: str, ratings, bucket_range, permanent: str = "",
+) -> dict[str, Any]:
+    recipe: dict[str, Any] = {
+        "source": "search",
+        "query": str(query or ""),
+        "exclude": str(exclude or ""),
+        "ratings": sorted(ratings or []),
+    }
+    if str(permanent or "").strip():
+        # 명함에 따로 적는다 - 파일에 무엇이 빠졌는지 보여야 한다(제외어 칸과 섞지 않는다).
+        recipe["exclude_permanent"] = str(permanent).strip()
+    if bucket_range is not None:
+        s, e = bucket_range
+        recipe["bucket"] = [int(s), int(e)]
+        try:
+            from core.tag_bucket_dates import load_bucket_dates
+
+            buckets = load_bucket_dates(context).get("buckets") or []
+            if 0 <= s < len(buckets) and 0 <= e < len(buckets):
+                recipe["period"] = f"{buckets[s].get('start_ym')}~{buckets[e].get('end_ym')}"
+        except Exception:
+            pass
+    return recipe
+
+
+def _record_search_history(context: WebSessionContext, recipe: dict[str, Any], rows: int) -> None:
+    """[검색 기록] 에 남긴다(core/search_history.py). 기록 실패가 검색을 죽이면 안 된다."""
+    try:
+        from core.search_history import record_search
+
+        record_search(
+            context,
+            query=recipe.get("query", ""),
+            exclude=recipe.get("exclude", ""),
+            ratings=recipe.get("ratings"),
+            rows=int(rows),
+            bucket=recipe.get("bucket"),
+            period=recipe.get("period"),
+        )
+    except Exception as exc:
+        print(f"Headless Remote: search history record failed - {exc}", flush=True)
+
+
+def _last_search_meta(context: WebSessionContext, frame) -> dict[str, Any]:
+    from core.custom_parquet_library import make_meta
+
+    return make_meta("last_search", pool_provenance(context), len(frame))
+
+
+@_pool_operation
+def install_custom_parquet_frame(context: WebSessionContext, frame, provenance: Any = None) -> None:
     with search_pool_state_guard(context):
+        _set_pool_provenance(context, provenance, base=True)
         context.search_results.set_dataframe(frame)
         context.search_results_snapshot = share_frame(context.search_results.get_dataframe())
         context.search_results_master_base_snapshot = share_frame(context.search_results_snapshot)
@@ -202,8 +343,17 @@ def install_custom_parquet_frame(context: WebSessionContext, frame) -> None:
             search_ratings=["g", "s", "q", "e"],
             tag_filter_active=False,
         )
-    # 작업 데이터셋이 바뀌었으니 마지막-검색 영속도 갱신 (Part 3 — 재시작/가져오기 복원용).
-    context.persist_last_search()
+        # 작업 데이터셋이 바뀌었으니 마지막-검색 영속도 갱신 (Part 3 — 재시작/가져오기 복원용).
+        # 응답을 막지 않게 백그라운드로, 한 번만 쓴다(core/search_pool_writer.py).
+        # 프레임은 **락 안에서** 캡처한 snapshot 참조 - 백그라운드에서 get_dataframe() 을 부르면
+        # Random pop 과 경쟁한다. 설치 직후엔 남은 풀(runner 대상) == snapshot 이므로(등급 전부 ON,
+        # 태그필터 해제, pop 없음) runner 는 last-search 파일을 복사한다.
+        pool_frame = context.search_results_snapshot
+        runner_path = None if _should_skip_auto_runner_save(context) else context.runner_parquet_path()
+        last_path = context.last_search_parquet_path()
+    from core.temporary_search import is_temporary_search
+    if not is_temporary_search(context) and pool_frame is not None and not getattr(pool_frame, "empty", True):
+        search_pool_writer(context).submit(last_path, pool_frame, runner_path, meta=_last_search_meta(context, pool_frame))
 
 
 def filter_source_frame(
@@ -259,6 +409,7 @@ def filter_source_frame(
     return spill_frame(filtered) if needs_spill(filtered) else filtered.copy()
 
 
+@_pool_operation
 def tag_archive_parquet_sources(context: WebSessionContext) -> list[tuple[Path, str]]:
     sources = getattr(context, "tag_archive_parquet_sources", None)
     if callable(sources):
@@ -406,6 +557,7 @@ def search_tag_archive_frame(
         release_arrow_pool()
 
 
+@_pool_operation
 def apply_search_runtime_filters(context: WebSessionContext) -> dict[str, Any]:
     source = getattr(context, "search_results_snapshot", None)
     if source is None or getattr(source, "empty", True):
@@ -463,6 +615,9 @@ def apply_search_runtime_filters(context: WebSessionContext) -> dict[str, Any]:
         context.search_results.set_dataframe(pd.DataFrame())
     else:
         context.search_results.set_dataframe(filtered)
+    from core.event_compress import request_event_compress
+
+    request_event_compress(context)
     return search_state_with_runner_save(context)
 
 
@@ -473,12 +628,15 @@ def save_runner_parquet(context: WebSessionContext) -> Path | None:
     if frame is None or getattr(frame, "empty", True):
         return None
     path = context.runner_parquet_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(path, index=False)
+    # 백그라운드 writer 와 같은 파일 락 + 대기 중인 runner 복사 취소(더 오래된 풀이 덮지 않게).
+    search_pool_writer(context).write_now(path, frame, kind="runner")
     return path
 
 
 def _should_skip_auto_runner_save(context: WebSessionContext) -> bool:
+    from core.temporary_search import is_temporary_search
+    if is_temporary_search(context):
+        return True
     state = context.normalize_search_filter_state(getattr(context, "search_filter_state", None))
     if state.get("query") or state.get("exclude") or state.get("tag_filter_active"):
         return True
@@ -498,6 +656,7 @@ def search_state_with_runner_save(context: WebSessionContext) -> dict[str, Any]:
     return state
 
 
+@_pool_operation
 def clear_active_tag_filter(context: WebSessionContext, reset_draft: bool = True) -> dict[str, Any]:
     with search_pool_state_guard(context):
         _reset_active_tag_filter_assignment(context)
@@ -507,6 +666,9 @@ def clear_active_tag_filter(context: WebSessionContext, reset_draft: bool = True
             context.save_search_filter_state(
                 tag_filter=[],
                 tag_filter_exclude=[],
+                tag_filter_branches=[],
+                tag_filter_pinned=[],
+                tag_filter_applied_branches=[],
                 tag_filter_active=False,
             )
         else:
@@ -548,40 +710,113 @@ def _reconstruct_active_tag_filter_impl(context: WebSessionContext) -> bool:
         return False
     include = [str(tag) for tag in (state.get("tag_filter") or []) if str(tag).strip()]
     exclude = [str(tag) for tag in (state.get("tag_filter_exclude") or []) if str(tag).strip()]
-    if not include and not exclude:
+    applied_branches = normalize_tag_filter_branches(state.get("tag_filter_applied_branches"))
+    if not include and not exclude and not applied_branches:
         return False
     snapshot = getattr(context, "search_results_snapshot", None)
     if snapshot is None or getattr(snapshot, "empty", True):
         return False
     tags = [*include, *[f"-{tag}" for tag in exclude]]
-    result = tag_filter_search(context, tags)
-    ids = result.get("_ids", set())
-    source_snapshot = result.get("_source_snapshot")
-    source_generation = int(result.get("_pool_generation") or 0)
-    # 쓰기 순서 주의(Codex F2): 각 속성 대입은 GIL 하에서 원자적이고, 소비자 우선순위가 active_tag_filter
-    # (dict)이므로 dict 를 마지막에 둔다 → dict 가 보이면 ids 도 이미 set. 반대(ids set·dict None)로
-    # 찢긴 읽기는 _active_tag_filter_state 가 ids 로 임시 상태를 복원해 graceful. 동시 호출(get_search_state
-    # + random 레이스)은 guard 를 둘 다 통과해 tag_filter_search 가 중복 실행될 수 있으나 결과가 동일
-    # (idempotent)이라 무해 — 시작 시점 한정 드문 경우라 락은 두지 않는다.
+    # Random calls reconstruct even when already assigned. Only a real rebuild
+    # may pause analysis; otherwise Auto Gen would cancel it on every draw.
+    with pool_busy(context):
+        source_revision = current_tag_filter_revision(context)
+        result = tag_filter_search(context, tags, applied_branches or None)
+        ids = result.get("_ids", set())
+        source_snapshot = result.get("_source_snapshot")
+        source_generation = int(result.get("_pool_generation") or 0)
+        # 이어 하기(사용자 2026-10-18): 지난번에 남겨 둔 행 색인이 같은 원본 · 같은 조건이면 그만큼만 남긴다
+        # Refill uses the full condition result, or the paired committed subset. Read files outside the pool lock.
+        from core.tag_filter_remaining import apply_remaining, restore_committed, selected_rating_counts
+
+        ids, committed, resume_allowed = restore_committed(context, result, set(ids))
+        result["_skip_remaining"] = not resume_allowed
+        result["_event_compress_commit"] = committed
+        if committed is not None:
+            result["count"] = len(ids)
+            result["rating_counts"] = selected_rating_counts(result, ids)
+        live_ids, resumed_ratings = apply_remaining(context, result, set(ids))
+        # 쓰기 순서 주의(Codex F2): 각 속성 대입은 GIL 하에서 원자적이고, 소비자 우선순위가 active_tag_filter
+        # (dict)이므로 dict 를 마지막에 둔다 → dict 가 보이면 ids 도 이미 set. 반대(ids set·dict None)로
+        # 찢긴 읽기는 _active_tag_filter_state 가 ids 로 임시 상태를 복원해 graceful. 동시 호출(get_search_state
+        # + random 레이스)은 guard 를 둘 다 통과해 tag_filter_search 가 중복 실행될 수 있으나 결과가 동일
+        # (idempotent)이라 무해 — 시작 시점 한정 드문 경우라 락은 두지 않는다.
+        with search_pool_state_guard(context):
+            if (
+                source_snapshot is not getattr(context, "search_results_snapshot", None)
+                or source_generation != current_search_pool_generation(context)
+                or source_revision != current_tag_filter_revision(context)
+                or getattr(context, "active_tag_filter_ids", None) is not None
+                or isinstance(getattr(context, "active_tag_filter", None), dict)
+            ):
+                return False
+            context.active_tag_filter_ids = set(live_ids)
+            context.active_tag_filter = {
+                "tags": [str(tag) for tag in result.get("tags", [])],
+                "branches": [list(b) for b in (result.get("branches") or [])],
+                "ids": set(live_ids),
+                # 이어 갔는지는 id 수로 본다 - rating 열이 없는 풀은 등급 수가 None 이라도 이어 갔다(Codex).
+                "count": len(live_ids) if len(live_ids) != len(ids) else int(result.get("count") or 0),
+                "request_id": "",
+                "rating_counts": dict(resumed_ratings if resumed_ratings is not None else (result.get("rating_counts") or {})),
+            }
+            # 적용 순간의 불변 집합 - commit 과 같은 모양(저장이 뽑아 쓴 행을 포함하고, 소진 뒤 같은 조건으로 되채운다).
+            context.active_tag_filter_snapshot = {
+                "ids": set(ids),
+                "tags": [str(tag) for tag in result.get("tags", [])],
+                "branches": [list(b) for b in (result.get("branches") or [])],
+                "count": int(result.get("count") or 0),
+                "rating_counts": dict(result.get("rating_counts") or {}),
+                "request_id": "",
+            }
+            if committed is not None:
+                context.active_tag_filter_snapshot["_event_compress_commit"] = committed
+            mark_tag_filter_changed(context)
+            apply_search_runtime_filters(context)
+        return True
+
+
+def settled_tag_filter_rating_counts(context: WebSessionContext) -> dict[str, int] | None:
+    """저장된 '활성' Tag Filter 가 지금 풀에 이미 걸려 있으면 그 등급별 수(빈 dict 일 수 있다), 아니면 None.
+
+    get_search_state 답이 이것으로 tag_filter_settled 를 단다 - 화면은 시작할 때 저장된 칩으로 검색 -> assign 을
+    한 번 더 돌리는데(searchPanel 의 시작 재적용), 그 assign 은 필터를 **처음부터** 다시 걸어 남은 행을 전체로
+    되돌린다. 재조립이 이어 간 남은 행(core/tag_filter_remaining)이 몇 초 뒤 원본 행 수로 돌아가던 원인이다
+    (사용자 제보 2026-10-18: 6,303 -> 5초 뒤 6,320). 새로고침도 같은 길로 쓴 행을 되살렸다.
+    백엔드가 이미 걸었으면 그 재적용은 할 일이 없다 - 다시 채우는 것은 사용자가 거는 적용(커밋 · 재적용)만 한다."""
     with search_pool_state_guard(context):
-        if (
-            source_snapshot is not getattr(context, "search_results_snapshot", None)
-            or source_generation != current_search_pool_generation(context)
-        ):
-            return False
-        context.active_tag_filter_ids = set(ids)
-        context.active_tag_filter = {
-            "tags": [str(tag) for tag in result.get("tags", [])],
-            "ids": set(ids),
-            "count": int(result.get("count") or 0),
-            "request_id": "",
-            "rating_counts": dict(result.get("rating_counts") or {}),
-        }
-        mark_tag_filter_changed(context)
-        apply_search_runtime_filters(context)
-    return True
+        tag_filter = getattr(context, "active_tag_filter", None)
+        if not isinstance(tag_filter, dict):
+            return None
+        state = context.normalize_search_filter_state(getattr(context, "search_filter_state", None))
+        if not state.get("tag_filter_active"):
+            return None
+        # 화면의 시작 재적용이 걸 조건(저장된 적용 분기, 없으면 칩 - quickFilter.applyPreferences)과 지금 걸린 조건이
+        # 같을 때만이다. 칩을 고친 직후(적용은 280ms 뒤) 새로고침하면 저장값은 새 칩 · 메모리는 옛 조건이라, 그때는
+        # 화면이 다시 걸어야 한다(Codex). 조건을 만드는 길은 재조립과 같다(normalize_filter_tags · 분기 정규화).
+        include = [str(tag) for tag in (state.get("tag_filter") or []) if str(tag).strip()]
+        exclude = [str(tag) for tag in (state.get("tag_filter_exclude") or []) if str(tag).strip()]
+        persisted = _tag_filter_condition_key(
+            WebSessionContext.normalize_filter_tags([*include, *[f"-{tag}" for tag in exclude]]),
+            normalize_tag_filter_branches(state.get("tag_filter_applied_branches")),
+        )
+        if persisted != _tag_filter_condition_key(tag_filter.get("tags"), tag_filter.get("branches")):
+            return None
+        return {str(k): int(v or 0) for k, v in dict(tag_filter.get("rating_counts") or {}).items()}
 
 
+def _tag_filter_condition_key(tags: Any, branches: Any) -> tuple:
+    """걸리는 조건의 비교 열쇠 - 분기가 있으면 분기들(칩은 초안이라 안 본다), 없으면 칩 한 벌. 순서는 무관하다.
+    검색처럼 대소문자를 안 가리고 `_` 를 공백으로 보며 같은 태그는 한 번만 센다 - 저장은 `Solo`·`solo` 를 하나로
+    합치는데 걸린 쪽은 둘 다 남아, 같은 조건이 다르다고 나와 시작 재적용이 쓴 행을 되살렸다(Codex 재리뷰)."""
+    def canon(tag: Any) -> str:
+        return " ".join(str(tag).replace("_", " ").split()).lower()
+
+    groups = [list(b) for b in (branches or []) if b] or [list(tags or [])]
+    return tuple(sorted({tuple(sorted({canon(t) for t in group} - {""})) for group in groups}))
+
+
+@_pool_operation
 def run_search_command(
     context: WebSessionContext,
     command: dict[str, Any],
@@ -594,6 +829,14 @@ def run_search_command(
     } or set("gsqe")
     query = str(command.get("query") or "")
     exclude = str(command.get("exclude") or "")
+    # 영구 제외(사용자 지정 2026-09-24): 창이 보내면 그 값을 저장하고, 안 보내면(다른 진입점·옛 화면)
+    # 저장된 값을 쓴다 - '영구' 라서 어느 길로 검색해도 빠져야 한다.
+    if "exclude_permanent" in command:
+        permanent = str(command.get("exclude_permanent") or "")
+    else:
+        permanent = str(context.normalize_search_filter_state(
+            getattr(context, "search_filter_state", None)).get("exclude_permanent") or "")
+    effective_exclude = join_exclude_terms(exclude, permanent)
     bucket_start = command.get("bucket_start")
     bucket_end = command.get("bucket_end")
     context.search_query_ratings = ratings
@@ -605,7 +848,7 @@ def run_search_command(
     # result set is not filtered a second time.
     # None values are ignored by the saver -> they keep the persisted range.
     context.save_search_filter_state(
-        query=query, exclude=exclude,
+        query=query, exclude=exclude, exclude_permanent=permanent,
         search_ratings=ratings,
         bucket_start=bucket_start, bucket_end=bucket_end,
     )
@@ -622,14 +865,16 @@ def run_search_command(
     archive_sources = tag_archive_parquet_sources(context)
     if archive_sources:
         # Date-cutoff slider: scan only buckets [start..end] (fewer files = faster).
+        bucket_range = None
         if bucket_start is not None or bucket_end is not None:
             from core.tag_bucket_dates import clamp_bucket_range
             s, e = clamp_bucket_range(bucket_start, bucket_end, len(archive_sources))
             archive_sources = archive_sources[s:e + 1]
+            bucket_range = (s, e)
         searched = search_tag_archive_frame(
             archive_sources,
             query=query,
-            exclude=exclude,
+            exclude=effective_exclude,
             ratings=ratings,
             progress_callback=progress_callback,
         )
@@ -640,38 +885,49 @@ def run_search_command(
             context.search_results_master_base_snapshot = share_frame(searched)
             context.search_results_scope = TAG_ARCHIVE_SCOPE
             mark_search_pool_replaced(context)
+            recipe = _search_recipe(context, query, exclude, ratings, bucket_range, permanent)
+            _set_pool_provenance(context, recipe, base=True)
             _reset_active_tag_filter_assignment(context)
             context.save_search_filter_state(tag_filter_active=False)
             context.remote_active_ratings = set("gsqe")
+        _record_search_history(context, recipe, len(searched))
         context.persist_last_search()  # Part 3: 재시작/가져오기 후 복원용
         return apply_search_runtime_filters(context)
 
     base = search_base_frame(context)
     if base is None:
         return context.search_state_payload()
-    searched = _dedup_by_id(filter_source_frame(base, query=query, exclude=exclude, ratings=ratings))
+    searched = _dedup_by_id(filter_source_frame(base, query=query, exclude=effective_exclude, ratings=ratings))
     with search_pool_state_guard(context):
         context.search_results_snapshot = share_frame(searched) if searched is not None else None
         mark_search_pool_replaced(context)
+        # 아카이브가 없을 때: 불러온 셋 안에서 검색한 것 - 부모(복원 기준)를 품는다.
+        recipe = _search_recipe(context, query, exclude, ratings, None, permanent)
+        recipe["parent"] = getattr(context, "search_pool_base_provenance", None)
+        _set_pool_provenance(context, recipe)
         _reset_active_tag_filter_assignment(context)
         context.save_search_filter_state(tag_filter_active=False)
         context.remote_active_ratings = set("gsqe")
+    _record_search_history(context, recipe, len(searched) if searched is not None else 0)
     context.persist_last_search()  # Part 3: 재시작/가져오기 후 복원용
     return apply_search_runtime_filters(context)
 
 
+@_pool_operation
 def restore_search_snapshot(context: WebSessionContext) -> dict[str, Any]:
     base = search_base_frame(context)
     if base is not None:
         with search_pool_state_guard(context):
             context.search_results_snapshot = share_frame(base)
             mark_search_pool_replaced(context)
+            _set_pool_provenance(context, getattr(context, "search_pool_base_provenance", None))
             _reset_active_tag_filter_assignment(context)
             context.save_search_filter_state(tag_filter_active=False)
             context.search_results.set_dataframe(share_frame(base))
     return search_state_with_runner_save(context)
 
 
+@_pool_operation
 def commit_pending_tag_filter_assignment(
     context: WebSessionContext,
     pending: dict[str, Any],
@@ -707,13 +963,18 @@ def commit_pending_tag_filter_assignment(
                 context.pending_tag_filter = None
             return {"ok": False, "reason": "pool_changed"}
 
+        from core.tag_filter_remaining import clear_committed
+
+        clear_committed(context)
         context.active_tag_filter_ids = set(pending.get("ids") or set())
         context.active_tag_filter_frame = pending.get("frame")
         context.active_tag_filter_frame_for = context.active_tag_filter_ids
         context.active_tag_filter_frame_snapshot = pending.get("source_snapshot")
         tags = [str(tag) for tag in pending.get("tags", [])]
+        branches = [list(b) for b in (pending.get("branches") or [])]
         context.active_tag_filter = {
             "tags": tags,
+            "branches": branches,
             "ids": set(context.active_tag_filter_ids),
             "count": int(pending.get("count") or 0),
             "request_id": request_id,
@@ -727,6 +988,7 @@ def commit_pending_tag_filter_assignment(
         context.active_tag_filter_snapshot = {
             "ids": set(context.active_tag_filter_ids),
             "tags": list(tags),
+            "branches": [list(b) for b in branches],
             "count": int(pending.get("count") or 0),
             "rating_counts": dict(pending.get("rating_counts") or {}),
             "request_id": request_id,
@@ -735,6 +997,7 @@ def commit_pending_tag_filter_assignment(
         context.save_search_filter_state(
             tag_filter=[tag for tag in tags if not tag.startswith("-")],
             tag_filter_exclude=[tag.lstrip("-") for tag in tags if tag.startswith("-")],
+            tag_filter_applied_branches=branches,
             tag_filter_active=True,
         )
         if client_key and isinstance(pending_by_client, dict):
@@ -750,8 +1013,6 @@ def commit_pending_tag_filter_assignment(
             "rating_counts": dict(pending.get("rating_counts") or {}),
         }
 
-
-_TAGS_TEXT_DISK_CHUNK = 262_144
 
 
 class MatchedRows:
@@ -812,123 +1073,94 @@ def _tag_filter_cache(context: WebSessionContext, snapshot) -> dict:
 # methods directly (tag_filter_search gating + build/match heartbeats).
 
 
-def _arrow_column(series):
-    """Underlying Arrow array of an Arrow-backed Series, else ``None``."""
-    return getattr(getattr(series, "array", None), "_pa_array", None)
+def _tag_filter_executor() -> ThreadPoolExecutor:
+    """Tag Filter 색인 빌드·칩 매칭용 공유 스레드 풀(프로세스 하나).
+
+    pyarrow compute 는 GIL 을 풀기 때문에 행 배치를 스레드로 나누면 실제로 병렬이 된다.
+    실측(1.3M 행, 16코어, 8스레드): 빌드 4.77s→1.34s, 칩 12개 매칭 12.67s→1.01s, 결과 동일."""
+    global _TAG_FILTER_POOL
+    if _TAG_FILTER_POOL is None:
+        with _TAG_FILTER_POOL_GUARD:
+            if _TAG_FILTER_POOL is None:
+                _TAG_FILTER_POOL = ThreadPoolExecutor(
+                    max_workers=_TAG_FILTER_WORKERS, thread_name_prefix="naia-tagfilter"
+                )
+    return _TAG_FILTER_POOL
 
 
-def _tags_text_arrow(frame, tag_columns: list[str], *, start: int = 0, stop: int | None = None):
-    """Row-wise lowercased ``a,b,c`` tag text as one Arrow array, or ``None``.
-
-    Joining and lowercasing in Arrow is ~8x the pandas ``astype(str).str.cat``
-    pass on its own (3.04s -> 0.37s per million rows measured), and it leaves the
-    result in a shared UTF-8 buffer that the match kernels below can slice for
-    free. ``None`` when any tag column is not Arrow-backed, which sends the
-    caller back to the pandas path.
-    """
-    columns = []
-    for name in tag_columns:
-        values = _arrow_column(frame[name])
-        if values is None:
-            return None
-        if start or stop is not None:
-            end = len(values) if stop is None else min(stop, len(values))
-            values = values.slice(start, max(0, end - start))
-        columns.append(values)
+def _tag_filter_memory_pool():
+    """Tag Filter 연산 전용 = 시스템 메모리 풀(해제 즉시 OS 반환). 이유는 _build_tags_text 참조."""
     import pyarrow as pa
-    import pyarrow.compute as pc
 
-    target = pa.large_string()
-    filled = [
-        pc.fill_null(values if values.type == target else values.cast(target), "")
-        for values in columns
-    ]
-    if len(filled) == 1:
-        joined = filled[0]
-    else:
-        joined = pc.binary_join_element_wise(*filled, pa.scalar(",", type=target))
-    return pc.utf8_lower(joined)
+    return pa.system_memory_pool()
 
 
 def _build_tags_text(frame, tag_columns: list[str], heartbeat=None):
-    """Build the per-row lowercased tag-text index.
+    """행별 소문자 태그 텍스트 색인 - pyarrow ChunkedArray(large_string), 배치(10만 행)당 청크 1개.
 
-    Arrow-backed pools (everything the search path produces since the archive
-    scan started keeping UTF-8 buffers) join and lowercase in one C pass; object
-    columns keep the old row-batched ``astype(str).str.cat().str.lower()``. Both
-    return a Series whose row order and index labels match ``frame``, so the
-    positional masks built from it stay aligned. ``heartbeat(loaded, total)`` is
-    called per batch on the pandas path and once at the end on the Arrow path,
-    which is fast enough not to need re-arming partway.
-    """
-    import pandas as pd
+    배치를 스레드 풀에서 나눠 만든다. 청크 순서 = 행 순서라 positional 마스크가 ``frame`` 과
+    정렬된다. 내용은 예전 ``str.cat(sep=',').str.lower()`` 와 **같다**(1.3M 실데이터 전 행 동일).
+    ⚠️ pandas 3 의 문자열 열은 이미 arrow 라 예전 경로도 utf8_lower 였다 - 소문자화 의미 불변.
+    ``heartbeat(loaded_rows, total_rows)`` 는 호출 스레드에서 배치가 끝날 때마다 부른다."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
 
     n = len(frame)
     if n == 0:
-        base = frame[tag_columns[0]].fillna("").astype(str)
-        return base.str.lower()
+        return pa.chunked_array([], type=pa.large_string())
+    # 열 Series 는 호출 스레드에서 꺼낸다 - 작업 스레드는 읽기 전용 iloc 슬라이스만 한다.
+    columns = [frame[c] for c in tag_columns]
+    sep = pa.scalar(",", pa.large_string())
+    empty = pa.scalar("", pa.large_string())
+    # ⚠️ 시스템 메모리 풀로 한정한다. 기본 풀(mimalloc)은 병렬 배치의 중간 배열을 해제해도 OS 에
+    #    돌려주지 않아 RSS 가 텍스트 크기의 약 3배(+1.86GB / 1.3M 행)로 남았다. 이 연산에만
+    #    시스템 풀을 쓰면 +0.89GB, 속도는 같다(실측). 프로세스 전역 풀은 건드리지 않는다.
+    mp = _tag_filter_memory_pool()
 
-    joined = None
-    if wants_disk(n) and all(_arrow_column(frame[c]) is not None for c in tag_columns):
-        # 대형 풀: 인덱스를 행 청크로 만들어 곧장 디스크(mmap)에 쓴다. 인덱스는
-        # 태그 텍스트 전체의 소문자 사본이라 RAM 에 두면 풀 하나를 더 쥐는 셈이고,
-        # 만드는 동안엔 그 두 배가 잡힌다(200만 행 실측 +0.9GiB 상주, +2GiB 순간).
-        try:
-            joined = spill_chunked_array(
-                (
-                    _tags_text_arrow(frame, tag_columns, start=lo, stop=lo + _TAGS_TEXT_DISK_CHUNK)
-                    for lo in range(0, n, _TAGS_TEXT_DISK_CHUNK)
-                ),
-                tag="tags-text",
-            )
-        except Exception:
-            joined = None
-        if joined is not None and len(joined) != n:
-            joined = None
-    if joined is None:
-        try:
-            joined = _tags_text_arrow(frame, tag_columns)
-        except Exception:
-            joined = None
-    if joined is not None:
-        series = pd.Series(
-            pd.array(joined, dtype=pd.StringDtype(storage="pyarrow", na_value=np.nan)),
-            index=frame.index,
-            copy=False,
-        )
-        if heartbeat is not None:
-            try:
-                heartbeat(n, n)
-            except Exception:
-                pass
-        return series
-
-    chunks = []
-    for start in range(0, n, _TAGS_TEXT_BATCH):
+    def build(start: int):
         sl = slice(start, start + _TAGS_TEXT_BATCH)
-        sub = [frame[c].iloc[sl].fillna("").astype(str) for c in tag_columns]
-        txt = sub[0] if len(sub) == 1 else sub[0].str.cat(sub[1:], sep=",")
-        chunks.append(txt.str.lower())
-        if heartbeat is not None:
-            try:
-                heartbeat(min(start + _TAGS_TEXT_BATCH, n), n)
-            except Exception:
-                pass
-    return chunks[0] if len(chunks) == 1 else pd.concat(chunks)
+        arrs = [
+            pa.array(col.iloc[sl].fillna("").astype(str), type=pa.large_string(), memory_pool=mp)
+            for col in columns
+        ]
+        joined = arrs[0] if len(arrs) == 1 else pc.binary_join_element_wise(*arrs, sep, memory_pool=mp)
+        return pc.utf8_lower(pc.coalesce(joined, empty, memory_pool=mp), memory_pool=mp)
+
+    starts = list(range(0, n, _TAGS_TEXT_BATCH))
+    # 한 번에 띄우는 배치는 스레드 수의 두 배까지만 - executor.map 은 전부를 한꺼번에 계산해 두므로
+    # 그대로 쓰면 디스크로 흘려보내는 동안에도 색인 전체가 RAM 에 쌓인다.
+    window = max(1, _TAG_FILTER_WORKERS * 2)
+
+    def produce():
+        executor = _tag_filter_executor()
+        for lo in range(0, len(starts), window):
+            part = starts[lo:lo + window]
+            for start, chunk in zip(part, executor.map(build, part)):  # map = 순서 보존
+                yield chunk
+                if heartbeat is not None:
+                    try:
+                        heartbeat(min(start + _TAGS_TEXT_BATCH, n), n)
+                    except Exception:
+                        pass
+
+    if wants_disk(n):
+        # 대형 풀: 색인을 배치째 곧장 디스크(mmap)에 쓴다. 색인은 태그 텍스트 전체의 소문자 사본이라
+        # RAM 에 두면 풀 하나를 더 쥐는 셈이다(200만 행 실측 +0.9GiB 상주). 실패하면 메모리 색인으로.
+        spilled = spill_chunked_array(produce(), tag="tags-text")
+        if spilled is not None and len(spilled) == n:
+            return spilled
+    return pa.chunked_array(list(produce()), type=pa.large_string())
 
 
-def _lower_like_index(tags_text, value: str) -> str:
+def _lower_like_index(value: str) -> str:
     """Lowercase a chip the way the index it will be matched against was.
 
     ``pc.utf8_lower`` maps codepoint by codepoint while Python's ``str.lower``
     applies contextual rules, so the two disagree on a handful of characters —
     ``ΣΟΦΟΣ`` lowers to ``σοφοσ`` in Arrow and ``σοφος`` in Python, ``İ`` gains a
-    combining dot only in Python. Lowering the needle with one function and the
-    index with the other makes those tags silently unmatchable, so the needle
-    follows whichever built the index.
+    combining dot only in Python. The index is built with ``utf8_lower``, so the
+    needle is too; otherwise those tags are silently unmatchable.
     """
-    if _arrow_column(tags_text) is None:
-        return value.lower()
     try:
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -938,51 +1170,64 @@ def _lower_like_index(tags_text, value: str) -> str:
         return value.lower()
 
 
-def _contains_mask(tags_text, needle: str, *, regex: bool):
-    """Row-wise substring/regex match -> numpy bool mask, spread over the cores.
+def _match_tags_text(tags_text, pattern: str):
+    """RE2 정규식으로 청크별 병렬 매칭 → 행별 numpy bool 마스크.
 
-    pandas runs this on one core holding the GIL: 4.08s for an exact-match regex
-    over a million rows. The Arrow kernels release the GIL, so slicing the shared
-    buffer and matching the slices in a thread pool actually scales — the same
-    million rows come back in 0.12s across four cores. Object-dtype indexes (a
-    custom parquet that never went through the Arrow path) fall back to pandas.
-    """
-    values = _arrow_column(tags_text)
-    if values is None:
-        return tags_text.str.contains(needle, na=False, regex=regex).to_numpy()
-
-    import pyarrow as pa
+    부분일치도 ``re.escape(key)`` 리터럴 정규식으로 돈다 - 같은 리터럴이라도 RE2 경로가
+    ``match_substring`` 보다 1.6~3.5배 빠르다(실측). 태그 텍스트가 행당 평균 499바이트라
+    1.3M 행이면 칩 하나가 659MB 를 훑는다 - 병렬이 아니면 칩당 ~1초였다.
+    디스크(mmap) 색인도 청크 그대로 넘긴다 - 청크를 합치면 매핑이 피하려던 힙 사본이 생긴다."""
+    import numpy as np
     import pyarrow.compute as pc
 
-    # Chunked indexes are matched as they are: ``ChunkedArray.slice`` is zero-copy
-    # across chunk boundaries and the kernels accept chunked input. Combining the
-    # chunks first copied the whole index into one heap buffer on every chip —
-    # for a disk-backed index, the very copy the mapping exists to avoid.
-    if isinstance(values, pa.ChunkedArray) and values.num_chunks == 1:
-        values = values.chunk(0)
+    if tags_text.num_chunks == 0:
+        return np.zeros(0, dtype=bool)
 
-    match = pc.match_substring_regex if regex else pc.match_substring
+    mp = _tag_filter_memory_pool()
 
-    def _run(array):
-        return pc.fill_null(match(array, needle), False).to_numpy(zero_copy_only=False)
+    def match(chunk):
+        hits = pc.match_substring_regex(chunk, pattern, memory_pool=mp)
+        return pc.coalesce(hits, False, memory_pool=mp).to_numpy(zero_copy_only=False)
 
-    total = len(values)
-    workers = pool_workers(-(-total // _TAG_MATCH_MIN_ROWS_PER_WORKER), cap=_TAG_MATCH_MAX_WORKERS)
-    if workers <= 1:
-        return _run(values)
-
-    step = -(-total // workers)
-    slices = [values.slice(offset, min(step, total - offset)) for offset in range(0, total, step)]
-    with ThreadPoolExecutor(max_workers=len(slices), thread_name_prefix="tag-match") as executor:
-        parts = list(executor.map(_run, slices))
-    return np.concatenate(parts) if len(parts) > 1 else parts[0]
+    return np.concatenate(list(_tag_filter_executor().map(match, tags_text.chunks)))
 
 
-def tag_filter_search(context: WebSessionContext, tags: list[Any]) -> dict[str, Any]:
-    return _tag_filter_search_impl(context, tags)
+def normalize_tag_filter_branches(value: Any) -> list[list[str]]:
+    """분기 목록(분기 = 칩 토큰 목록, 칩 문법 그대로 `-제외`·`*정확`) 정규화. 빈 분기는 버린다."""
+    out: list[list[str]] = []
+    if not isinstance(value, (list, tuple)):
+        return out
+    for branch in list(value)[:TAG_FILTER_MAX_BRANCHES]:
+        tokens = branch.get("tags") if isinstance(branch, dict) else branch
+        if not isinstance(tokens, (list, tuple)):
+            continue
+        clean = [str(t).strip() for t in list(tokens)[:TAG_FILTER_MAX_BRANCH_TAGS] if str(t or "").strip()]
+        if clean:
+            out.append(clean)
+    return out
 
 
-def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any]) -> dict[str, Any]:
+# 분기 스테이징 상한(사용자 칩 조작이 만드는 목록 - 넉넉히, 폭주만 막는다).
+# ⚠️ UI 가 보낼 수 있는 것보다 **넉넉해야** 한다 - 담기 16 + 지금 검색 1 = 17 분기를 16 에서 잘라
+#    마지막 조건이 말없이 빠졌다(병합 전 리뷰 #7). 상한은 영속과 **같은 값**이어야 한다(재리뷰 F1) - 거기서 가져온다.
+from core.headless_search_state_service import TAG_FILTER_MAX_BRANCHES, TAG_FILTER_MAX_BRANCH_TAGS  # noqa: E402
+
+
+@_pool_operation
+def tag_filter_search(context: WebSessionContext, tags: list[Any], branches: Any = None, *,
+                      announce: bool = True) -> dict[str, Any]:
+    """칩 검색. ``branches`` 가 있으면 **분기 스테이징**(계획서 P3): 결과 = 분기마다
+    (포함 AND · 제외 OR 빼기)를 구한 뒤 분기끼리 **OR**. 없으면 예전 그대로 ``tags`` 한 벌.
+
+    ``announce=False`` = 미리보기(Tag Filter 커밋 모델 - 수만 세고 assign 하지 않는다). 큰 풀의
+    '필터 단계' 를 알리지 않는다 - 알리면 프론트가 단계가 끝난 뒤 search_state 를 기다리며 검색창·
+    Random 을 잠그는데, 미리보기는 assign 이 없어 그 search_state 가 오지 않는다(90·180초 안전
+    타이머까지 잠겼다 - 병합 전 리뷰 #1)."""
+    return _tag_filter_search_impl(context, tags, normalize_tag_filter_branches(branches), announce=announce)
+
+
+def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any], branches: list[list[str]] | None = None,
+                            *, announce: bool = True) -> dict[str, Any]:
     # Capture snapshot identity and its monotonic generation under the same lock.
     # The expensive scan runs lock-free, but result/assign must prove both values
     # are still current before publishing or committing the matched frame.
@@ -1000,6 +1245,7 @@ def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any]) -> dict
             "type": "tag_filter_result",
             "count": 0,
             "tags": normalized,
+            "branches": [list(b) for b in (branches or [])],
             "rating_counts": rating_counts_from_frame(None),
             "_ids": set(),
             "_source_snapshot": snapshot,
@@ -1019,8 +1265,8 @@ def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any]) -> dict
         heavy = len(snapshot) >= _POOL_LOADING_THRESHOLD
     except Exception:
         heavy = False
-    if not heavy:
-        result = _run_tag_filter(context, snapshot, tags, heartbeat=None)
+    if not heavy or not announce:
+        result = _run_tag_filter(context, snapshot, tags, heartbeat=None, branches=branches)
         result["_source_snapshot"] = snapshot
         result["_pool_generation"] = source_generation
         return result
@@ -1029,7 +1275,7 @@ def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any]) -> dict
         def heartbeat(loaded: int, total: int) -> None:
             context.pool_loading_progress("filter", loaded, total)
 
-        result = _run_tag_filter(context, snapshot, tags, heartbeat=heartbeat)
+        result = _run_tag_filter(context, snapshot, tags, heartbeat=heartbeat, branches=branches)
         result["_source_snapshot"] = snapshot
         result["_pool_generation"] = source_generation
         return result
@@ -1037,7 +1283,9 @@ def _tag_filter_search_impl(context: WebSessionContext, tags: list[Any]) -> dict
         context.pool_loading_end()
 
 
-def _run_tag_filter(context: WebSessionContext, snapshot, tags: list[Any], *, heartbeat=None) -> dict[str, Any]:
+def _run_tag_filter(
+    context: WebSessionContext, snapshot, tags: list[Any], *, heartbeat=None, branches: list[list[str]] | None = None,
+) -> dict[str, Any]:
     cache = _tag_filter_cache(context, snapshot)
     if cache["tags_text"] is None:
         # Double-checked build under a lock so a concurrent search reuses the
@@ -1078,35 +1326,16 @@ def _run_tag_filter(context: WebSessionContext, snapshot, tags: list[Any], *, he
         if cached is not None:
             return cached
         if not exact:
-            return _store_mask(
-                cache_key, _contains_mask(tags_text, key, regex=False)
-            )
+            return _store_mask(cache_key, _match_tags_text(tags_text, re.escape(key)))
         # 퍼펙트 매칭: SEARCH(`core/search_engine.py` contains_exact)와 **같은 경계**를 쓴다 -
         # 쉼표뿐. 같은 `*tag` 가 화면마다 다른 뜻이 되는 것이 최악이라 의도적으로 복제한다.
         # ⚠️ 예전엔 경계가 쉼표 **또는 공백**이라 `*sky` 가 `cloudy sky` 에도 걸렸다 -
         #    태그 전체 일치가 아니었다. 양쪽을 같이 고쳤다(사용자 제보 2026-08-25).
-        # 비캡처 그룹이어야 한다 - 캡처 그룹이면 pandas 가 매 호출 경고를 뱉는다.
-        pattern = r"(?:^|,)\s*" + re.escape(key) + r"\s*(?:,|$)"
-        # exact 결과는 부분일치 결과의 **부분집합**이다(정규식이 리터럴 key 를 요구하므로).
-        # 그래서 부분 마스크가 **이미 캐시에 있으면** 그 후보 행만 훑는다.
-        #
-        # ⚠️ 캐시에 없으면 굳이 만들지 않는다. 실측(800k 행): 부분일치가 흔한 태그에서는
-        #    base 를 새로 만들어 후보로 좁히는 것이 전체 regex 1회보다 **느리다**
-        #    (sky 84.5%: 콜드 327ms vs 전체 289ms). base 가 이미 있을 때만 이득이다
-        #    (1girl 34.6%: 웜 110ms vs 320ms).
-        base = cache["tag_hits"].get((False, key))
-        if base is None:
-            return _store_mask(
-                cache_key, _contains_mask(tags_text, pattern, regex=True)
-            )
-        out = np.zeros(row_count, dtype=bool)
-        candidates = np.flatnonzero(base)
-        if candidates.size:
-            # ⚠️ positional `.iloc` 이어야 한다. 커스텀 parquet 은 index 가 기본이 아닐 수 있어
-            #    label 색인을 쓰면 엉뚱한 행을 본다.
-            hits = _contains_mask(tags_text.iloc[candidates], pattern, regex=True)
-            out[candidates[hits]] = True
-        return _store_mask(cache_key, out)
+        # ⚠️ 공백 클래스는 `\s` 가 아니라 `_RE2_PY_WS` 다. RE2 의 `\s` 는 ASCII 뿐인데 예전 경로
+        #    (파이썬 re)의 `\s` 는 NBSP·전각 공백까지 먹었다 - 그대로 쓰면 `a,\xa0b` 에서 `*b` 가 빠진다.
+        # (예전의 '부분 마스크 후보만 훑기'는 뺐다 - 병렬 전체 스캔이 칩당 ~0.1초라 이득이 없다.)
+        pattern = r"(?:^|,)" + _RE2_PY_WS + "*" + re.escape(key) + _RE2_PY_WS + r"*(?:,|$)"
+        return _store_mask(cache_key, _match_tags_text(tags_text, pattern))
 
     def _beat():
         # bracket 하트비트: 각 (미캐시 가능) str.contains scan 직전과 최종 materialize 직전에 발행 →
@@ -1118,6 +1347,80 @@ def _run_tag_filter(context: WebSessionContext, snapshot, tags: list[Any], *, he
         except Exception:
             pass
 
+    parsed, clean_tags = _parse_filter_chips(tags)
+
+    def _chips_mask(chips: list[tuple[str, bool, bool]]):
+        include_mask = None                              # None = 아직 제한 없음(전체 행)
+        exclude_mask = np.zeros(row_count, dtype=bool)
+        for clean, negate, exact in chips:
+            _beat()                                      # 이 칩의 scan 직전
+            m = _hit_mask(_lower_like_index(clean), exact)
+            if negate:
+                exclude_mask |= m
+            elif include_mask is None:
+                include_mask = m.copy()                  # copy → 이후 &= 가 캐시 마스크를 변형하지 않음
+            else:
+                include_mask &= m
+        if include_mask is None:
+            include_mask = np.ones(row_count, dtype=bool)
+        return include_mask & ~exclude_mask if exclude_mask.any() else include_mask
+
+    branch_clean: list[list[str]] = []
+    branch_rating_counts: list[dict[str, int]] = []
+    if branches:
+        # 분기 스테이징(계획서 P3): 분기마다 칩 마스크(재스캔 없음 - 칩 캐시 재사용) → 분기끼리 OR.
+        frame_ratings = None
+        if "rating" in cache["frame"].columns:
+            if cache.get("rating_values") is None:
+                cache["rating_values"] = cache["frame"]["rating"].astype(str).to_numpy()
+            frame_ratings = cache["rating_values"]
+        final_mask = np.zeros(row_count, dtype=bool)
+        for branch in branches:
+            branch_parsed, branch_tokens = _parse_filter_chips(branch)
+            if not branch_parsed:
+                continue
+            mask = _chips_mask(branch_parsed)
+            final_mask |= mask
+            branch_clean.append(branch_tokens)
+            if frame_ratings is not None:
+                branch_rating_counts.append({r: int((mask & (frame_ratings == r)).sum()) for r in "gsqe"})
+            else:
+                branch_rating_counts.append({r: 0 for r in "gsqe"})
+        _beat()
+    else:
+        final_mask = _chips_mask(parsed)
+        _beat()                                          # 마지막 scan tail + 최종 materialize 직전
+
+    frame = cache["frame"]
+    # 매칭 행은 **위치만** 들고 있는다. 칩을 바꿀 때마다 도는 미리보기 검색이라, 여기서 프레임을
+    # 만들면 매번 풀 하나를 복사(RAM)하거나 디스크에 쓰는(대형 풀 실측 2s→5.6s) 셈이다. 실제 행은
+    # 할당(assign) 때 등급 필터까지 한 번에 적용해 한 번만 만든다(apply_search_runtime_filters).
+    matched = MatchedRows(frame, np.flatnonzero(final_mask))
+    positions = matched.positions
+    ids = (
+        set(frame["id"].iloc[positions].tolist())
+        if cache["has_id"]
+        else set(frame.index[positions].tolist())
+    )
+    rating_frame = frame[["rating"]].iloc[positions] if "rating" in frame.columns else frame.iloc[:0]
+    result = {
+        "type": "tag_filter_result",
+        "count": int(len(matched)),
+        "tags": clean_tags,
+        "rating_counts": rating_counts_from_frame(rating_frame) if len(positions) else rating_counts_from_frame(None),
+        "_ids": ids,
+        # B3: 이미 슬라이스된 매칭 프레임(등급-무관)을 동봉 → assign 이 active 로 이관해
+        # apply_search_runtime_filters 가 전체 스냅샷 isin 재스캔을 건너뛴다(가드는 호출부).
+        "_frame": matched,
+    }
+    if branches:
+        result["branches"] = branch_clean
+        result["branch_rating_counts"] = branch_rating_counts
+    return result
+
+
+def _parse_filter_chips(tags: list[Any]) -> tuple[list[tuple[str, bool, bool]], list[str]]:
+    """칩 목록 → [(clean, negate, exact)] + 영속용 토큰. 분기 하나도 같은 문법이다."""
     # 먼저 모든 칩을 (clean, negate)로 분해 — 프론트가 "1girl, armpits" 한 칩을 통째로 보내도 두
     # 태그로 매칭/표기(예약 버그). negate('-')는 분리 후 서브토큰별 판정('1girl, -armpits' →
     # include 1girl + exclude armpits).
@@ -1148,45 +1451,7 @@ def _run_tag_filter(context: WebSessionContext, snapshot, tags: list[Any], *, he
             #    재시작 시 exact 가 조용히 부분일치로 강등된다(Codex 지적).
             clean_tags.append(("-" if negate else "") + ("*" if exact else "") + clean)
             parsed.append((clean, negate, exact))
-
-    include_mask = None                                  # None = 아직 제한 없음(전체 행)
-    exclude_mask = np.zeros(row_count, dtype=bool)
-    for clean, negate, exact in parsed:
-        _beat()                                          # 이 칩의 str.contains scan 직전
-        m = _hit_mask(_lower_like_index(tags_text, clean), exact)
-        if negate:
-            exclude_mask |= m
-        elif include_mask is None:
-            include_mask = m.copy()                      # copy → 이후 &= 가 캐시 마스크를 변형하지 않음
-        else:
-            include_mask &= m
-    if include_mask is None:
-        include_mask = np.ones(row_count, dtype=bool)
-    _beat()                                              # 마지막 scan tail + 최종 materialize 직전
-    final_mask = include_mask & ~exclude_mask if exclude_mask.any() else include_mask
-
-    frame = cache["frame"]
-    # 매칭 행은 **위치만** 들고 있는다. 칩을 바꿀 때마다 도는 미리보기 검색이라, 여기서 프레임을
-    # 만들면 매번 풀 하나를 복사(RAM)하거나 디스크에 쓰는(대형 풀 실측 2s→5.6s) 셈이다. 실제 행은
-    # 할당(assign) 때 등급 필터까지 한 번에 적용해 한 번만 만든다(apply_search_runtime_filters).
-    matched = MatchedRows(frame, np.flatnonzero(final_mask))
-    positions = matched.positions
-    ids = (
-        set(frame["id"].iloc[positions].tolist())
-        if cache["has_id"]
-        else set(frame.index[positions].tolist())
-    )
-    rating_frame = frame[["rating"]].iloc[positions] if "rating" in frame.columns else frame.iloc[:0]
-    return {
-        "type": "tag_filter_result",
-        "count": int(len(matched)),
-        "tags": clean_tags,
-        "rating_counts": rating_counts_from_frame(rating_frame) if len(positions) else rating_counts_from_frame(None),
-        "_ids": ids,
-        # B3: 이미 슬라이스된 매칭 프레임(등급-무관)을 동봉 → assign 이 active 로 이관해
-        # apply_search_runtime_filters 가 전체 스냅샷 isin 재스캔을 건너뛴다(가드는 호출부).
-        "_frame": matched,
-    }
+    return parsed, clean_tags
 
 
 def normalize_custom_parquet_filename(filename: str, *, fallback_prefix: str = "search_export") -> str:
@@ -1219,6 +1484,7 @@ def resolve_custom_parquet_path(context: WebSessionContext, filename: str) -> Pa
     return context.custom_parquet_dir() / clean
 
 
+@_pool_operation
 def load_or_merge_custom_parquet(
     context: WebSessionContext,
     filename: str,
@@ -1235,38 +1501,127 @@ def load_or_merge_custom_parquet(
 
     # Chunked read + progress broadcast so a large custom parquet load/merge shows
     # the Tag/Tag-Filter lock + '풀 로딩 N%' (the frontend also locks on click).
+    from core.custom_parquet_library import file_recipe, merge_recipe
+
     progress, done = make_search_load_progress(context)
     try:
         frame = read_parquet_chunked(path, progress=progress, compact_strings=True)
         frame = normalize_custom_parquet_frame(frame)
+        provenance = file_recipe(path)
         if merge:
-            current = context.search_results.get_dataframe() if context.search_results else pd.DataFrame()
+            current = merge_base_frame(context)
             if current is not None and not current.empty:
                 frame = pd.concat([current, frame], ignore_index=True)
                 frame = normalize_custom_parquet_frame(frame)
-        install_custom_parquet_frame(context, frame)
+                provenance = merge_recipe(pool_provenance(context), provenance)
+        install_custom_parquet_frame(context, frame, provenance=provenance)
     finally:
         done()
-    state = search_state_with_runner_save(context)
+    # runner 는 install 이 백그라운드로 복사한다 - 여기서 다시 쓰면 응답 전에 풀 전체를 또 쓴다.
+    state = context.search_state_payload()
     state["merged" if merge else "loaded"] = path.name
     verb = "merged" if merge else "loaded"
     return state, {"type": "toast", "message": f"{path.name} {verb} ({len(frame):,})", "level": "success"}
 
 
+def export_condition_frame(context: WebSessionContext):
+    """'조건에 맞는 행 전체' = snapshot × 활성 등급 × 활성 태그필터 (사용자 결정 D2).
+
+    ⚠️ `search_results.get_dataframe()` 이 아니다 - 그건 Random 이 뽑아 쓴 행이 빠진 남은 풀이라
+    저장할 때마다 내용이 줄어든다. 반환: (frame, recipe)."""
+    with search_pool_state_guard(context):
+        source = getattr(context, "search_results_snapshot", None)
+        if source is None or getattr(source, "empty", True):
+            source = search_base_frame(context)
+        ratings = context.get_active_ratings()
+        tag_ids = getattr(context, "active_tag_filter_ids", None)
+        # ⚠️ active_tag_filter_ids 는 Random 이 뽑을 때마다 **줄어든다**(_consume_active_tag_filter_row).
+        #    그것으로 거르면 뽑아 쓴 행이 저장에서 빠지고, 다 쓰면 저장할 행이 없다(병합 전 리뷰 #2 - 팝업의
+        #    "뽑아 쓴 행도 포함" 과 달랐다). 적용 순간의 불변 집합(스냅샷)을 쓴다.
+        applied = getattr(context, "active_tag_filter_snapshot", None)
+        if tag_ids is not None and isinstance(applied, dict) and applied.get("ids"):
+            tag_ids = set(applied["ids"])
+        active = getattr(context, "active_tag_filter", None) or {}
+        parent = pool_provenance(context)
+    frame = filter_source_frame(source, ratings=ratings, tag_ids=tag_ids)
+    recipe: dict[str, Any] = {"source": "export", "parent": parent, "ratings": sorted(ratings or [])}
+    tags = [str(t) for t in (active.get("tags") or [])] if tag_ids is not None else []
+    branches = [list(b) for b in (active.get("branches") or [])] if tag_ids is not None else []
+    if tags or branches:
+        recipe["tag_filter"] = {
+            "include": [t for t in tags if not t.startswith("-")],
+            "exclude": [t[1:] for t in tags if t.startswith("-")],
+        }
+        if branches:
+            # 분기 스테이징이면 결과 = 분기들의 합집합 - 위 include/exclude(작업 중 칩)가 아니라 이것이 조건이다.
+            recipe["tag_filter"]["branches"] = [
+                {"include": [t for t in b if not t.startswith("-")], "exclude": [t[1:] for t in b if t.startswith("-")]}
+                for b in branches
+            ]
+    return frame, recipe
+
+
+def export_condition_preview(context: WebSessionContext) -> dict[str, Any]:
+    """[이 결과 저장] 팝업의 미리보기 - **저장과 같은 함수**(export_condition_frame)로 센다. 따로 세면
+    팝업의 수와 실제로 써지는 파일이 어긋난다. 행 수 · 등급별 구성 · 만든 조건(명함 recipe)."""
+    from core.custom_parquet_library import make_meta
+
+    frame, recipe = export_condition_frame(context)
+    rows = 0 if frame is None else int(len(frame))
+    return {
+        "type": "search_export_preview",
+        "rows": rows,
+        "rating_counts": rating_counts_from_frame(frame),
+        "active_ratings": sorted(context.get_active_ratings() or []),
+        # 파일에 새기는 것과 같은 모양(깊이 제한 포함)으로 보낸다.
+        "recipe": make_meta("export", recipe, rows)["recipe"],
+    }
+
+
+def _library_toast(message: str, level: str = "success") -> dict[str, Any]:
+    return {"type": "toast", "message": message, "level": level}
+
+
+_LIBRARY_ERRORS = {
+    "invalid_source": "잘못된 파일 이름입니다",
+    "invalid_name": "쓸 수 없는 이름입니다",
+    "not_found": "파일을 찾을 수 없습니다",
+    "exists": "같은 이름의 파일이 이미 있습니다",
+}
+
+
 def search_parquet_action(context: WebSessionContext, command: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    from core import custom_parquet_library as lib
+
+    action = str(command.get("action") or "").strip()
+    directory = context.custom_parquet_dir()
+    if action == "rename":
+        ok, info = lib.rename(directory, str(command.get("filename") or ""), str(command.get("new_name") or ""))
+        if not ok:
+            return context.search_state_payload(), _library_toast(_LIBRARY_ERRORS.get(info, info), "error")
+        return context.search_state_payload(), _library_toast(f"이름을 바꿨습니다 → {info}")
+    if action == "trash":
+        ok, info = lib.trash(directory, str(command.get("filename") or ""))
+        if not ok:
+            return context.search_state_payload(), _library_toast(_LIBRARY_ERRORS.get(info, info), "error")
+        return context.search_state_payload(), _library_toast(f"휴지통으로 옮겼습니다 ({lib.TRASH_DIR}/{info})")
+    if action == "export_results":
+        frame, recipe = export_condition_frame(context)
+        if frame is None or frame.empty:
+            return context.search_state_payload(), _library_toast("저장할 행이 없습니다", "error")
+        requested = str(command.get("filename") or "").strip()
+        path = next_custom_parquet_path(context, requested, fallback_prefix="search_export")
+        # 이름을 직접 적었는데 이미 있으면 덮어쓰지 않는다(예전엔 조용히 덮었다).
+        if requested and path.exists():
+            return context.search_state_payload(), _library_toast(_LIBRARY_ERRORS["exists"], "error")
+        lib.write_parquet(frame, path, lib.make_meta(recipe.get("source", "export"), recipe, len(frame)))
+        return context.search_state_payload(), _library_toast(f"저장했습니다 {path.name} ({len(frame):,}행)")
     frame = context.search_results.get_dataframe() if context.search_results else None
     if frame is None or frame.empty:
         return context.search_state_payload(), {"type": "toast", "message": "No search results to save", "level": "error"}
-    action = str(command.get("action") or "").strip()
-    if action == "export_results":
-        path = next_custom_parquet_path(context, str(command.get("filename") or ""), fallback_prefix="search_export")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        frame.to_parquet(path, index=False)
-        message = f"Exported {path.name} ({len(frame):,})"
-    elif action == "save_runner":
+    if action == "save_runner":
         path = context.runner_parquet_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        frame.to_parquet(path, index=False)
+        search_pool_writer(context).write_now(path, frame, kind="runner")
         message = f"Saved runner parquet ({len(frame):,})"
     else:
         return context.search_state_payload(), {"type": "toast", "message": "Unsupported parquet action", "level": "error"}

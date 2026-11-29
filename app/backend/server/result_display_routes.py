@@ -9,11 +9,12 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import quote, urlparse
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from core import result_image_payload_service as result_images
 from core.event_stream_vibe import strip_event_stream_vibe_params
@@ -23,9 +24,53 @@ from core.web_session_context import WebSessionContext
 
 IMAGE_VIEWER_EXTENSIONS = {".png", ".webp", ".jpg", ".jpeg"}
 SELECTED_HISTORY_MAX_ITEMS = 200
-PROMPT_SOURCE_KEYS = ("general", "character", "copyright", "artist", "meta", "prompt", "input", "tags")
+# sentence = Assist 결과의 끝 문장(source_row['sentence'], 09-30) — 태그를 지우고 문장만 넣은 행도 다시 생성할 수 있다(Codex H1 ③)
+PROMPT_SOURCE_KEYS = ("general", "character", "copyright", "artist", "meta", "prompt", "input", "tags", "sentence")
 AsyncRunner = Callable[..., Awaitable[Any]]
 JsonBroadcaster = Callable[[set[Any], dict[str, Any]], Awaitable[None]]
+
+
+class _HistoryQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    include: list[str] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    text: str = ""
+    sort: Literal["mtime_desc", "mtime_asc"] = "mtime_desc"
+    offset: int = Field(0, ge=0)
+    limit: int = Field(80, ge=1, le=200)
+
+
+def _forget_index_paths(context, paths):
+    try:
+        service = getattr(context, "_output_index_service", None)
+        if service is not None:
+            service.forget_paths(paths)
+    except Exception:
+        pass
+
+
+def _open_history_location(item):
+    path = Path(os.path.abspath(item.filepath)) if item.filepath else None
+    if path is None or not path.is_file():
+        return JSONResponse({"error": "not saved"}, status_code=409)
+    if os.name == "nt":
+        args = ["explorer.exe", f"/select,{path}"]
+    elif sys.platform == "darwin":
+        args = ["open", "-R", str(path)]
+    else:
+        args = ["xdg-open", str(path.parent)]
+    subprocess.Popen(args)
+    return {"ok": True, "folder": str(path.parent)}
+
+
+def _image_action_result(result: Any, added_message: str) -> tuple[Any, str]:
+    """CR · VT `upload_image` 결과 -> (module_state, 알림 문구). 같은 그림이 이미 있으면 서비스가 [toast, state] 를
+    돌려준다(사용자 제보 2026-10-23 - Set as ... 가 같은 그림을 쌓았다) - 그때는 'added' 대신 그 문구를 쓴다."""
+    if isinstance(result, list):
+        state = next((item for item in result if isinstance(item, dict) and item.get("type") == "module_state"), None)
+        toast = next((item for item in result if isinstance(item, dict) and item.get("type") == "toast"), None)
+        return state, str((toast or {}).get("message") or added_message)
+    return result, added_message
 
 
 def _viewer_save_dir(context: WebSessionContext) -> Path:
@@ -322,7 +367,10 @@ def _source_row_json_safe(source_row: Any) -> dict[str, Any]:
 
 
 def _history_item_replay_params(item: Any) -> dict[str, Any]:
+    from core.generation_request import restore_executed_character_params
+
     params = dict(getattr(item, "generation_params", {}) or {})
+    restore_executed_character_params(params)
     for key in (
         "credential",
         "_generation_request",
@@ -382,6 +430,15 @@ def _has_wildcards(prompt_context: Any) -> bool:
     return bool(isinstance(wildcards, dict) and (wildcards.get("history") or wildcards.get("state")))
 
 
+def _has_references(generation_params: Any) -> bool:
+    """이 그림에 레퍼런스 기록(CR 모듈 칸 · ref: 호출)이 있는가 - 우클릭 '레퍼런스 정보' 게이트.
+    이 세션의 히스토리 항목만 가진다(디스크 전용 · 바깥 그림은 False - 메뉴가 안 뜬다)."""
+    if not isinstance(generation_params, dict):
+        return False
+    return any(isinstance(generation_params.get(key), list) and generation_params.get(key)
+               for key in ("_executed_reference_slots", "ref_prompt_picks"))
+
+
 def _current_wildcard_frozen_state(context: WebSessionContext) -> dict[str, Any]:
     try:
         service = context._wildcard_service()
@@ -404,6 +461,16 @@ def _with_current_wildcard_frozen_state(context: WebSessionContext, payload: Any
     out = dict(payload)
     out["frozen"] = _current_wildcard_frozen_state(context)
     return out
+
+
+def _linked_artist_fields(context: WebSessionContext, item) -> dict[str, Any]:
+    """[메인 랜덤 버튼 연결] 이 이 그림에 붙인 작가 - 결과 화면 작가 패널이 보이는 그림의 작가를 다룬다."""
+    if item is None:
+        return {}
+    try:
+        return context.result_store._history_linked_artist(item)
+    except Exception:
+        return {}
 
 
 def _build_current_result_asset_payload(context: WebSessionContext) -> dict[str, Any]:
@@ -430,8 +497,13 @@ def _build_current_result_asset_payload(context: WebSessionContext) -> dict[str,
         or (isinstance(generation_params, dict) and generation_params.get("input"))
         or summary.get("prompt")
     )
+    has_negative = bool(
+        summary.get("negative")
+        or (isinstance(generation_params, dict) and generation_params.get("negative_prompt"))
+    )
     can_enhance = bool(item and has_generation_params and (nai_mode or webui_mode))
     return {
+        **_linked_artist_fields(context, item),
         "id": "current",
         "source": "current",
         "path": rel_path,
@@ -443,7 +515,8 @@ def _build_current_result_asset_payload(context: WebSessionContext) -> dict[str,
         "has_metadata": bool(metadata_payload or rel_path),
         "can_enhance": can_enhance,
         "capabilities": {
-            "load_prompt": bool(has_prompt),
+            # 네거티브만 든 그림도 '프롬프트 불러오기' 가 된다(불러오기는 네거티브까지 넣는다 - Codex 리뷰 2차 M6).
+            "load_prompt": bool(has_prompt or has_negative),
             "reroll": bool(has_source_row),
             "queue": has_generation_params,
             "restore_params": has_generation_params,
@@ -464,6 +537,7 @@ def _build_current_result_asset_payload(context: WebSessionContext) -> dict[str,
             "delete": bool(item),
             # Wildcard Watch '와일드카드' 항목 게이트 — 적용된 와일드카드가 있을 때만 노출.
             "has_wildcards": _has_wildcards(prompt_context),
+            "has_references": _has_references(getattr(item, "generation_params", None) if item else None),
         },
     }
 
@@ -496,6 +570,7 @@ def _build_saved_result_asset_payload(context: WebSessionContext, rel_path: str)
     image_url = f"/api/history/image/{item.history_id}" if item else f"/api/viewer/image/{quote(normalized_path)}"
     metadata_url = f"/api/history/meta/{item.history_id}" if item else f"/api/viewer/meta?path={quote(normalized_path, safe='')}"
     return {
+        **_linked_artist_fields(context, item),
         "id": f"saved:{normalized_path}",
         "source": "saved",
         "path": normalized_path,
@@ -532,6 +607,7 @@ def _build_saved_result_asset_payload(context: WebSessionContext, rel_path: str)
             "delete": bool(item),
             # Wildcard Watch '와일드카드' 항목 게이트(in-session 항목 한정; 디스크 전용은 False).
             "has_wildcards": _has_wildcards(getattr(item, "prompt_context", None) if item else None),
+            "has_references": _has_references(getattr(item, "generation_params", None) if item else None),
         },
     }
 
@@ -552,6 +628,8 @@ def resolve_result_image_action_source(
     if item is not None:
         png_bytes, _ = result_images.history_item_png_payload(item, label=getattr(item, "filename", "") or label)
         generation_params = dict(getattr(item, "generation_params", {}) or {})
+        from core.generation_request import strip_session_pool_controls
+        strip_session_pool_controls(generation_params)
         prompt_context = dict(getattr(item, "prompt_context", {}) or {})
         return png_bytes, label or getattr(item, "filename", "") or "Result Image", generation_params, prompt_context
 
@@ -574,7 +652,9 @@ def resolve_result_image_action_source(
     raise FileNotFoundError("Result image is unavailable")
 
 
-def insert_external_image_to_history(context: WebSessionContext, image_bytes: bytes, label: str = "Imported Image"):
+def insert_external_image_to_history(context: WebSessionContext, image_bytes: bytes, label: str = "Imported Image",
+                                     *, source: str = "Imported Image", auto_save: bool = True,
+                                     extra_params: dict[str, Any] | None = None):
     """Insert an arbitrary external image into the result history WITHOUT a prompt.
 
     Lets a pasted / dropped / detected image enter the standard result pipeline
@@ -595,26 +675,66 @@ def insert_external_image_to_history(context: WebSessionContext, image_bytes: by
     # byte-for-byte when the upload is already a PNG; only re-encode other formats.
     # Re-encoding keeps the text chunks but stripping to the original bytes is lossless
     # so the imported history item keeps its full metadata for the viewer.
+    api_metadata = {}
     if result_images.is_png_bytes(image_bytes):
         png_bytes = bytes(image_bytes)
     else:
         png_bytes = result_images.pil_image_to_png_bytes(image)
+        # PNG 로 바꾸면 EXIF(WebP 의 NAIA 봉투 · ComfyUI 그래프)가 빠진다 - 바꾸기 전 원본으로 모드를 읽어
+        # 히스토리 항목에 적어 둔다(Codex 리뷰 2차 M10). params 가 아니라 api_metadata 다(리플레이에 안 실린다).
+        try:
+            from utils.image_info import ImageMetadataExtractor
+
+            with Image.open(io.BytesIO(image_bytes)) as original:
+                original.load()
+                mode = result_images.image_generation_mode(
+                    original, ImageMetadataExtractor.extract_metadata(original) or {})
+            if mode:
+                api_metadata["generation_mode"] = mode
+        except Exception:
+            pass
     safe_label = str(label or "Imported Image")[:120]
-    result = {"status": "success", "image": image, "raw_bytes": png_bytes}
+    result = {"status": "success", "image": image, "raw_bytes": png_bytes, "api_metadata": api_metadata}
     params = {
+        **(extra_params or {}),
         "api_mode": str(context.get_api_mode() or "").upper(),
         "imported_external": True,
-        "_remote_queue_source": "Imported Image",
+        "_remote_queue_source": str(source or "Imported Image"),
         "_remote_queue_label": safe_label,
     }
     request = GenerationRequest(params=params, source_row=None)
     stored = context.result_store.add_api_result(result, request)
-    if context._coerce_bool(context.auto_save_state.get("auto_save", True)):
+    if auto_save and context._coerce_bool(context.auto_save_state.get("auto_save", True)):
         try:
             context.save_history_item(stored.item)
         except Exception:
             pass
     return stored, "이미지를 히스토리에 추가했습니다."
+
+
+def insert_snapshot_image_to_history(context: WebSessionContext, name: str):
+    """불러온 스냅샷의 그림을 결과 히스토리 맨 앞에 올린다(사용자 지정 2026-10-05). 올렸으면 저장 결과, 아니면 None.
+
+    스냅샷은 그림 한 장과 함께 담긴다. 설정만 되돌리면 그 설정이 어떤 그림을 내던 것인지 화면에 없다 - 불러올 때
+    그 그림도 히스토리에 올려, 결과 그림처럼 보고 우클릭(Img2Img · Vibe · 스냅샷 저장)할 수 있게 한다.
+    프롬프트 없는 '가져온 그림' 으로 넣는다(`insert_external_image_to_history`): 담긴 그림은 히스토리의 WebP 사본이라
+    생성 정보가 박혀 있지 않고, 스냅샷의 설정이 그 그림을 만든 설정이라는 보장도 없다 - 설정은 스냅샷이 되돌린다.
+    자동 저장은 하지 않는다 - 불러올 때마다 출력 폴더에 사본이 쌓인다(그림은 이미 스냅샷이 쥐고 있다).
+    같은 스냅샷을 연달아 불러오면 한 번만 올린다(맨 앞이 이미 그 그림이면 건너뛴다).
+    """
+    service = context._snapshot_service()
+    payload = service.image_payload(name)
+    if payload is None:
+        return None
+    image_bytes, _media_type = payload
+    data = service.store().read(name) or {}
+    marker = {"snapshot_source": str(data.get("name") or name), "snapshot_saved_at": str(data.get("saved_at") or "")}
+    latest = context.result_store.latest_item
+    if latest is not None and all(latest.generation_params.get(key) == value for key, value in marker.items()):
+        return None
+    stored, _message = insert_external_image_to_history(
+        context, image_bytes, marker["snapshot_source"], source="Snapshot", auto_save=False, extra_params=marker)
+    return stored
 
 
 def _build_input_metadata_payload(image, image_bytes: bytes, label: str, mime_type: str = "") -> dict[str, Any]:
@@ -671,7 +791,9 @@ def _build_input_metadata_payload(image, image_bytes: bytes, label: str, mime_ty
             or ""
         )
 
+    generation_mode = result_images.image_generation_mode(image, extracted)
     summary = {
+        "generation_mode": generation_mode,
         "width": image.width,
         "height": image.height,
         "mode": image.mode,
@@ -690,6 +812,10 @@ def _build_input_metadata_payload(image, image_bytes: bytes, label: str, mime_ty
             summary[key] = extracted_params.get(key)
         elif parsed_info.get(key) not in ("", None):
             summary[key] = parsed_info.get(key)
+    # 관리형 ANIMA 의 Euler + SPD - 추출기가 그래프로 정한 euler_spd 를 원본 청크의 'euler'(v2.0.67 이하는 SPD 가 늘
+    # 켜져 있었다)가 덮지 않게. [설정 복원]이 이 요약을 먼저 읽는다(Codex 재리뷰 2026-11-06).
+    if extracted_params.get("sampler") == "euler_spd" and summary.get("sampler") == "euler":
+        summary["sampler"] = "euler_spd"
 
     raw_payload: dict[str, Any] = {
         "image": {
@@ -710,6 +836,7 @@ def _build_input_metadata_payload(image, image_bytes: bytes, label: str, mime_ty
     return {
         "source": "input",
         "label": label,
+        "generation_mode": generation_mode,
         "summary": summary,
         "raw": raw_payload,
         "has_metadata": bool(parsed_info or extracted),
@@ -732,6 +859,113 @@ def _metadata_for_disk_image(path: Path, label: str = "", include_full: bool = F
     if not include_full:
         return payload.get("summary", {})
     return payload
+
+
+class _Img2ImgSwapConflict(ValueError):
+    """The session disappeared or changed while a swap was being prepared."""
+
+
+def _img2img_prompt_swap(context, payload: dict[str, Any], *, apply: bool = False) -> dict[str, Any]:
+    from core.headless_img2img_service import HeadlessImg2ImgService
+    from core.prompt_artist_strip import compose_swap, guess_source_preset, preset_tags
+    from core.prompt_engineering_settings import get_prompt_engineering_store
+    from app.backend.server.artist_thumbnail_routes import _mix_known_artists
+
+    session = context.img2img_session
+    if not isinstance(session, dict) or not session.get("active"):
+        raise _Img2ImgSwapConflict("No active Img2Img session")
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid payload")
+    # 화면이 본 세션에만 쓴다. 요청이 오는 사이에 세션을 닫고 다른 그림을 열면, 번호 없이는 새 세션을
+    # 옛 그림의 결과로 덮는다(Codex 리뷰 2026-11-03). 아래의 `is session` 검사는 계산 중의 교체만 본다.
+    window_id = payload.get("window_id")
+    if window_id not in (None, "") and str(window_id) != str(session.get("window_id")):
+        raise _Img2ImgSwapConflict("Img2Img session changed")
+    service = HeadlessImg2ImgService(context)
+    original_main = str(session.get("original_main_prompt") or "")
+    original_negative = str(session.get("original_negative_prompt") or "")
+    if apply and payload.get("original") is True:
+        try:
+            original_model = service.validate_model_override(session.get("source_model") or "")
+        except ValueError:
+            original_model = ""
+        session.update(main_prompt=original_main, negative_prompt=original_negative,
+                       model_override=original_model, swap=None)
+        return {"ok": True, "main_prompt": original_main, "negative_prompt": original_negative,
+                "model": original_model, "removed": [], "target_removed": [],
+                "state": service.module_state()}
+
+    name = payload.get("preset")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Unknown PE preset")
+    name = name.strip()
+    model = service.validate_model_override(payload.get("model"))
+    if not model:
+        raise ValueError("A NAI v4.5 or v5 model is required")
+    artist_mode = payload.get("artist_mode", "preset")
+    negative_mode = payload.get("negative_mode", "preset")
+    if artist_mode not in ("preset", "keep") or negative_mode not in ("preset", "keep"):
+        raise ValueError("Invalid swap mode")
+    keep = payload.get("keep", [])
+    if not isinstance(keep, list) or not all(isinstance(value, str) for value in keep):
+        raise ValueError("keep must be a list of strings")
+
+    store = get_prompt_engineering_store(context)
+    current = str(store.state("NAI").get("current_preset") or "")
+    target = store.read_preset_data(name, "NAI")
+    if not target and name != current:
+        raise ValueError("Unknown PE preset")
+    target_settings = (store.collect_settings("NAI") if name == current
+                       else target.get("module_settings") or {})
+    target_negative = (target.get("main_settings") or {}).get("negative")
+    if name == current and str(context.get_api_mode()).upper() == "NAI":
+        target_negative = context.negative_prompt_text
+    known = _mix_known_artists(context)
+    recorded = session.get("source_preset")
+    source = None
+    source_info = None
+    if (isinstance(recorded, dict) and recorded.get("name")
+            and "pre" in recorded and "post" in recorded):
+        # ⚠️ 기록은 **생성할 때의** 프리셋이다. 랜덤으로 글을 만든 뒤 프리셋을 바꾸고 생성하면 그림의 앞뒤 태그는
+        #    옛 프리셋 것이라 하나도 안 맞는다 - 그때는 기록을 버리고 아래의 추정으로 간다.
+        #    단 앞뒤가 **작가뿐인** 프리셋은 견줄 태그가 없어 늘 0개다 - 그것은 맞는 기록이다. 버리면 남의 프리셋을
+        #    추정해 그림의 본문 태그를 지운다(Codex 리뷰 2026-11-03).
+        recorded = dict(recorded)
+        match = guess_source_preset(original_main, [recorded], known=known)
+        if match or not preset_tags(recorded["pre"], recorded["post"], known=known):
+            source = recorded
+            source_info = dict(match or {"name": recorded["name"], "matched": 0, "total": 0}, recorded=True)
+    if source is None:
+        presets = []
+        for candidate in store.list_preset_names("NAI"):
+            data = store.read_preset_data(candidate, "NAI")
+            settings = data.get("module_settings") or {}
+            presets.append({"name": candidate, "pre": str(settings.get("pre_prompt") or ""),
+                            "post": str(settings.get("post_prompt") or "")})
+        source_info = guess_source_preset(original_main, presets, known=known)
+        if source_info:
+            source = next(preset for preset in presets if preset["name"] == source_info["name"])
+            source_info["recorded"] = False
+    result = compose_swap(
+        original_main, source_pre=(source or {}).get("pre", ""),
+        source_post=(source or {}).get("post", ""),
+        target_pre=str(target_settings.get("pre_prompt") or ""),
+        target_post=str(target_settings.get("post_prompt") or ""),
+        artist_mode=artist_mode, known=known, keep=keep,
+    )
+    # 비워 둔 프리셋 네거티브("")도 그 프리셋의 값이다 - 원본을 지키는 것은 값이 아예 없을 때뿐(Codex 리뷰 11-06 M1).
+    result.update(negative_prompt=(str(target_negative) if negative_mode == "preset" and target_negative is not None
+                                   else original_negative), model=model, source_preset=source_info)
+    if apply:
+        # Like restore-prompts, computation runs in one worker. Never write a
+        # result into a different session opened while preset files were read.
+        if context.img2img_session is not session or not session.get("active"):
+            raise _Img2ImgSwapConflict("Img2Img session changed")
+        session.update(main_prompt=result["main_prompt"], negative_prompt=result["negative_prompt"],
+                       model_override=model, swap={"preset": name, "model": model,
+                                                   "artist_mode": artist_mode, "negative_mode": negative_mode})
+        result.update(ok=True, state=service.module_state())
+    return result
 
 
 def register_result_display_routes(
@@ -924,6 +1158,32 @@ def register_result_display_routes(
         if payload is None:
             return JSONResponse({"error": "No image generated yet"}, status_code=404)
         return _with_current_wildcard_frozen_state(session_context, payload)
+
+    @app.post("/api/history/query")
+    async def api_history_query(body: _HistoryQuery):
+        return await run_in_thread(session_context.result_store.history_query, **body.model_dump())
+
+    @app.get("/api/history/suggest")
+    async def api_history_suggest(req: Request, q: str = "", limit: int = Query(20, ge=1, le=50),
+                                  include: list[str] = Query(default=[]), exclude: list[str] = Query(default=[])):
+        if req.query_params.keys() - {"q", "limit", "include", "exclude"}:
+            raise HTTPException(422, "Unexpected query parameter")
+        return await run_in_thread(session_context.result_store.history_suggest, q, limit, include, exclude)
+
+    @app.post("/api/history/open-location")
+    async def api_history_open_location(req: Request):
+        if not _is_local_request(req):
+            return JSONResponse({"error": "Opening a location requires a loopback client."}, status_code=403)
+        try:
+            body = await req.json()
+        except ValueError as exc:
+            raise HTTPException(422, "Expected a history_id") from exc
+        if not isinstance(body, dict) or body.keys() != {"history_id"} or not isinstance(body["history_id"], str):
+            raise HTTPException(422, "Expected a history_id")
+        item = session_context.result_store.get_item(body["history_id"])
+        if item is None:
+            raise HTTPException(404, "History item not found")
+        return await run_in_thread(_open_history_location, item)
 
     @app.get("/api/history/list")
     async def api_history_list(page: int = 0, per_page: int = 30):
@@ -1296,6 +1556,7 @@ def register_result_display_routes(
                             if not _move_to_trash(target):
                                 raise OSError(f"Could not move file to recycle bin: {target}")
                             deleted_file = True
+                            _forget_index_paths(session_context, [target])
                     elif not file_path and not keep_file:
                         # **저장된 적 없는 그림도 휴지통을 거친다**(사용자 지정 2026-08-30:
                         # "디스크에서 삭제 옵션의 사양이 휴지통으로 보내는 것이니 그대로
@@ -1314,7 +1575,7 @@ def register_result_display_routes(
                         #    보존하려던 목적이 무너진다.
                         rescue_attempted = True
                         rescued = _rescue_unsaved_to_trash(session_context, item)
-                    removed = session_context.result_store.remove_item(item)
+                    removed = session_context.result_store.remove_item(item, deleted=True)
                     if removed is None:
                         raise FileNotFoundError("History item not found")
                     removed_payloads.append({
@@ -1419,7 +1680,8 @@ def register_result_display_routes(
                         if not _move_to_trash(target):
                             raise OSError(f"Could not move file to recycle bin: {target}")
                         trashed = True
-                removed = session_context.result_store.remove_item(item)
+                        _forget_index_paths(session_context, [target])
+                removed = session_context.result_store.remove_item(item, deleted=True)
                 if removed is None:
                     raise FileNotFoundError("History item not found")
                 return {
@@ -1566,7 +1828,7 @@ def register_result_display_routes(
             overrides["_raw_input"] = prompt
             overrides["_remote_queue_source"] = "Result Reopen"
         elif queue_mode == "current_character":
-            for key in ("characters", "uc", "character_positions"):
+            for key in ("characters", "uc", "character_positions", "character_ids"):
                 overrides.pop(key, None)
             overrides["_remote_queue_source"] = "Result Current Character"
         else:
@@ -1640,7 +1902,8 @@ def register_result_display_routes(
                     if not _move_to_trash(target):
                         raise OSError(f"Could not move file to recycle bin: {target}")
                     deleted_file = True
-            removed = session_context.result_store.remove_item(item)
+                    _forget_index_paths(session_context, [target])
+            removed = session_context.result_store.remove_item(item, deleted=True)
             if removed is None:
                 raise FileNotFoundError("History item not found")
             return removed, deleted_file, file_path
@@ -1663,6 +1926,189 @@ def register_result_display_routes(
             }
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def _prompt_swap_response(req: Request, *, apply: bool):
+        try:
+            payload = await req.json()
+            result = await run_in_thread(lambda: _img2img_prompt_swap(session_context, payload, apply=apply))
+        except _Img2ImgSwapConflict as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except (ValueError, TypeError, KeyError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if apply:
+            await broadcast_json(clients, result["state"])
+        return result
+
+    @app.post("/api/img2img/prompt-swap/preview")
+    async def api_img2img_prompt_swap_preview(req: Request):
+        return await _prompt_swap_response(req, apply=False)
+
+    @app.post("/api/img2img/prompt-swap/apply")
+    async def api_img2img_prompt_swap_apply(req: Request):
+        return await _prompt_swap_response(req, apply=True)
+
+    @app.post("/api/img2img/restore-prompts")
+    async def api_img2img_restore_prompts(req: Request):
+        """열려 있는 인페인트/img2img 세션에 **프롬프트만** 다른 출처에서 되살린다.
+
+        제보(2026-09-10): 포토샵 등으로 고쳐 EXIF 가 사라진 그림을 들여와 인페인트하면
+        캐릭터·메인 프롬프트가 비어 있다. 세션은 "그 그림의 캐릭터만" 쓰므로 빈 것이
+        의도된 동작이고, 사용자가 출처를 직접 지목하는 길이 없던 것이 문제였다.
+
+        두 갈래를 받는다:
+          - JSON  `{path|file_path|source, label}` : 히스토리/디스크 이미지
+          - 이미지 바이트                          : EXIF 가 살아 있는 파일 업로드
+
+        ⚠️ 그림·마스크·캔버스는 건드리지 않는다. 세션 자체를 다시 열면 사용자가 잡아 둔
+           마스크와 배치가 날아간다 - 그래서 `open_...` 이 아니라 `set_param` 을 쓴다.
+        """
+        if not session_context.img2img_session.get("active"):
+            return JSONResponse({"error": "열려 있는 인페인트 세션이 없습니다"}, status_code=409)
+
+        content_type = (req.headers.get("content-type") or "").lower()
+        body = await req.body()
+        # 2단계: 대화상자에서 고른 뒤에는 **쥐고 있던 것**에 scope 만 얹어 적용한다
+        # (그림을 다시 나르지 않는다).
+        if str(req.query_params.get("pending") or "").strip().lower() in {"1", "true", "yes"}:
+            pending = session_context.img2img_session.get("_restore_pending")
+            if not isinstance(pending, dict):
+                return JSONResponse({"error": "고른 이미지가 만료됐습니다. 다시 골라 주세요"},
+                                    status_code=409)
+            scope = str(req.query_params.get("scope") or "both").strip().lower()
+            pending = dict(pending)
+            pending["scope"] = scope if scope in {"main", "characters", "both"} else "both"
+
+            def _apply_pending():
+                from core.headless_img2img_service import HeadlessImg2ImgService
+
+                return HeadlessImg2ImgService(session_context).set_param("restore_prompts", pending)
+
+            state = await run_in_thread(_apply_pending)
+            session_context.img2img_session.pop("_restore_pending", None)
+            if state:
+                await broadcast_json(clients, state)
+            return {"ok": True, "state": state}
+        if not body:
+            return JSONResponse({"error": "No data"}, status_code=400)
+
+        def _from_image_bytes(image_bytes: bytes, label: str) -> dict[str, Any]:
+            # 세션을 열 때와 **같은 추출기**를 쓴다(두 길이 갈리지 않게).
+            from utils.image_info import character_prompts_from_embedded, extract_embedded_metadata
+
+            embedded = extract_embedded_metadata(image_bytes) or {}
+            prompt_ctx: dict[str, Any] = {}
+            if str(embedded.get("prompt") or ""):
+                prompt_ctx["main_prompt"] = str(embedded.get("prompt") or "")
+            slots = character_prompts_from_embedded(embedded)
+            if slots:
+                prompt_ctx["character_prompts"] = slots
+            return {"prompt_context": prompt_ctx, "generation_params": {}, "label": label}
+
+        try:
+            if "application/json" in content_type:
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    return JSONResponse({"error": "Invalid payload"}, status_code=400)
+
+                def _resolve():
+                    _png, label, params, prompt_ctx = resolve_result_image_action_source(
+                        session_context, payload)
+                    return {"prompt_context": dict(prompt_ctx or {}),
+                            "generation_params": dict(params or {}),
+                            "label": str(payload.get("label") or label or "")}
+
+                value = await run_in_thread(_resolve)
+            else:
+                if len(body) > 64 * 1024 * 1024:
+                    return JSONResponse({"error": "Image is too large"}, status_code=413)
+                label = (req.query_params.get("label") or "Uploaded Image")[:120]
+                value = await run_in_thread(_from_image_bytes, body, label)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        # 이미지를 먼저 고르고, **무엇을 복원할지는 그 뒤에 묻는다**(사용자 지정 2026-09-10).
+        # 그래서 고른 직후에는 적용하지 않고 내용만 돌려준다 - 대화상자가 없는 선택지를
+        # 내밀지 않도록.
+        probe = str(req.query_params.get("probe") or "").strip().lower() in {"1", "true", "yes"}
+        scope = str(req.query_params.get("scope") or "").strip().lower()
+        if scope in {"main", "characters", "both"}:
+            value["scope"] = scope
+
+        def _service():
+            from core.headless_img2img_service import HeadlessImg2ImgService
+
+            return HeadlessImg2ImgService(session_context)
+
+        if probe:
+            found = await run_in_thread(lambda: _service().preview_restore_source(value))
+            # ⚠️ 고른 것을 **서버가 쥐고 있는다.** 브라우저로 돌려보냈다가 되받으면
+            #    업로드한 그림을 두 번 나르고(수 MB), 히스토리 갈래는 값이 왕복하는
+            #    사이에 바뀔 수 있다. module_state 는 키를 골라 담으므로 이 키는 새지 않는다.
+            session_context.img2img_session["_restore_pending"] = value
+            return {"ok": True, "probe": True, "found": found}
+
+        state = await run_in_thread(lambda: _service().set_param("restore_prompts", value))
+        if state:
+            await broadcast_json(clients, state)
+        return {"ok": True, "state": state}
+
+    @app.post("/api/img2img/layer")
+    async def api_img2img_add_layer(req: Request):
+        """열려 있는 V5 인페인트 캔버스에 이미지를 **레이어로** 올린다(사용자 지정 2026-10-03).
+
+        두 갈래를 받는다:
+          - JSON  `{path|source, label}` : 히스토리/결과 이미지(끌어다 놓기 · 고르기)
+          - 이미지 바이트                : 파일 열기 · 바탕화면에서 끌어다 놓기
+
+        ⚠️ WS 로 나르지 않는다. 그림은 수 MB 라 `set_module_param` 한 통에 싣기엔 크고,
+           캔버스 마스크(`mask_png`)처럼 작게 줄일 수도 없다. 상태는 여기서 방송한다 -
+           다른 탭과 분리창도 같은 레이어 목록을 본다.
+        """
+        if not session_context.img2img_session.get("active"):
+            return JSONResponse({"error": "열려 있는 인페인트 세션이 없습니다"}, status_code=409)
+        # 어느 세션에 올리는가. 화면이 보낸 창 번호가 없으면 **요청이 도착한 순간**의 세션이다 -
+        # 본문을 받고 그림을 푸는 사이에 세션이 바뀌면 넣지 않는다(Codex 리뷰 2026-10-03 HIGH).
+        window_id = (req.query_params.get("window") or "").strip() or session_context.img2img_session.get("window_id")
+        content_type = (req.headers.get("content-type") or "").lower()
+        body = await req.body()
+        if not body:
+            return JSONResponse({"error": "No data"}, status_code=400)
+        if len(body) > 64 * 1024 * 1024:
+            return JSONResponse({"error": "Image is too large"}, status_code=413)
+        try:
+            if "application/json" in content_type:
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    return JSONResponse({"error": "Invalid payload"}, status_code=400)
+
+                def _resolve():
+                    png, label, _params, _ctx = resolve_result_image_action_source(session_context, payload)
+                    return png, str(payload.get("label") or label or "")
+
+                image_bytes, label = await run_in_thread(_resolve)
+            else:
+                image_bytes = body
+                label = (req.query_params.get("label") or "")[:120]
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        # 캐시(디코드한 레이어 · 베이스)를 쥔 **같은 서비스**를 쓴다 - 새로 만들면
+        # 첫 합성이 모든 레이어를 다시 푼다.
+        from core.headless_img2img_service import LayerSessionChanged
+
+        service = session_context._img2img_service()
+        try:
+            # 느린 일(디코드 · 축소 · PNG · 썸네일)만 워커에서. 세션에 넣는 것은 **이벤트 루프**
+            # 에서 한다 - WS 명령과 같은 줄에 서야 동시 업로드 · 삭제와 엉키지 않는다.
+            prepared = await run_in_thread(lambda: service.prepare_layer(image_bytes, name=label))
+            state = service.insert_layer(prepared, window_id=window_id)
+        except LayerSessionChanged as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if state:
+            await broadcast_json(clients, state)
+        return {"ok": True, "state": state}
 
     @app.post("/api/image-action/{action}")
     async def api_image_action(action: str, req: Request):
@@ -1697,10 +2143,20 @@ def register_result_display_routes(
                             embedded_negative = str(
                                 embedded.get("negative") or embedded.get("uc") or ""
                             )
+                            from core.nai_model_contract import nai_key_from_metadata
+
+                            embedded_model = nai_key_from_metadata(
+                                embedded.get("model") or embedded.get("model_name"),
+                                " ".join(str(embedded.get(key) or "")
+                                         for key in ("Source", "source", "model_hash")),
+                            )
+                            if embedded_model:
+                                seed_gen_params = {"model": embedded_model}
                             if embedded_prompt:
                                 seed_prompt_ctx = {"main_prompt": embedded_prompt}
                             if embedded_negative:
-                                seed_gen_params = {"negative_prompt": embedded_negative}
+                                seed_gen_params = dict(seed_gen_params or {})
+                                seed_gen_params["negative_prompt"] = embedded_negative
                             # ⚠️ **캐릭터도 넘긴다.** 예전에는 프롬프트/네거티브만 넘겨서
                             #    V5 가상 캐릭터 퀵 프롬프트가 늘 비어 있었다(사용자 제보
                             #    2026-08-26). 조립은 WS 경로와 **같은 함수**가 한다 -
@@ -1733,6 +2189,9 @@ def register_result_display_routes(
                         from core.headless_img2img_service import HeadlessImg2ImgService
 
                         service = HeadlessImg2ImgService(session_context)
+                        # 연 뒤 여기 오기 전에 닫혔으면 빈 세션에 값을 적지 않는다(Codex 조사 2026-11-14 F3).
+                        if not session_context.img2img_session.get("active"):
+                            return service.module_state()
                         # ⚠️ **크기를 바꾸기 전에** 적는다. `set_param` 이 돌려주는
                         #    상태는 그 시점에 만들어지므로, 뒤에 적으면 화면까지
                         #    안 실려 저장 버튼이 안 뜬다(실측으로 잡았다).
@@ -1762,13 +2221,14 @@ def register_result_display_routes(
                     "upload_image",
                     base64.b64encode(image_bytes).decode("ascii"),
                 )
+                module_state, message = _image_action_result(module_state, "Vibe Transfer image added")
                 if isinstance(module_state, dict):
                     await broadcast_json(clients, module_state)
                 return {
                     "ok": True,
                     "action": action,
                     "state": module_state,
-                    "message": "Vibe Transfer image added",
+                    "message": message,
                 }
             if action == "character_reference":
                 if session_context.get_api_mode() != "NAI":
@@ -1787,13 +2247,14 @@ def register_result_display_routes(
                     "upload_image",
                     base64.b64encode(image_bytes).decode("ascii"),
                 )
+                module_state, message = _image_action_result(module_state, "Character Reference image added")
                 if isinstance(module_state, dict):
                     await broadcast_json(clients, module_state)
                 return {
                     "ok": True,
                     "action": action,
                     "state": module_state,
-                    "message": "Character Reference image added",
+                    "message": message,
                 }
         except Exception as exc:
             return JSONResponse({"error": f"Image action failed: {exc}"}, status_code=500)

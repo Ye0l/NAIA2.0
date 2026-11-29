@@ -1,4 +1,5 @@
 import { PALETTES, SLIDERS } from './interactiveAxes.mjs';
+import { applyRecommendation, promptTagList, promptTagSet, recommendRowsHtml } from './tagRecommendRows.mjs?v=20260927-nohint2';
 
 // 캐릭터 정보 카드의 칩 가지치기.
 //
@@ -53,7 +54,7 @@ export function autocompleteCandidateForRow(row) {
 }
 
 export function autocompleteInsertPolicyForRow(row) {
-  if (!row || row.disabled || row._wc_type === 'preset_status') return 'none';
+  if (!row || row.disabled || row._wc_type === 'preset_status' || row._wc_type === 'lora_status') return 'none';
   const candidate = autocompleteCandidateForRow(row);
   return String(candidate?.insertPolicy || row.insertPolicy || 'default').toLowerCase();
 }
@@ -65,13 +66,150 @@ export function canSelectAutocompleteRow(row, {manual = false} = {}) {
   return policy === 'default' || policy === 'insert';
 }
 
+// LoRA 예약어(사용자 지정 2026-09-30) - 프롬프트에 `<` 없이 lora:예약어:강도 로 적어 관리형 ANIMA 에서 LoRA 를 켠다
+// (서버 core/anima_engine/prompt_loras.py 가 읽는다). 후보는 예약어를 정한 LoRA 만 - 정하는 곳은 LoRA 창의 카드.
+// 예약어가 같은 것 > 앞부분이 같은 것 > 들어 있는 것 > LoRA 이름에 든 것. 하나도 없으면 안내 한 줄(고를 수 없다).
+export function loraKeywordRows(query, keywords) {
+  const list = Array.isArray(keywords) ? keywords : [];
+  if (!list.length) {
+    return [{tag: '', _wc_type: 'lora_status', cat: '',
+      desc: '예약어를 정한 LoRA 가 없습니다 - LoRA 창의 카드에서 [+ 예약어]'}];
+  }
+  const q = String(query || '').trim().toLowerCase();
+  const rank = row => {
+    const kw = String(row.keyword || '').toLowerCase();
+    if (!q || kw === q) return 0;
+    if (kw.startsWith(q)) return 1;
+    if (kw.includes(q)) return 2;
+    return String(row.name || '').toLowerCase().includes(q) ? 3 : -1;
+  };
+  return list.map(row => ({row, r: rank(row)})).filter(x => x.r >= 0)
+    .sort((a, b) => a.r - b.r || String(a.row.keyword).localeCompare(String(b.row.keyword)))
+    .map(({row}) => ({tag: row.keyword, _wc_type: 'lora_keyword', group: row.folder || '', desc: row.label || row.name || '',
+      cat: '', loraName: row.name}));
+}
+
+// lora:예약어[:강도] 조각의 자리 - 예약어는 첫 콜론 뒤, 강도는 둘째 콜론 뒤. 태그 자리(tokenCoreSpan)는 쓰지 않는다:
+// 숫자 예약어(lora:123)의 `:123` 을 가중치로 벗겨 lora: 갈래에 못 들어갔다(Codex 09-30). 조각 모양이 아니면 null.
+export function loraTokenParts(raw) {
+  const text = String(raw || '');
+  const lead = text.length - text.trimStart().length;
+  const m = /^(lora:)([^:,\s]*)(\s*:[^,]*)?\s*$/i.exec(text.slice(lead));
+  if (!m) return null;
+  const kwStart = lead + m[1].length;
+  return {start: lead, kwStart, kwEnd: kwStart + m[2].length, keyword: m[2], hasWeight: m[3] !== undefined};
+}
+
+// 고른 예약어로 갈아 끼울 글(lora:부터 예약어 끝까지를 바꾼다) - 조각에 둘째 콜론(강도)이 이미 있으면 그대로 두고,
+// 없을 때만 :1.0 을 붙인다
+export function loraKeywordInsertion(parts, keyword) {
+  return parts && parts.hasWeight ? `lora:${keyword}` : `lora:${keyword}:1.0`;
+}
+
 export function firstDefaultAutocompleteIndexForRows(rows = []) {
   const index = rows.findIndex(row => canSelectAutocompleteRow(row));
   return index >= 0 ? index : -1;
 }
 
+const RATING_KEYS = ['g', 's', 'q', 'e'];
+
+/** 태그 정보 툴팁의 등급별 등장 횟수 줄(사용자 지정 2026-09-24). counts = [g, s, q, e].
+ *  카드 **맨 아래**(RELATED 다음) 칸: 'rating' 라벨 · 비율 막대 · 등급 칩(Quick Filter 등급 단추 색) + 수.
+ *  칩에 마우스를 올리면 정확한 수와 비율. 수가 없으면(표에 없는 태그) 칸을 그리지 않는다 - 0 과 '모름' 은 다르다. */
+export function ratingCountsHtml(counts, fmtCount = n => String(n)) {
+  if (!Array.isArray(counts) || counts.length < 4) return '';
+  const values = counts.slice(0, 4).map(n => Math.max(0, Number(n) || 0));
+  const total = values.reduce((sum, n) => sum + n, 0);
+  if (!total) return '';
+  const pct = n => `${(n / total * 100).toFixed(1)}%`;
+  const bar = RATING_KEYS.map((key, i) => values[i] > 0
+    ? `<span class="ttr-seg" data-r="${key}" style="width:${(values[i] / total * 100).toFixed(2)}%"></span>` : '').join('');
+  const cells = RATING_KEYS.map((key, i) =>
+    `<span class="ttr-cell${values[i] ? '' : ' is-zero'}" data-r="${key}" title="${key.toUpperCase()} ${values[i].toLocaleString('en-US')} (${pct(values[i])})">` +
+    `<b>${key.toUpperCase()}</b>${fmtCount(values[i])}</span>`).join('');
+  return '<div class="tag-tooltip-ratings"><span class="tag-tooltip-extra-label">rating</span>' +
+    `<span class="ttr-bar">${bar}</span><span class="ttr-cells">${cells}</span></div>`;
+}
+
 export function normalizeWebuiEscapedTagForLookup(text) {
   return String(text || '').replace(/\\([()])/g, '$1');
+}
+
+// 쉼표 조각 안의 **태그 자리** [start, end) - 앞뒤의 가중치 · 괄호 장식을 벗긴 곳.
+// 가중치 묶음 안의 쉼표가 조각을 `(a` · `here:1.15)` · `{a` · `smil}` 로 자르면, 예전 규칙(통째로 감싼 괄호 · 끝의
+// :가중치만)으로는 `here:1.15)` 가 그대로 질의가 되어 자동완성이 안 떴다(오래된 버그 - 제보 2026-09-29, NAI · WEBUI ·
+// ComfyUI 모두). 앞 = 공백 · NAI 가중치(1.2::) · 음수 강조의 - · ( { [ / 뒤 = 공백 · NAI 닫기(::) · ) } ] · :가중치.
+// 둥근 괄호는 **짝이 남을 때(또는 통째로 감쌀 때)만** 벗긴다 - `klee (genshin impact)` 의 괄호는 이름이다. 이스케이프
+// (`\(` · `\)`)는 셈하지 않는다(WEBUI · ComfyUI 의 이름). 괄호를 벗겨 글자가 안 남으면 두고(`:)` · `;)` 는 태그다),
+// 벗겨 빈 태그가 되는 가중치(`:3`)도 둔다.
+export function tokenCoreSpan(raw) {
+  const text = String(raw || '');
+  const worded = s => /[\p{L}\p{N}]/u.test(s);
+  const unclosed = s => {   // > 0 = 여는 괄호가 남는다, < 0 = 닫는 괄호가 남는다
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\') i += 1;
+      else if (s[i] === '(') depth += 1;
+      else if (s[i] === ')') depth -= 1;
+    }
+    return depth;
+  };
+  const wrapped = s => {    // 첫 ( 가 맨 끝의 ) 와 짝이다 - `(smile:1.2)`
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\') { i += 1; continue; }
+      if (s[i] === '(') depth += 1;
+      else if (s[i] === ')') depth -= 1;
+      if (depth <= 0 && i < s.length - 1) return false;
+    }
+    return depth === 0;
+  };
+  let start = 0;
+  let end = text.length;
+  while (start < end) {
+    const rest = text.slice(start, end);
+    const lead = /^(?:\s+|[+-]?(?:\d+(?:\.\d*)?|\.\d+)::|-(?=\())/.exec(rest);
+    if (lead) { start += lead[0].length; continue; }
+    if (/^[([{]/.test(rest) && worded(rest.slice(1))
+        && (rest[0] !== '(' || unclosed(rest) > 0 || wrapped(rest))) { start += 1; continue; }
+    const tail = /(?:\s+|::)$/.exec(rest);
+    if (tail) { end -= tail[0].length; continue; }
+    if (/[)\]}]$/.test(rest) && rest[rest.length - 2] !== '\\' && worded(rest.slice(0, -1))
+        && (!rest.endsWith(')') || unclosed(rest) < 0)) { end -= 1; continue; }
+    const weight = /:\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)$/.exec(rest);
+    if (weight && weight.index > 0) { end -= weight[0].length; continue; }
+    break;
+  }
+  return { start, end };
+}
+
+/** 슬래시 작은 창(/assist · /translate)이 돌려준 글을 캐럿 자리에 **앞뒤 태그와 쉼표로 이어** 넣을 글(사용자 지정 2026-10-01).
+ *  before = 캐럿 앞 글, after = 캐럿 뒤 글. 앞이 비었거나 쉼표 · 줄바꿈으로 끝나면 그대로(`a,` 처럼 붙어 있으면 한 칸), 태그로
+ *  끝나면 `, ` 로 가른다(기다리는 동안 글이 통째 바뀌면 태그 끝에 떨어진다 — `sky` + `cat` 이 `skycat` 이 됐다, Codex S1 ③).
+ *  뒤에 태그가 이어지면 `, ` 를 붙인다. 넣을 글 앞뒤의 쉼표 · 공백은 걷는다. 넣을 것이 없으면 '' */
+export function slashJoinText(before, after, text) {
+  const body = String(text || '').replace(/^[\s,]+|[\s,]+$/g, '');
+  if (!body) return '';
+  const head = String(before || '');
+  const lead = !head.trim() || /[,\n][ \t]*$/.test(head) ? (/,$/.test(head) ? ' ' : '') : ', ';
+  const rest = String(after || '');
+  const tail = !rest.trim() || /^\s*[,\n]/.test(rest) ? '' : ', ';
+  return `${lead}${body}${tail}`;
+}
+
+/** 작은 창이 답을 기다리는 동안 글이 바뀌었을 수 있다 — 넣을 자리를 다시 찾는다. 글이 그대로거나 캐럿 앞 글이 그대로면 그 자리,
+ *  캐럿 뒤 글이 그대로면 끝에서 같은 거리, 아니면 null(부르는 쪽이 지금 캐럿을 쓴다). ⚠️ 빈 앞 · 빈 뒤는 근거가 아니다 — 빈 글은
+ *  어디에나 맞아서, 통째 바뀐 글에도 '그대로' 로 읽었다(Codex S1 ③) */
+export function slashReanchor(valueAtOpen, caret, value) {
+  const was = String(valueAtOpen || '');
+  const now = String(value || '');
+  const at = Math.max(0, Math.min(Number(caret) || 0, was.length));
+  if (now === was) return at;
+  const head = was.slice(0, at);
+  if (head && now.startsWith(head)) return at;
+  const tail = was.slice(at);
+  if (tail && now.endsWith(tail)) return now.length - tail.length;
+  return null;
 }
 
 export function createTagAssistController({
@@ -93,12 +231,30 @@ export function createTagAssistController({
   fmtCount,
   catStyle,
   showToast,
+  openTagSearch = null,
+  getSlashCommands = null,       // app.js 가 주입하는 명령 레지스트리(호출 시점에 읽는다)
   getEventPresetPanel,
+  // LoRA 예약어 목록([{keyword, name, label, folder}]) - 관리형 ANIMA 가 아니면 null. app.js 가 LoRA 창에서 읽어 준다.
+  getLoraKeywords = null,
   // 태그 정보 툴팁(캐럿 위 태그 설명 + RELATED)을 억제할지 묻는 훅. Interactive 편집 팝업처럼
   // 화면을 이미 점유한 UI 위에 큰 툴팁이 겹치면 방해가 된다. 자동완성 드롭다운은 영향 없다.
   isTagInfoSuppressed = () => false,
+  // 설정 > 자동완성(사용자 지시 2026-11-07). false 면 후보 목록 · 태그 카드를 띄우지 않는다(실행 PC / 원격 판정은 app.js).
+  isAutocompleteEnabled = () => true,
+  // 손가락 기기의 후보 자리 - 'bottom'(키보드 위 띠) | 'caret'(PC 와 같음). 기기마다 저장 · 기본값은 app.js 가 정한다.
+  getTouchPlacement = () => 'bottom',
 }) {
   const tagTooltip = tooltip;
+  // 떠 있는 팝업의 원래 자리. 칸이 inlineHost 를 가지면 그 안으로 옮겨 붙이고(창 안 빈 곳에
+  // 그린다), 다른 칸으로 넘어가면 여기로 되돌린다.
+  const tooltipHome = tagTooltip ? tagTooltip.parentNode : null;
+
+  // 끄기는 프롬프트 칸에만 건다 - 검색칸(bindTagAssist 의 searchField: Search Keyword · 심층 검색 · 시퀀스 포함/제외)은
+  // 늘 켠다(Codex 리뷰 2026-11-07 P2-2). target 을 안 주면 지금 칸(acTarget)으로 판정한다.
+  function autocompleteOn(target = acTarget) {
+    if (target && target._acSearchField) return true;
+    try { return isAutocompleteEnabled() !== false; } catch (_) { return true; }
+  }
 
   /** 태그 정보 툴팁 억제 여부. 훅이 던져도 툴팁 로직이 죽지 않게 감싼다. */
   function suppressedTagInfo() {
@@ -117,6 +273,9 @@ export function createTagAssistController({
     }
   }
   let lastLookupTag = '';
+  // 조회를 보낸 입력칸 - 같은 태그라도 칸이 바뀌면 다시 조회한다(Codex 리뷰 F1: Negative 의 shirt 다음 메인의
+  // shirt 로 옮기면 조회를 건너뛰어 카드가 안 떴다. 메인만 추천 줄을 그리니 칸이 다르면 카드도 다르다).
+  let lastLookupTarget = null;
   let tagLookupTimer = null;
   let tagLookupReadOnly = false;
   let tagChipInfoTooltip = null;
@@ -124,8 +283,11 @@ export function createTagAssistController({
   let promptInfoAnchor = null;
   let lastPromptInfoRawTag = '';
   let acMode = false;
+  // 휴대폰 띠의 [ⓘ] - 태그 카드를 다 펴 보이는가(이 페이지 동안 기억 - 펴 두고 쓰는 사람은 계속 편다).
+  let dockExpanded = false;
   let acResults = [];
   let acSel = -1;
+  let renderedAcResults = null;   // 마지막으로 그린 후보 배열 - 같은 배열을 다시 그리면 스크롤 자리를 지킨다
   let acTimer = null;
   let acTranslationTimer = null;
   let visibleTranslatedAutocompleteQuery = '';
@@ -134,6 +296,12 @@ export function createTagAssistController({
   let lastTranslationRequestQuery = '';
   let lastTranslationRequestId = '';
   let autocompleteTranslationRequestSeq = 0;
+  // 자동완성 색인이 '준비 중' 이라는 답(첫 기동 · 태그 데이터 설치 직후, 09-27)을 받았을 때 같은 질의 ·
+  // 같은 태그를 잠시 뒤 다시 묻는 타이머. 백엔드는 색인을 뒤에서 만들며 기다리지 않고 곧바로 답한다.
+  let acPendingTimer = null;
+  let acPendingTries = 0;
+  let tagLookupRetryTimer = null;
+  let tagLookupRetryTries = 0;
   let acTarget = null;
   let presetAutocompleteMeta = null;
   let presetEventContext = {ratingId: 's', personId: '1girl_solo'};
@@ -300,12 +468,76 @@ export function createTagAssistController({
     renderAutocomplete();
   }
 
+  /** 떠 있는 팝업을 리모컨 층 위로 올릴지 정한다.
+   *
+   *  ⚠️ 리모컨 창(10150)·보조 판(10193)은 기본 팝업 층(2230)보다 훨씬 위다 - 그 판에
+   *     사는 칸의 팝업을 그대로 두면 **판 뒤에 숨어 아예 안 보인다**(실측).
+   *  ⚠️ 태그 **정보** 툴팁 경로는 `acTarget` 을 비워 둔다 - 그래서 초점도 함께 본다.
+   *     실제로 정보 툴팁만 판 뒤로 숨는 것을 화면에서 봤다.
+   *  메인 프롬프트의 팝업까지 올리지는 않는다(창을 끌 때 유령·제목 툴팁과 순서가 엉킨다). */
+  /** 칸이 **창 안에 붙여 그리기**를 원하면 **태그 정보 카드**를 그 자리로 옮긴다(Search 창: 하단의 비어 있는 공간).
+   *
+   *  ⚠️ 자동완성 목록(acMode)은 옮기지 않는다 - 예전처럼 입력칸 아래 떠 있는 드롭다운이다(사용자 정정
+   *     2026-09-25: "Autocomplete 메뉴 자체는 기존 사양. 하단 UI 는 이미 선택된 태그에 대해"). 목록과 카드가
+   *     같은 요소라, 모드가 바뀔 때마다 여기서 자리를 다시 정한다.
+   *
+   *  ⚠️ 판단 기준은 **요소가 지금 어디 붙어 있나**다(플래그가 아니다). 창이 innerHTML 로 다시 그려지면
+   *     자리째 사라져 팝업이 문서에서 떨어져 나가는데, 그때도 다음 호출에서 원래 자리로 돌아온다.
+   *  돌려주는 값 = 붙여 그리는 자리(없으면 null = 예전처럼 떠 있는 팝업). */
+  function syncTooltipHost() {
+    if (!tagTooltip) return null;
+    const target = acTarget || document.activeElement;
+    const host = acMode ? null : target?._tagAssistInlineHost;
+    if (host && host.isConnected) {
+      if (tagTooltip.parentNode !== host) host.appendChild(tagTooltip);
+      tagTooltip.classList.add('inline-host');
+      return host;
+    }
+    tagTooltip.classList.remove('inline-host');
+    if (tooltipHome && tagTooltip.parentNode !== tooltipHome) tooltipHome.appendChild(tagTooltip);
+    return null;
+  }
+
+  function syncTooltipLayer() {
+    if (!tagTooltip) return;
+    const host = acTarget || document.activeElement;
+    // .pe-popup = PE 보조 창(프리셋 관리 · Setting & Preview ...). 떠 있는 창들 위 층(--z-drag-panel-side)에 산다(2026-10-15).
+    const on = !!host?.closest?.('.rctl-side, .dragpanel, .pe-popup');
+    tagTooltip.classList.toggle('drag-panel-target', on);
+    tagChipInfoTooltip?.classList.toggle('drag-panel-target', on);
+    promptInfoTooltip?.classList.toggle('drag-panel-target', on);
+  }
+
   function syncTooltipSide() {
     if (!tagTooltip) return;
+    if (!acMode && acTarget?._tagAssistInlineHost) { tagTooltip.classList.remove('left-side'); return; }
     tagTooltip.classList.toggle('feature-modal-target', !!acTarget?.closest?.('.char-bench'));
+    syncTooltipLayer();
     if (window.innerWidth < 768) return;
+    // 캐릭터 퀵 패널(Result 위 C1 · C2 …)의 프롬프트 칸: 카드는 보통 패널 + Find/필터 오른쪽에 뜬다. 거기 자리가
+    // 모자랄 때만 왼쪽 프롬프트 자리로 보낸다(사용자 제보 · 결정 2026-10-23) - 그대로 두면 기본 자리(뷰어 왼쪽 위 = 그 패널)로
+    // 떨어져 치고 있는 칸을 덮었다.
+    const inQuickPanel = !!acTarget?.closest?.('.cq-float') && !quickPanelHasRoomBeside();
     const inModule = acTarget && acTarget.closest('.module-popup, .refine-popup, .tag-filter-popup');
-    tagTooltip.classList.toggle('left-side', !!inModule);
+    tagTooltip.classList.toggle('left-side', !!inModule || inQuickPanel);
+  }
+
+  // 캐릭터 퀵 패널이 펼쳐져 있으면 그 상자(.cq-box)의 오른쪽 끝. Find · 필터 단추는 카드가 덮어도 된다(사용자 지정
+  // 2026-10-23) - 지킬 것은 치고 있는 칸뿐이다. 접혀 있거나 없으면 null.
+  const TAG_CARD_SIDE_GAP = 22;
+  const TAG_CARD_MIN_WIDTH = 320;
+  const TAG_CARD_SAFE_GAP = 10;
+  function quickPanelRight() {
+    const box = document.querySelector('.cq-float.open .cq-box.is-open')?.getBoundingClientRect();
+    if (!box || box.width <= 0 || box.height <= 0) return null;
+    return box.right;
+  }
+
+  function quickPanelHasRoomBeside() {
+    const right = quickPanelRight();
+    if (right === null) return true;
+    const viewportWidth = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+    return right + TAG_CARD_SIDE_GAP + TAG_CARD_MIN_WIDTH + TAG_CARD_SAFE_GAP <= viewportWidth;
   }
 
   function clearAutocompletePositionStyles() {
@@ -315,6 +547,7 @@ export function createTagAssistController({
     tagTooltip.style.removeProperty('right');
     tagTooltip.style.removeProperty('max-width');
     tagTooltip.style.removeProperty('max-height');
+    tagTooltip.style.removeProperty('width');
   }
 
   function copyCaretMirrorStyle(source, mirror) {
@@ -377,6 +610,86 @@ export function createTagAssistController({
     return point;
   }
 
+  // ── 휴대폰 = 키보드 바로 위 띠(사용자 지정 2026-11-06) ─────────────────────────────────────────
+  // 손가락 기기에서는 자동완성 후보와 태그 카드를 **보이는 화면의 맨 아래**(= 화상 키보드 바로 위)에 붙인다.
+  // 커서 밑에 뜨던 후보는 키보드에 가렸고, 위에 붙던 카드는 치고 있는 칸을 덮었다.
+  //  - 후보 = 옆으로 미는 알약 한 줄 + 그 위 한 줄 설명.
+  //  - 카드 = 한 줄 설명 + 관련 칩 한 줄. [ⓘ] 를 누르면 RELATED · RATING 까지 다 편다.
+  // 마우스 기기(PC)는 그대로다. 프리셋 · 덩어리(chunk) 팝업은 제 모양이 따로 있어 건드리지 않는다.
+  function isPhoneDockSurface() {
+    if (!tagTooltip?.classList.contains('open')) return false;
+    if (tagTooltip.classList.contains('preset-event-mode') || tagTooltip.classList.contains('chunk-ac-mode')) return false;
+    // 자리는 설정 > 자동완성 > [터치 기기에서 후보 위치] 가 정한다(기기마다 저장). 기본값은 app.js 가 기기로 고른다 -
+    // 터치 화면 윈도 노트북 · 태블릿(ASUS Z Flow 등)도 coarse / hover:none 으로 잡혀 2.0.68 에서 후보가 맨 아래로 갔다
+    // (사용자 제보 2026-11-07). 그래서 윈도 기본 = 커서 옆, 나머지 = 화면 아래. 8인치 윈도 태블릿은 화면 아래로 바꿔 쓴다.
+    let placement = 'bottom';
+    try { placement = getTouchPlacement() === 'caret' ? 'caret' : 'bottom'; } catch (_) { /* 기본 */ }
+    if (placement !== 'bottom') return false;
+    try {
+      return window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setPhoneDock(on) {
+    if (!tagTooltip) return false;
+    if (on) {
+      tagTooltip.classList.add('phone-dock');
+      tagTooltip.classList.remove('left-side');
+      return true;
+    }
+    if (tagTooltip.classList.contains('phone-dock')) {
+      tagTooltip.classList.remove('phone-dock', 'dock-collapsed', 'dock-expanded');
+      tagTooltip.style.removeProperty('width');
+    }
+    return false;
+  }
+
+  function positionDockedTooltip() {
+    const vv = window.visualViewport;
+    const viewTop = vv ? vv.offsetTop : 0;
+    const viewLeft = vv ? vv.offsetLeft : 0;
+    const viewWidth = vv ? vv.width : window.innerWidth;
+    const viewHeight = vv ? vv.height : window.innerHeight;
+    // 접고 펴기는 태그 카드에만. '자동완성 준비 중…' 안내는 acMode 가 꺼져 있어도 ac-mode 판이다 - 변수로 가르면
+    // 접힌 카드 규칙이 그 안내까지 숨겨 빈 띠가 됐다(Codex 리뷰 2026-11-06).
+    const isCard = !tagTooltip.classList.contains('ac-mode');
+    const expanded = isCard && dockExpanded;
+    tagTooltip.classList.toggle('dock-collapsed', isCard && !dockExpanded);
+    tagTooltip.classList.toggle('dock-expanded', expanded);
+    const maxHeight = Math.max(80, Math.round(viewHeight * (expanded ? 0.5 : 0.4)));
+    tagTooltip.style.left = `${Math.round(viewLeft)}px`;
+    tagTooltip.style.right = 'auto';
+    tagTooltip.style.width = `${Math.round(viewWidth)}px`;
+    tagTooltip.style.maxWidth = `${Math.round(viewWidth)}px`;
+    tagTooltip.style.maxHeight = `${maxHeight}px`;
+    // 폭 · 상한을 먼저 걸고 잰다 - 바닥을 보이는 화면 맨 아래(키보드 윗변)에 맞춘다.
+    const height = Math.min(maxHeight, tagTooltip.getBoundingClientRect().height || 0);
+    tagTooltip.style.top = `${Math.round(viewTop + viewHeight - height)}px`;
+  }
+
+  // 키보드가 오르내리거나 화면이 밀리면 보이는 화면이 바뀐다 - 띠를 따라 붙인다.
+  function onDockViewportChange() {
+    if (tagTooltip?.classList.contains('phone-dock') && tagTooltip.classList.contains('open')) positionDockedTooltip();
+  }
+  window.visualViewport?.addEventListener('resize', onDockViewportChange);
+  window.visualViewport?.addEventListener('scroll', onDockViewportChange);
+  // 띠의 빈 곳을 눌러도 입력칸이 초점을 잃지 않게(잃으면 키보드가 내려가며 띠도 닫힌다).
+  tagTooltip?.addEventListener('mousedown', event => {
+    if (tagTooltip.classList.contains('phone-dock') && !event.target.closest?.('input, textarea, select')) {
+      event.preventDefault();
+    }
+  });
+
+  // 접힌 카드에 남길 칩 한 줄 - 맨 앞의 관계 줄(implies · related · 추천 줄의 첫 줄).
+  function markDockStrip(root) {
+    const strip = root.querySelector(':scope > .tag-tooltip-extra:not(.char-details-row), .tag-reco .tag-reco-row');
+    if (!strip) return;
+    strip.classList.add('tt-dock-strip');
+    if (strip.parentElement && strip.parentElement !== root) strip.parentElement.classList.add('tt-dock-strip-host');
+  }
+
   function positionAutocompleteTooltip() {
     if (!tagTooltip) return;
     const target = acTarget || promptEdit;
@@ -420,11 +733,35 @@ export function createTagAssistController({
   }
 
   function positionTagTooltip() {
+    if (syncTooltipHost()) {
+      setPhoneDock(false);
+      // 창 안 자리에서는 흐름대로 놓인다 - 떠 있는 팝업의 좌표·상한을 전부 걷는다.
+      clearAutocompletePositionStyles();
+      for (const name of ['--tag-tooltip-top', '--tag-tooltip-left', '--tag-tooltip-max-width', '--tag-tooltip-max-height']) {
+        tagTooltip.style.removeProperty(name);
+      }
+      tagTooltip.classList.remove('left-side');
+      // ⚠️ 층 맞추기는 **건너뛰지 않는다.** 카드 자체는 창 안이라 층이 필요 없지만, 카드 칩에 올리면
+      //    뜨는 칩 설명 말풍선·읽기 전용 카드는 여전히 떠 있는 요소다 - 여기서 돌아가 버리면 그것들이
+      //    기본 층(2230)에 남아 창(10150~) **뒤에** 깔린다(사용자 제보 2026-09-25).
+      syncTooltipLayer();
+      return;
+    }
+    syncTooltipLayer();
+    if (setPhoneDock(isPhoneDockSurface())) {
+      positionDockedTooltip();
+      return;
+    }
     if (acMode) {
       positionAutocompleteTooltip();
       return;
     }
     clearAutocompletePositionStyles();
+    // 캐릭터 퀵 패널 칸이면 **놓을 때마다** 좌우를 다시 정한다 - 카드를 연 채 창을 줄이면 오른쪽 자리가 사라져 패널 위로
+    // 떨어지고, 넓히면 쓸데없이 왼쪽에 남았다(Codex 리뷰 2026-10-23). syncTooltipSide 와 같은 판정.
+    if (tagTooltip && acTarget?.closest?.('.cq-float') && window.innerWidth >= 768) {
+      tagTooltip.classList.toggle('left-side', !quickPanelHasRoomBeside());
+    }
     if (!tagTooltip || window.innerWidth < 768) {
       tagTooltip?.style.removeProperty('--tag-tooltip-top');
       tagTooltip?.style.removeProperty('--tag-tooltip-left');
@@ -447,6 +784,31 @@ export function createTagAssistController({
       : viewportTop + 44;
     let top = Math.max(viewportTop + safeGap, safeTop);
     let maxHeight = Math.max(180, viewportHeight - (top - viewportTop) - safeGap);
+
+    // **Assist 창 안 편집칸이면 그 창 바로 왼쪽, 편집칸 높이에 붙인다**(사용자 지정 2026-09-28). 기본 자리(뷰어 왼쪽 위)는
+    // Assist 창이 떠 있는 곳이라 창 머리를 덮었고, 왼쪽 프롬프트 영역(left-side)에 두니 메인 프롬프트에 붙은 것처럼 보였다.
+    // 창 왼쪽에 280px 가 안 남으면 기본 자리로. Interactive 의 씬 태그 판 자리보다 먼저 본다 — 뒤에 두니 Interactive 에서는
+    // 판 위에 붙었다(Codex 11차 R9).
+    const assistBox = acTarget?.closest?.('.as-overlay');
+    if (assistBox) {
+      const box = assistBox.getBoundingClientRect();
+      const room = box.left - 8 - safeGap;
+      if (room >= 280) {
+        const wCeil = Math.min(560, room);
+        const bottom = viewportTop + viewportHeight - safeGap;
+        tagTooltip.style.setProperty('--tag-tooltip-max-width', `${Math.round(wCeil)}px`);
+        tagTooltip.style.setProperty('--tag-tooltip-max-height', `${Math.round(bottom - (viewportTop + safeGap))}px`);
+        const measured = tagTooltip.getBoundingClientRect();
+        const w = Math.min(measured.width || wCeil, wCeil);
+        const h = Math.min(measured.height || 220, bottom - (viewportTop + safeGap));
+        const anchorTop = acTarget.getBoundingClientRect().top;
+        const tipTop = Math.max(viewportTop + safeGap, Math.min(anchorTop, bottom - h));
+        tagTooltip.style.setProperty('--tag-tooltip-top', `${Math.round(tipTop)}px`);
+        tagTooltip.style.setProperty('--tag-tooltip-left', `${Math.round(box.left - 8 - w)}px`);
+        tagTooltip.style.setProperty('--tag-tooltip-max-height', `${Math.round(bottom - tipTop)}px`);
+        return;
+      }
+    }
 
     // **Interactive 에서는 씬 태그 판 바로 위에 붙인다**(사용자 지정 2026-08-11).
     // 기본 자리는 화면 맨 위인데, Interactive 는 태그를 다루는 손이 아래쪽 씬 태그
@@ -513,10 +875,9 @@ export function createTagAssistController({
     //
     //    **펼쳐진 때만** 비켜선다(`.cq-box.is-open`). 접혀 있으면 머리줄 한 칸이라
     //    가릴 슬롯이 없다 - 그때까지 밀면 원래 자리를 괜히 잃는다.
-    const quickPanel = document.querySelector('.cq-float.open .cq-box.is-open');
-    const quickRect = quickPanel?.getBoundingClientRect();
-    if (quickRect && quickRect.width > 0 && quickRect.height > 0) {
-      const beside = quickRect.right + sideGap;
+    const quickRight = quickPanelRight();
+    if (quickRight !== null) {
+      const beside = quickRight + sideGap;
       if (beside + 320 + safeGap <= viewportWidth) left = Math.max(left, beside);
     }
     const availableWidth = viewerRect
@@ -539,6 +900,20 @@ export function createTagAssistController({
 
   function hidePromptInfoTooltip() {
     if (promptInfoTooltip) promptInfoTooltip.classList.remove('open');
+  }
+
+  /** 읽기 전용 정보 카드를 창 안 자리(host)에 붙여 그리거나(Tag Filter 층의 아래 빈 자리 - 칩을 누를 때),
+   *  host 가 없으면 예전처럼 문서에 떠 있게 되돌린다. */
+  function placePromptInfoTooltip(host) {
+    const popup = ensurePromptInfoTooltip();
+    if (host && host.isConnected) {
+      if (popup.parentNode !== host) host.appendChild(popup);
+      popup.classList.add('inline-host');
+      for (const name of ['left', 'top', 'maxWidth', 'maxHeight']) popup.style[name] = '';
+      return;
+    }
+    popup.classList.remove('inline-host');
+    if (popup.parentNode !== document.body) document.body.appendChild(popup);
   }
 
   function copyTextFallback(text) {
@@ -581,6 +956,7 @@ export function createTagAssistController({
 
   function positionPromptInfoTooltip() {
     if (!promptInfoTooltip || !promptInfoTooltip.classList.contains('open')) return;
+    if (promptInfoTooltip.classList.contains('inline-host')) return;   // 창 안 자리 - 흐름대로 놓인다
     const panel = document.getElementById('resultInfoPanel');
     const header = panel?.querySelector('.result-info-header');
     const label = header?.querySelector('span');
@@ -623,7 +999,7 @@ export function createTagAssistController({
     return infoMap[key] || infoMap[key.toLowerCase()] || null;
   }
 
-  function renderTooltipExtraTag(tag, infoMap, extraClass = '') {
+  function renderTooltipExtraTag(tag, infoMap, extraClass = '', extraAttrs = '') {
     const tagText = String(tag || '');
     const info = extraTagInfoFor(infoMap, tagText);
     const desc = info?.desc || '';
@@ -637,6 +1013,7 @@ export function createTagAssistController({
       `class="${classes.join(' ')}"`,
       `data-insert="${escHtml(tagText)}"`,
     ];
+    if (extraAttrs) attrs.push(extraAttrs);
     if (desc) {
       attrs.push(`data-tooltip-title="${escHtml(info.tag || tagText)}"`);
       attrs.push(`data-tooltip-desc="${escHtml(desc)}"`);
@@ -733,6 +1110,7 @@ export function createTagAssistController({
     window.clearTimeout(tagLookupTimer);
     tagTooltip.classList.remove('open', 'ac-mode', 'left-side', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
     const promptPopup = ensurePromptInfoTooltip();
+    placePromptInfoTooltip(lookupOptions?.host || null);
     promptPopup.innerHTML = '<div class="tag-tooltip-main"><span class="tag-tooltip-tag">loading...</span></div>';
     promptPopup.classList.add('open');
     positionPromptInfoTooltip();
@@ -1274,6 +1652,12 @@ export function createTagAssistController({
     const title = anchor.dataset.tooltipTitle || anchor.dataset.insert || '';
     const chipTooltip = ensureTagChipInfoTooltip();
     chipTooltip.classList.toggle('feature-modal-target', !!acTarget?.closest?.('.char-bench'));
+    // 층은 **올린 칩이 어디 사는가**로 정한다. 말풍선은 처음 올릴 때 만들어져서, 카드를 그릴 때 돈
+    // syncTooltipLayer 는 그것을 못 봤다 - 창(리모컨·Search 창) 안 카드의 칩 설명이 기본 층(2230)에 떠
+    // 창 **뒤에** 깔렸다(사용자 제보 2026-09-25). 떠 있는 카드의 칩이면 초점 칸이 창 안인지 본다.
+    const inPanel = '.rctl-side, .dragpanel, .pe-popup';
+    chipTooltip.classList.toggle('drag-panel-target', !!anchor.closest?.(inPanel)
+      || !!(acTarget || document.activeElement)?.closest?.(inPanel));
     chipTooltip.innerHTML =
       `<div class="tag-chip-info-title">${escHtml(title)}</div>` +
       (meta ? `<div class="tag-chip-info-meta">${escHtml(meta)}</div>` : '') +
@@ -1299,9 +1683,15 @@ export function createTagAssistController({
       ? Number(source.pos)
       : (textarea.selectionStart != null ? textarea.selectionStart : -1);
     if (pos < 0 || text.length === 0) return null;
-    let start = text.lastIndexOf(',', pos - 1) + 1;
-    let end = text.indexOf(',', pos);
-    if (end === -1) end = text.length;
+    // 경계는 쉼표 **와 줄바꿈**이다(하이라이터의 `[,\n]` 과 같은 규칙). 쉼표만 보면
+    // 줄 끝에서 친 `klee (g` 가 다음 줄의 주석(`#포즈/동작:`)까지 삼켜, 한글 질의로
+    // 포즈 태그와 번역 힌트가 나오고 후보를 고르면 주석 줄이 지워졌다(제보 2026-09-26).
+    let start = Math.max(text.lastIndexOf(',', pos - 1), text.lastIndexOf('\n', pos - 1)) + 1;
+    let end = text.length;
+    for (const mark of [',', '\n']) {
+      const at = text.indexOf(mark, pos);
+      if (at !== -1 && at < end) end = at;
+    }
     while (start < end && /\s/.test(text[start])) start++;
     let rawEnd = end;
     while (rawEnd > start && /\s/.test(text[rawEnd - 1])) rawEnd--;
@@ -1318,14 +1708,15 @@ export function createTagAssistController({
     if (closeMark) rawEnd -= closeMark[0].length;
     const raw = text.substring(start, rawEnd);
     if (!raw || raw.startsWith('#')) return null;
-    let stripped = stripAutocompleteTokenDecorators(raw);
-    while (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)::\s*/.test(stripped)) {
-      stripped = stripped.replace(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)::\s*/, '');
-    }
-    stripped = stripped.replace(/\s*::$/, '');
-    stripped = stripped.trim();
+    // 태그 자리 - 가중치 묶음 안의 조각이어도(`(a, here:1.15)` · `{a, smil}` · `2::a, b ::`) 앞뒤 장식을 벗긴다
+    const span = tokenCoreSpan(raw);
+    const stripped = normalizeWebuiEscapedTagForLookup(raw.slice(span.start, span.end)).trim();
     if (!stripped) return null;
-    return { raw, stripped, start, end: rawEnd };
+    // 캐럿이 태그 밖의 장식 위다 - 가중치 숫자(`here:1.1|5`) · NAI 앞머리(`0.|7::`) · `::` 뒤. 후보 창은 이때 뜨지
+    // 않는다(옛 데스크톱 자동완성의 is_weight_value 와 같은 규칙). 태그 뒤의 공백 · 닫는 괄호만 지났으면 아직 그 태그다.
+    const caretOutsideTag = (pos >= start && pos < start + span.start)
+      || /[^\s)\]}]/.test(text.slice(start + span.end, pos));
+    return { raw, stripped, start, end: rawEnd, coreStart: span.start, coreEnd: span.end, caretOutsideTag };
   }
 
   function getImeState(textarea) {
@@ -1351,28 +1742,9 @@ export function createTagAssistController({
   }
 
   function stripAutocompleteTokenDecorators(raw) {
-    let stripped = raw.trim();
-    if (stripped.startsWith('-(')) {
-      stripped = stripped.substring(1);
-    }
-    while (stripped.startsWith('(') && stripped.endsWith(')') && hasWrappingParentheses(stripped)) {
-      stripped = stripped.substring(1, stripped.length - 1).trim();
-    }
-    stripped = stripped.replace(/:\d+(?:\.\d+)?$/, '').trim();
-    stripped = normalizeWebuiEscapedTagForLookup(stripped).trim();
-    return stripped;
-  }
-
-  function hasWrappingParentheses(text) {
-    let depth = 0;
-    for (let i = 0; i < text.length; i++) {
-      const char = text[i];
-      if (char === '(') depth += 1;
-      else if (char === ')') depth -= 1;
-      if (depth === 0 && i < text.length - 1) return false;
-      if (depth < 0) return false;
-    }
-    return depth === 0;
+    const text = String(raw || '');
+    const span = tokenCoreSpan(text);
+    return normalizeWebuiEscapedTagForLookup(text.slice(span.start, span.end)).trim();
   }
 
   function getTagAtCursor(textarea) {
@@ -1380,14 +1752,24 @@ export function createTagAssistController({
     return info ? info.stripped : '';
   }
 
+  // 메인 입력칸 조회 = 추천 줄 + 추천 프롬프트. 추천 프롬프트의 맥락으로 그 칸의 **명확한 태그**를 싣는다
+  // (promptTagList - 자연어 문장 · 와일드카드는 뺀다). 다른 칸(Prefix/Postfix 등)은 추천도 맥락도 없다.
+  function tagLookupRequest(tag, target) {
+    return target === promptEdit
+      ? {type: 'tag_lookup', tag, recommend: true, prompt_tags: promptTagList(target.value)}
+      : {type: 'tag_lookup', tag, recommend: false};
+  }
+
   function checkTagHint() {
     if (acMode) return;
+    if (!autocompleteOn(acTarget || promptEdit)) { closeTagInfoTooltips(); lastLookupTag = ''; return; }
     // 호스트가 억제 중이면 조회 자체를 하지 않는다(WS 왕복도 아낀다).
     if (suppressedTagInfo()) { closeTagInfoTooltips(); lastLookupTag = ''; return; }
     const target = acTarget || promptEdit;
     const tag = getTagAtCursor(target);
-    if (tag === lastLookupTag) return;
+    if (tag === lastLookupTag && target === lastLookupTarget) return;
     lastLookupTag = tag;
+    lastLookupTarget = target;
     tagLookupReadOnly = false;
     hidePromptInfoTooltip();
     if (!tag) {
@@ -1399,15 +1781,18 @@ export function createTagAssistController({
     tagTooltip.classList.remove('open', 'ac-mode', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
     window.clearTimeout(tagLookupTimer);
     tagLookupTimer = window.setTimeout(() => {
+      if (!autocompleteOn(target)) return;                 // 기다리는 사이에 꺼졌다
       if (isLocalPresetQuery(tag)) {
         void lookupPresetEventTokenInfo(tag, {readOnly: false});
         return;
       }
-      sendWs({type: 'tag_lookup', tag});
+      // 유형별 추천 줄은 메인 입력칸에서만 그린다 - 그 조회에만 recommend 를 싣는다.
+      sendWs(tagLookupRequest(tag, target));
     }, 200);
   }
 
   function openPresetAutocompleteAtCursor(textarea) {
+    if (!autocompleteOn(textarea || acTarget || promptEdit)) return false;
     const target = textarea || acTarget || promptEdit;
     const info = getActiveTokenInfo(target);
     if (!info || !isLocalPresetQuery(info.stripped)) return false;
@@ -1424,6 +1809,12 @@ export function createTagAssistController({
 
   function onTagLookupResult(m) {
     if (acMode) return;
+    if (m.pending) {
+      scheduleTagLookupRetry(m.tag);
+      return;
+    }
+    window.clearTimeout(tagLookupRetryTimer);
+    tagLookupRetryTries = 0;
     // 조회를 보낸 뒤 억제 상태가 됐거나 응답이 늦게 도착한 경우에도 띄우지 않는다.
     if (suppressedTagInfo() && !tagLookupReadOnly) { closeTagInfoTooltips(); return; }
     hideTagChipInfoTooltip();
@@ -1443,15 +1834,32 @@ export function createTagAssistController({
       `<span class="tag-tooltip-count">${fmtCount(m.count || 0)}</span>` +
       (groupText ? ` <span class="tag-tooltip-group">${escHtml(groupText)}</span>` : '') +
       (m.desc ? `<span class="tag-tooltip-desc">${escHtml(m.desc)}</span>` : '') +
+      // 휴대폰 띠에서만 보인다(CSS) - 접힌 카드를 다 편다.
+      '<button type="button" class="tt-dock-more" data-dock-more aria-label="태그 정보 더 보기">ⓘ</button>' +
       '</div>';
     if (m.implications && m.implications.length) {
       html += '<div class="tag-tooltip-extra"><span class="tag-tooltip-extra-label">implies</span>' +
         m.implications.map(t => renderTooltipExtraTag(t, extraTagInfo)).join('') + '</div>';
     }
-    if (m.related && m.related.length) {
+    // 메인 입력칸이면 관계 팩의 유형별 추천 줄(Siblings·Variations·State…)이 옛 related 줄을 대신한다.
+    // 팩에 없는 태그거나 권할 칩이 모두 이미 프롬프트에 있으면 옛 줄로 돌아간다.
+    const recoTarget = acTarget || promptEdit;
+    const recoHtml = (!tagLookupReadOnly && recoTarget === promptEdit && Array.isArray(m.recommend?.groups))
+      ? recommendRowsHtml(m.recommend.groups, {
+        present: promptTagSet(recoTarget.value),
+        current: m.tag,
+        renderChip: (t, cls, attrs) => renderTooltipExtraTag(t, extraTagInfo, cls, attrs),
+        fill: m.recommend?.fill,
+      })
+      : '';
+    if (recoHtml) {
+      html += recoHtml;
+    } else if (m.related && m.related.length) {
       html += '<div class="tag-tooltip-extra"><span class="tag-tooltip-extra-label">related</span>' +
         m.related.map(t => renderTooltipExtraTag(t, extraTagInfo)).join('') + '</div>';
     }
+    // 등급별 등장 횟수 - 관계 칸들 다음(사용자 지정: RELATED 아래), 캐릭터 상세보다 앞.
+    html += ratingCountsHtml(m.rating_counts, fmtCount);
     if (tagLookupReadOnly) {
       const copyText = lastPromptInfoRawTag || m.tag;
       html += '<div class="tag-tooltip-copy-row">' +
@@ -1486,6 +1894,13 @@ export function createTagAssistController({
     tooltipRoot.innerHTML = html;
     tooltipRoot.classList.remove('ac-mode');
     tooltipRoot.classList.add('open');
+    markDockStrip(tooltipRoot);
+    tooltipRoot.querySelector('[data-dock-more]')?.addEventListener('mousedown', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      dockExpanded = !dockExpanded;
+      if (tooltipRoot === tagTooltip) positionTagTooltip();
+    });
     if (tagLookupReadOnly) {
       tagTooltip.classList.remove('open', 'ac-mode', 'left-side', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
       positionPromptInfoTooltip();
@@ -1507,10 +1922,11 @@ export function createTagAssistController({
         const target = acTarget || promptEdit;
         const info = getActiveTokenInfo(target);
         if (!info) return;
-        const text = target.value;
         const _st = target.scrollTop, _sl = target.scrollLeft; // value 재대입 scrollTop 리셋 → 복원
-        target.value = text.substring(0, info.end) + ', ' + tag + text.substring(info.end);
-        const newPos = info.end + 2 + tag.length;
+        // 추천 칩의 data-op="replace"(Siblings·Variations·no X) 는 지금 태그를 갈아 끼운다. 나머지는 뒤에 더한다.
+        const next = applyRecommendation(target.value, info, tag, el.dataset.op === 'replace' ? 'replace' : 'add');
+        target.value = next.text;
+        const newPos = next.caret;
         target.selectionStart = target.selectionEnd = newPos;
         target.focus({ preventScroll: true }); // 복원 전 focus(미포커스 시 재스크롤 방지, Codex)
         target.scrollTop = _st; target.scrollLeft = _sl; // 긴 프롬프트 스크롤 점프 방지
@@ -1518,6 +1934,23 @@ export function createTagAssistController({
         else fireModuleOninput(target);
         lastLookupTag = '';
         checkTagHint();
+      });
+    });
+    // 유형 단추 = 그 유형의 칸을 펴고, 다시 누르면 접는다. 한 번에 한 유형만(다른 단추를 누르면 그리로 바뀐다).
+    // 칸은 단추 줄 아래라 펴도 단추가 제자리다. 포커스는 입력칸에 남긴다(mousedown 기본 동작을 막는다).
+    tooltipRoot.querySelectorAll('[data-reco-tab]').forEach(el => {
+      el.addEventListener('mousedown', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const box = el.closest('.tag-reco');
+        if (!box) return;
+        const open = !el.classList.contains('is-active');
+        const key = el.dataset.recoTab;
+        box.querySelectorAll('[data-reco-tab]').forEach(tab => tab.classList.toggle('is-active', open && tab === el));
+        box.querySelectorAll('[data-reco-panel]').forEach(panel => {
+          panel.classList.toggle('is-open', open && panel.dataset.recoPanel === key);
+        });
+        if (!tagLookupReadOnly) positionTagTooltip();
       });
     });
     const tagCopyBtn = tooltipRoot.querySelector('.tag-tooltip-copy-btn');
@@ -1550,11 +1983,17 @@ export function createTagAssistController({
       lower.startsWith('__') ||
       lower.startsWith('$') ||
       lower.startsWith('vibe:') ||
+      lower.startsWith('ref:') ||
       lower.startsWith('preset:')
     )) return query;
-    for (const namespace of ['artist', 'character']) {
+    // ⚠️ 막는 것은 **콜론까지 친 빈 namespace** 뿐이다(`artist:` 하나만 덜렁).
+    //    예전에는 `prefix.startsWith(lower)` 로 접두어의 **앞부분**까지 막아서,
+    //    `art`·`arti`·`artist` 는 물론 `charm`·`charcoal` 같은 평범한 낱말도
+    //    검색이 아예 안 나갔다(`artist collaboration` 은 여덟 글자째에야 떴다).
+    //    치는 중에 낱말 후보가 잠깐 보이는 것이 죽은 칸보다 낫다.
+    for (const namespace of ['artist', 'character', 'copyright']) {
       const prefix = namespace + ':';
-      if (prefix.startsWith(lower) && lower.length >= 2) return '';
+      if (lower === prefix) return '';
       if (lower.startsWith(prefix)) {
         const suffix = query.slice(prefix.length).trim();
         return suffix ? query : '';
@@ -1571,6 +2010,7 @@ export function createTagAssistController({
     return lower.startsWith('__') ||
       lower.startsWith('$') ||
       lower.startsWith('vibe:') ||
+      lower.startsWith('ref:') ||
       lower.startsWith('preset:');
   }
 
@@ -1614,6 +2054,51 @@ export function createTagAssistController({
     hideTagChipInfoTooltip();
     tagTooltip.classList.remove('open', 'ac-mode', 'chunk-ac-mode', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
     clearAutocompletePositionStyles();
+  }
+
+  const AC_PENDING_RETRY_MS = 700;
+  // 42초까지. 색인은 느린 PC 에서도 그 안에 끝난다(09-27 실측: 개발 PC 8초 · 클린 PC 약 15초).
+  const AC_PENDING_RETRY_MAX = 60;
+
+  function stopAutocompletePendingRetry() {
+    window.clearTimeout(acPendingTimer);
+    acPendingTimer = null;
+    acPendingTries = 0;
+  }
+
+  // '자동완성 준비 중…' 한 줄을 보이고 같은 질의를 잠시 뒤 다시 묻는다. 목록이 아니라 안내라 acMode 는 끈다 -
+  // 빈 목록을 ↑↓ · Enter 가 고르지 않게(결과가 오면 applyAutocompleteResult 가 다시 켠다).
+  function showAutocompletePending(query) {
+    acMode = false;
+    acResults = [];
+    acSel = -1;
+    hideTagChipInfoTooltip();
+    tagTooltip.innerHTML = '<div class="tag-ac-list"><div class="tag-ac-item tag-ac-pending">'
+      + '<span class="tag-ac-tag">자동완성 준비 중…</span></div></div>';
+    tagTooltip.classList.add('open', 'ac-mode');
+    tagTooltip.classList.remove('chunk-ac-mode', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
+    syncTooltipSide();
+    positionTagTooltip();
+    window.clearTimeout(acPendingTimer);
+    if (acPendingTries >= AC_PENDING_RETRY_MAX) return;
+    acPendingTries += 1;
+    acPendingTimer = window.setTimeout(() => {
+      acPendingTimer = null;
+      if (lastAcQuery !== query) return;        // 그 사이 다른 것을 쳤거나 닫았다 - 새 질의가 알아서 묻는다
+      sendWs({type: 'autocomplete', query});
+    }, AC_PENDING_RETRY_MS);
+  }
+
+  // 태그 카드도 같은 사정(사전을 아직 읽는 중) - 카드를 비워 두고 같은 태그를 잠시 뒤 다시 묻는다.
+  function scheduleTagLookupRetry(tag) {
+    window.clearTimeout(tagLookupRetryTimer);
+    if (!tag || tagLookupRetryTries >= AC_PENDING_RETRY_MAX) return;
+    tagLookupRetryTries += 1;
+    tagLookupRetryTimer = window.setTimeout(() => {
+      tagLookupRetryTimer = null;
+      if (acMode || String(lastLookupTag).toLowerCase() !== String(tag).toLowerCase()) return;
+      sendWs(tagLookupRequest(lastLookupTag, lastLookupTarget || promptEdit));
+    }, AC_PENDING_RETRY_MS);
   }
 
   function scheduleAutocompleteTranslation(query, allowTriggers) {
@@ -1685,19 +2170,68 @@ export function createTagAssistController({
     renderAutocomplete();
   }
 
+  function readLoraKeywords() {
+    try {
+      const list = typeof getLoraKeywords === 'function' ? getLoraKeywords() : null;
+      return Array.isArray(list) ? list : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** `ref:` 를 풀지 않는 칸 - 네거티브 칸들(메인 · 세션 · 하이레스 · 벤치 · 캐릭터 네거티브). */
+  function isRefBlockedField(el) {
+    if (!el) return false;
+    if (el === negEdit || el.matches?.('[data-cq-min="uc"], [data-cw-min="uc"]')) return true;
+    return /negative|negedit/i.test(`${el.id || ''} ${el.dataset?.field || ''}`);
+  }
+
   function scheduleAutocomplete(options = {}) {
     const target = options.target || acTarget || promptEdit;
+    if (!autocompleteOn(target)) {
+      if (acMode) hideAutocomplete();
+      return;
+    }
     const info = options.info || getActiveTokenInfo(target);
     const allowTriggers = target !== negEdit;
+    // lora:예약어 - 목록은 이미 손에 있다(서버에 묻지 않는다). 캐럿이 예약어 자리를 벗어나면(강도 위) 닫는다.
+    const loraParts = info && allowTriggers && /^\s*lora:/i.test(info.raw) ? loraTokenParts(info.raw) : null;
+    const loraKeywords = loraParts ? readLoraKeywords() : null;
+    if (loraKeywords) {
+      window.clearTimeout(acTimer);
+      clearAutocompleteTranslationTimer();
+      const caret = Number.isInteger(target?.selectionStart) ? target.selectionStart - info.start : loraParts.kwEnd;
+      const onKeyword = caret >= loraParts.kwStart && caret <= loraParts.kwEnd;
+      const rows = onKeyword ? loraKeywordRows(loraParts.keyword, loraKeywords) : [];
+      if (!rows.length) { hideAutocomplete(); return; }
+      lastAcQuery = info.stripped;
+      acResults = rows;
+      acSel = firstDefaultAutocompleteIndex(acResults);
+      acMode = true;
+      renderAutocomplete();
+      return;
+    }
     const isChunkTrigger = !!(info && allowTriggers && info.stripped.startsWith('$'));
     const isVibeClusterTrigger = !!(info && allowTriggers && info.stripped.toLowerCase().startsWith('vibe:'));
     const isPresetTrigger = !!(info && allowTriggers && info.stripped.toLowerCase().startsWith('preset:'));
-    if (!info || (!isChunkTrigger && !isVibeClusterTrigger && !isPresetTrigger && info.stripped.length < 2)) {
+    // `ref:분류:이름` · `ref:분류:__폴더__` - REFERENCE 보관함 호출(2026-11-25). `ref:` 만 쳐도 분류 셋이 뜬다.
+    // 부정 칸(캐릭터 네거티브 · 세션 · 벤치 Negative 등)은 `ref:` 를 풀지 않는다 - 후보도 안 띄운다(Codex 리뷰 #11 · 2차 #8).
+    // 판정은 **원문 토큰**으로 - 괄호로 감싼 `(ref:…)` 는 호출이 아니고, 숫자 폴더 `ref:123:86` 은 가중치처럼 보여도
+    // 호출이다(2차 #6).
+    const refRawToken = info ? String(info.raw || '').trim() : '';
+    const isRefTrigger = !!(info && allowTriggers && !isRefBlockedField(target) && /^ref:/i.test(refRawToken));
+    const isTrigger = isChunkTrigger || isVibeClusterTrigger || isPresetTrigger || isRefTrigger;
+    // 가중치 숫자 · `::` 위의 캐럿은 태그를 치는 중이 아니다 - 후보 창만 닫고 태그 힌트는 그대로 둔다
+    if (!info || (info.caretOutsideTag && !isTrigger) || (!isTrigger && info.stripped.length < 2)) {
       hideAutocomplete();
       checkTagHint();
       return;
     }
-    const query = normalizeAutocompleteQuery(info.stripped, allowTriggers);
+    // `ref:` 는 가중치를 걷기 전 원문으로 묻는다 - `ref:캐릭터:86`(숫자로 시작하는 해시) · `ref:폴더:이름:1.5`(강도)가
+    // 태그 가중치로 잘려 폴더 목록으로 되돌아가지 않게(Codex 리뷰 #12).
+    // 이름의 괄호는 마지막 다듬기가 `\(` 로 감싼다 - 묻는 글에서는 푼다(해석기와 같다 · 2차 #7).
+    const query = isRefTrigger ? refRawToken.replace(/\\([()])/g, '$1')
+      : normalizeAutocompleteQuery(info.stripped, allowTriggers);
     if (!query) {
       hideAutocomplete();
       checkTagHint();
@@ -1710,6 +2244,8 @@ export function createTagAssistController({
     window.clearTimeout(acTimer);
     window.clearTimeout(tagLookupTimer);
     acTimer = window.setTimeout(() => {
+      // 기다리는 사이에 다른 연결이 끄기를 켰다 - 프리셋 · 종속 와일드카드는 서버를 거치지 않아 응답 가드로 못 막는다(P2-1).
+      if (!autocompleteOn(target)) return;
       const s = query;
       if (allowTriggers && s.startsWith('__')) {
         const spec = wildcardAutocompleteSpec(s);
@@ -1724,6 +2260,10 @@ export function createTagAssistController({
         sendWs({type: 'autocomplete_chunk', query: s.slice(1).trim()});
       } else if (allowTriggers && s.toLowerCase().startsWith('vibe:')) {
         sendWs({type: 'autocomplete_vibe_cluster', query: s.slice(5).trim()});
+      } else if (isRefTrigger && s.toLowerCase().startsWith('ref:')) {
+        // 캐릭터 프롬프트 칸(슬롯 창 data-cw-min · 퀵 패널 data-cq-min)에서만 캐릭터 분류 폴더가 뜬다 - 메인에서는 못 부른다
+        sendWs({type: 'autocomplete_ref', query: s.slice(4).trim(),
+          scope: target?.matches?.('[data-cw-min="prompt"], [data-cq-min="prompt"]') ? 'char' : 'main'});
       } else if (allowTriggers && s.toLowerCase().startsWith('preset:')) {
         requestPresetAutocomplete(s);
       } else {
@@ -1734,6 +2274,9 @@ export function createTagAssistController({
 
   function applyAutocompleteResult(m) {
     const q = lastAcQuery;
+    // 기다리는 질의가 없다 = 목록을 닫았다. 보낸 질의는 늘 비어 있지 않다('$' 만 쳐도 '$') - 빈 질의의 늦은 답이
+    // 닫은 목록을 다시 열었다(청크 '$' · Draft PE 패널을 닫은 뒤 - Codex 재리뷰 11-21)
+    if (!q) return false;
     const isTranslatedResponse = Object.prototype.hasOwnProperty.call(m || {}, 'translated_query');
     const wcSpec = q && q.startsWith('__') ? wildcardAutocompleteSpec(q) : null;
     // dep_master 는 클라이언트측으로 렌더되므로 백엔드 응답 매칭 대상이 아니다.
@@ -1741,7 +2284,13 @@ export function createTagAssistController({
     const matchesChunk = q && q.startsWith('$') && m.query === q.slice(1).trim();
     const matchesVibeCluster = q && q.toLowerCase().startsWith('vibe:') && m.query === q.slice(5).trim();
     const matchesPreset = q && q.toLowerCase().startsWith('preset:') && m.query === q;
-    if (!matchesWc && !matchesChunk && !matchesVibeCluster && !matchesPreset && m.query !== q) return false;
+    const matchesRef = q && q.toLowerCase().startsWith('ref:') && m.query === q.slice(4).trim();
+    if (!matchesWc && !matchesChunk && !matchesVibeCluster && !matchesPreset && !matchesRef && m.query !== q) return false;
+    if (m.pending) {
+      showAutocompletePending(m.query || q);
+      return true;
+    }
+    stopAutocompletePendingRetry();
     const target = acTarget || promptEdit;
     const dropRow = r => {
       if (!target) return false;
@@ -1802,15 +2351,20 @@ export function createTagAssistController({
       checkTagHint();
       return true;
     }
+    // 번역 응답은 **같은 질의의 두 번째 답**이다(600ms 뒤). 그 사이 ↑↓ 로 고른 줄을
+    // 첫 줄로 되돌리면 Enter 가 엉뚱한 태그를 넣는다 - 고른 태그가 남아 있으면 그 자리를 지킨다.
+    const keepTag = isTranslatedResponse && acMode ? String(acResults[acSel]?.tag || '') : '';
+    const keptIndex = keepTag ? results.findIndex(row => row.tag === keepTag) : -1;
     acResults = results;
     visibleTranslatedAutocompleteQuery = isTranslatedResponse ? (m.query || '') : '';
-    acSel = firstDefaultAutocompleteIndex(results);
+    acSel = keptIndex >= 0 ? keptIndex : firstDefaultAutocompleteIndex(results);
     acMode = true;
     renderAutocomplete();
     return true;
   }
 
   function onAutocompleteResult(m) {
+    if (!autocompleteOn(acTarget)) return;                // 끄기 직전에 보낸 요청의 늦은 답
     if (Object.prototype.hasOwnProperty.call(m || {}, 'translated_query')) {
       const requestId = String(m.requestId || '');
       if (requestId && requestId !== lastTranslationRequestId) {
@@ -1903,8 +2457,39 @@ export function createTagAssistController({
     }
   }
 
+  const REF_AC_TYPES = new Set(['ref_folder', 'ref_wild', 'ref_item']);
+
+  /** `ref:` 후보 미리보기 - 그림 하나(그림 후보) 또는 폴더 앞 몇 장. 인스턴트 와일드카드 미리보기 칸을 그대로 쓴다. */
+  function refPreviewHtml(result) {
+    const urls = result.thumb ? [result.thumb] : (Array.isArray(result.thumbs) ? result.thumbs : []);
+    const img = url => `<img class="ref-ac-img" src="${escHtml(url)}" alt="" loading="lazy" draggable="false">`;
+    const pics = urls.length
+      ? `<div class="ref-ac-thumbs${urls.length === 1 ? ' is-one' : ''}">${urls.map(img).join('')}</div>`
+      : '<div class="chunk-ac-preview-meta">그림이 없습니다</div>';
+    return '<div class="chunk-ac-preview-title">' + escHtml(result.value || '') + '</div>'
+      + '<div class="chunk-ac-preview-meta">' + escHtml([result.group, result.preview].filter(Boolean).join(' · ')) + '</div>'
+      + pics + (result._wc_type === 'ref_item' ? refCallTextHtml(result) : '');
+  }
+
+  /** 그림 하나가 부른 자리에 넣을 글(프롬프트 · UC) - 자동완성 미리보기와 프롬프트 칸 마우스 카드가 같이 쓴다. */
+  function refCallTextHtml(row) {
+    const state = String(row.prompt_state || 'empty');
+    const line = (label, text, cls = '') => `<div class="ref-ac-text${cls}"><span class="ref-ac-label">${label}</span>`
+      + `<span class="ref-ac-value">${escHtml(text)}</span></div>`;
+    let html = '<div class="ref-ac-texts">';
+    if (state === 'empty') html += line('넣는 글', '없음', ' is-dim');
+    else {
+      if (state === 'off') html += line('넣는 글', '꺼 둠 - 그림만 갑니다', ' is-dim');
+      if (row.call_prompt) html += line('프롬프트', row.call_prompt, state === 'off' ? ' is-off' : '');
+      if (row.call_uc) html += line('UC', row.call_uc, state === 'off' ? ' is-off' : ' is-uc');
+    }
+    if (row.same_outfit_off) html += line('같은 옷', '유지 끔(프롬프트 호출)', ' is-dim');
+    return html + '</div>';
+  }
+
   function chunkPreviewHtml(result) {
     if (!result) return '';
+    if (REF_AC_TYPES.has(result._wc_type)) return refPreviewHtml(result);
     const title = result._wc_type === 'vibe_cluster'
       ? `vibe:${result.tag}`
       : (result._wc_type === 'chunk_group' ? `$${result.tag}:` : `$${result.tag}`);
@@ -2093,12 +2678,14 @@ export function createTagAssistController({
     const info = getActiveTokenInfo(target);
     if (!info) return false;
     const caretOffset = Math.max(0, (target?.selectionStart || 0) - info.start);
+    const dismissedAt = acDismissSeq;
     const result = await panel.getClothesRandomAutocompleteSelection(lastAcQuery || info.stripped, {
       context: {...presetEventContext},
       caretOffset,
       search: presetEventSearch,
       limit: 500,
     });
+    if (dismissedAt !== acDismissSeq) return false;   // 기다리는 사이 칸의 주인이 칸을 감췄다(dismissFor) - 감춘 칸에 넣지 않는다
     if (!result?.ok || !result.token) {
       showToast?.(result?.message || 'No random Clothes candidates.', 'warning');
       return false;
@@ -2569,29 +3156,46 @@ export function createTagAssistController({
   }
 
   function renderAutocomplete() {
+    if (!slashEntry && !autocompleteOn(acTarget)) { hideAutocomplete(); return; }
     hideTagChipInfoTooltip();
     if (presetAutocompleteMeta?.axis === 'events' || presetAutocompleteMeta?.axis === 'clothes' || presetAutocompleteMeta?.axis === 'expressions') {
       renderPresetEventAutocomplete();
       return;
     }
-    const chunkMode = acResults.some(r => r._wc_type === 'chunk' || r._wc_type === 'chunk_group' || r._wc_type === 'vibe_cluster');
-    let html = chunkMode ? '<div class="chunk-ac-layout"><div class="tag-ac-list chunk-ac-list">' : '<div class="tag-ac-list">';
+    const chunkMode = acResults.some(r => r._wc_type === 'chunk' || r._wc_type === 'chunk_group' || r._wc_type === 'vibe_cluster'
+      || REF_AC_TYPES.has(r._wc_type));
+    // `ref:` 후보만 있으면 한 줄짜리 낮은 줄(사용자 2026-11-25 - 종류 줄이 붙어도 7줄 이상이 한 화면에)
+    const refMode = chunkMode && acResults.every(r => REF_AC_TYPES.has(r._wc_type));
+    let html = chunkMode
+      ? `<div class="chunk-ac-layout"><div class="tag-ac-list chunk-ac-list${refMode ? ' is-ref' : ''}">`
+      : '<div class="tag-ac-list">';
+    // 휴대폰 띠에서만 보이는 한 줄 설명(CSS) - 고른 후보(없으면 첫 후보)의 뜻. 태그 후보에만.
+    const dockRow = chunkMode ? null : acResults[acSel >= 0 ? acSel : 0];
+    if (dockRow && !dockRow._wc_type && dockRow.desc) {
+      html = '<div class="tag-ac-dockinfo">'
+        + `<span class="tag-ac-dockinfo-tag">${escHtml(dockRow.tag || '')}</span>`
+        + `<span class="tag-ac-dockinfo-count">${escHtml(fmtCount(dockRow.count || 0))}</span>`
+        + `<span class="tag-ac-dockinfo-desc">${escHtml(dockRow.desc)}</span></div>` + html;
+    }
     acResults.forEach((r, i) => {
       const sel = i === acSel ? ' selected' : '';
       const wcType = r._wc_type;
       const tagColor = wcType ? catStyle(wcType) : catStyle(r.cat);
-      const prefix = wcType === 'wildcard' ? '__' : (wcType === 'wildcard_master' ? '$' : (wcType === 'vibe_cluster' ? 'vibe:' : (wcType === 'chunk' || wcType === 'chunk_group' ? '$' : '')));
-      const suffix = wcType === 'wildcard' ? '__' : (wcType === 'chunk_group' ? ':' : '');
-      const itemClass = chunkMode ? ' chunk-ac-item' : '';
+      const prefix = REF_AC_TYPES.has(wcType) ? 'ref:' : (wcType === 'wildcard' ? '__' : (wcType === 'wildcard_master' ? '$' : (wcType === 'vibe_cluster' ? 'vibe:' : (wcType === 'chunk' || wcType === 'chunk_group' ? '$' : (wcType === 'slash' ? '/' : (wcType === 'lora_keyword' ? 'lora:' : ''))))));
+      // 슬래시 선택지(slash_choice)는 접두가 없다 - 위 표에서 '' 로 떨어진다.
+      const suffix = wcType === 'wildcard' ? '__' : (wcType === 'chunk_group' || wcType === 'ref_folder' ? ':' : '');
+      const itemClass = (chunkMode ? ' chunk-ac-item' : '') + (r.ref_variant ? ' ref-ac-variant' : '');
       const displayTag = wcType === 'preset_path'
         ? (r.tag || r.label || r.prompt || r.value || '')
-        : (wcType === 'preset_status' ? (r.desc || r.tag || '') : prefix + r.tag + suffix);
+        : (wcType === 'preset_status' || wcType === 'lora_status' ? (r.desc || r.tag || '')
+          // `ref:분류:` 다음의 폴더 · 그림 줄은 콜론 뒤만(서버가 label 을 준다 · 사용자 2026-11-25)
+          : (REF_AC_TYPES.has(wcType) && r.label ? r.label : prefix + r.tag + suffix));
       const metaText = wcType === 'chunk'
         ? (r.group || '')
-        : (wcType ? (r.desc || '') : fmtCount(r.count));
+        : (wcType === 'lora_status' ? '' : (wcType ? (r.desc || '') : fmtCount(r.count)));
       const inlinePreview = wcType === 'chunk_group' ? (r.preview || '') : '';
       const hoverTitle = wcType === 'preset_status' ? (r.tag || '') : displayTag;
-      html += `<div class="tag-ac-item${itemClass}${sel}" data-idx="${i}"${autocompleteInfoAttrs(r, hoverTitle)}>` +
+      html += `<div class="tag-ac-item${itemClass}${sel}${r._rowClass || ''}" data-idx="${i}"${autocompleteInfoAttrs(r, hoverTitle)}>` +
         `<span class="tag-ac-tag"${tagColor}>${escHtml(displayTag)}</span>` +
         `<span class="tag-ac-group">${escHtml(r.group || '')}</span>` +
         `<span class="tag-ac-count">${escHtml(metaText)}</span>` +
@@ -2601,7 +3205,35 @@ export function createTagAssistController({
     html += chunkMode
       ? `</div><div class="chunk-ac-preview">${chunkPreviewHtml(acResults[Math.max(0, acSel)] || acResults[0])}</div></div>`
       : '</div>';
+    const moreQuery = String(lastAcQuery || '').replace(/^(?:artist:|character:|copyright:|@)\s*/i, '').trim();
+    const showMore = typeof openTagSearch === 'function' && moreQuery
+      && !isAutocompleteControlQuery(lastAcQuery, true)
+      && !String(lastAcQuery).startsWith('/') && !acResults.some(r => r._wc_type);
+    if (showMore) html += '<div class="tag-ac-footer"><button type="button" class="search-more-btn" data-ac-more title="Tag Search에서 ALL 검색">더보기+</button></div>';
+    // 같은 후보를 다시 그릴 때(마우스를 올려 고르는 줄만 바뀜 · 화살표) 스크롤 자리를 지킨다 - 안 그러면 줄에
+    // 마우스를 올리는 순간 목록이 맨 위로 튀어 아래 후보를 못 고른다(2026-11-25 ref: 후보 22장).
+    const prevList = tagTooltip.querySelector('.tag-ac-list');
+    const keepScroll = prevList && renderedAcResults === acResults ? prevList.scrollTop : 0;
+    renderedAcResults = acResults;
     tagTooltip.innerHTML = html;
+    const listEl = tagTooltip.querySelector('.tag-ac-list');
+    if (listEl && keepScroll) listEl.scrollTop = keepScroll;
+    const selEl = listEl?.querySelector('.tag-ac-item.selected');
+    if (listEl && selEl && listEl.scrollHeight > listEl.clientHeight) {
+      const top = selEl.getBoundingClientRect().top - listEl.getBoundingClientRect().top + listEl.scrollTop;
+      if (top < listEl.scrollTop) listEl.scrollTop = top;
+      else if (top + selEl.offsetHeight > listEl.scrollTop + listEl.clientHeight) {
+        listEl.scrollTop = top + selEl.offsetHeight - listEl.clientHeight;
+      }
+    }
+    const more = tagTooltip.querySelector('[data-ac-more]');
+    if (more) {
+      more.addEventListener('mousedown', e => e.preventDefault());
+      more.addEventListener('click', () => {
+        hideAutocomplete();
+        void openTagSearch(moreQuery);
+      });
+    }
     tagTooltip.classList.add('open', 'ac-mode');
     tagTooltip.classList.remove('preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
     tagTooltip.classList.toggle('chunk-ac-mode', chunkMode);
@@ -2633,6 +3265,15 @@ export function createTagAssistController({
   }
 
   function firstDefaultAutocompleteIndex(rows = acResults) {
+    // `explicitSelect` 칸(bindTagAssist)은 첫 줄을 미리 고르지 않는다 - 그러면 Enter 가 사람이 안 고른 후보를 넣고 칸의 Enter
+    // (검색)를 삼켰다(사용자 제보 2026-10-18 · Sequence 포함/제외 칸). 친 낱말과 **정확히 같은** 후보만 미리 고른다 - 그 Enter 는
+    // 어차피 그 낱말이다(아티스트 검색 칸 artistSearchPanel 과 같은 규칙).
+    if (acTarget && acTarget._acExplicitSelect) {
+      const norm = text => String(text || '').replace(/_/g, ' ').trim().toLowerCase();
+      const typed = norm(getActiveTokenInfo(acTarget)?.stripped);
+      if (!typed) return -1;
+      return rows.findIndex(row => canSelectAutocompleteRow(row) && norm(row.tag) === typed);
+    }
     return firstDefaultAutocompleteIndexForRows(rows);
   }
 
@@ -2663,8 +3304,15 @@ export function createTagAssistController({
     if (!canSelectAutocomplete(r, options)) return;
     const target = acTarget || promptEdit;
     if (isImeComposing(target)) return;
+    if (r._wc_type === 'slash' || r._wc_type === 'slash_choice' || r._wc_type === 'slash_arg') { runSlashCommand(r); return; }
     const info = getActiveTokenInfo(target);
     if (!info) return;
+    if (r._wc_type === 'lora_keyword') {
+      const parts = loraTokenParts(info.raw);
+      if (parts) swapToken(target, {...info, coreStart: parts.start, coreEnd: parts.kwEnd}, loraKeywordInsertion(parts, r.tag));
+      hideAutocomplete();
+      return;
+    }
     let newTag = r.tag;
     if (r._wc_type === 'wildcard_master') {
       // 종속 1단계: master 선택 → __$master: 삽입 후 2단계(slave) 자동완성 트리거
@@ -2699,8 +3347,24 @@ export function createTagAssistController({
       hideAutocomplete();
       return;
     }
+
     if (r._wc_type === 'vibe_cluster') {
       swapToken(target, info, r.value || `vibe:${r.tag}`);
+      hideAutocomplete();
+      return;
+    }
+    // `ref:` 후보는 친 글 **전체**를 갈아 끼운다 - 가중치처럼 보여 걷힌 꼬리(`ref:캐릭터:86` 의 `:86` · 강도)가
+    // 뒤에 남아 `ref:캐릭터:86d60a62:86` 이 되지 않게(질의도 원문으로 묻는다 · Codex 리뷰 #12).
+    const refInfo = /^ref:/i.test(String(info.raw || '').trim())
+      ? {...info, coreStart: 0, coreEnd: String(info.raw).length} : info;
+    if (r._wc_type === 'ref_folder') {
+      // 분류를 고르면 `ref:분류:` 까지 넣고 그 분류의 폴더 · 그림을 이어서 띄운다
+      swapToken(target, refInfo, r.value || `ref:${r.tag}:`);
+      window.setTimeout(() => scheduleAutocomplete({force: true, target}), 0);
+      return;
+    }
+    if (r._wc_type === 'ref_wild' || r._wc_type === 'ref_item') {
+      swapToken(target, refInfo, r.value || `ref:${r.tag}`);
       hideAutocomplete();
       return;
     }
@@ -2733,7 +3397,7 @@ export function createTagAssistController({
     if (sLower.startsWith('@') && !newTag.startsWith('@')) {
       newTag = '@' + newTag;
     } else {
-      for (const pfx of ['artist:', 'character:']) {
+      for (const pfx of ['artist:', 'character:', 'copyright:']) {
         if (sLower.startsWith(pfx) && !newTag.toLowerCase().startsWith(pfx)) {
           newTag = pfx + newTag;
           break;
@@ -2743,7 +3407,8 @@ export function createTagAssistController({
     swapToken(target, info, newTag);
     hideAutocomplete();
     lastLookupTag = newTag;
-    sendWs({type: 'tag_lookup', tag: r.tag});
+    lastLookupTarget = target;
+    sendWs(tagLookupRequest(r.tag, target));
   }
 
   function selectPresetObservedCombo(idx) {
@@ -2776,13 +3441,17 @@ export function createTagAssistController({
     const _st = textarea.scrollTop, _sl = textarea.scrollLeft; // value 재대입 scrollTop=0 리셋 → 복원
     const raw = tokenInfo.raw;
     const stripped = tokenInfo.stripped;
-    const rawLower = raw.toLowerCase();
-    const strippedLower = stripped.toLowerCase();
-    const idx = rawLower.indexOf(strippedLower);
     let prefix = '', suffix = '';
-    if (idx >= 0) {
-      prefix = raw.substring(0, idx);
-      suffix = raw.substring(idx + stripped.length);
+    if (Number.isInteger(tokenInfo.coreStart) && Number.isInteger(tokenInfo.coreEnd)) {
+      // 잰 태그 자리 그대로(tokenCoreSpan) - 질의가 이스케이프(`\(`)를 풀어 글자가 달라도 앞뒤 장식이 산다
+      prefix = raw.substring(0, tokenInfo.coreStart);
+      suffix = raw.substring(tokenInfo.coreEnd);
+    } else {
+      const idx = raw.toLowerCase().indexOf(stripped.toLowerCase());
+      if (idx >= 0) {
+        prefix = raw.substring(0, idx);
+        suffix = raw.substring(idx + stripped.length);
+      }
     }
     const replacement = prefix + newTag + suffix;
     textarea.value = text.substring(0, tokenInfo.start) + replacement + text.substring(tokenInfo.end);
@@ -2814,15 +3483,525 @@ export function createTagAssistController({
     presetInlineSearchRequestId += 1;
     window.clearTimeout(acTimer);
     window.clearTimeout(presetInlineSearchTimer);
+    stopAutocompletePendingRetry();
     clearAutocompleteTranslationTimer();
     hideTagChipInfoTooltip();
     tagTooltip.classList.remove('open', 'ac-mode', 'chunk-ac-mode', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
     clearAutocompletePositionStyles();
   }
 
+  // 슬래시 인라인 엔트리(사용자 지정 2026-09-13). 메인 프롬프트에서 토큰 첫머리에 `/` 를 치면 그 글자를
+  // **textarea 에 넣지 않고** 캐럿 자리에 입력칸을 띄운다 - 사용자는 치던 자리에서 그대로 명령을 친다.
+  // 아래에는 자동완성 팝업이 명령 목록을 그린다(같은 캐럿 기준으로 자리를 잡으니 엔트리 바로 밑이다).
+  // 고르면 엔트리가 닫히고 결과만 캐럿에 들어간다 - 명령은 메인 프롬프트에 한 글자도 안 들어간다.
+  // (붙여넣기·옛 저장본으로 남은 `/명령` 은 경고색 + 백엔드 `_strip_slash_commands` 가 안전망.)
+  //
+  // ⚠️ 토큰 첫머리 `/` 로 시작하는 태그는 없다(2026-09-13 실측: 사전 33,895 · e621 5,450 · danbooru 카운트
+  //    158,800 · 이벤트 맵 어휘 100,537 전부 0건). `/` 를 **품는** 태그(`fate/stay night`·`\m/`)는 토큰 안이라
+  //    안 걸린다.
+  const SEQUENCE_SKELETON = ':begin,\n:seq1 text,\n:seq2 text,\n:end';
+  // 명령 하나 = {name, aliases?, desc, insert?(→ 캐럿에 넣을 글) | run?() | choices?() → [{label, desc?, current?, run()}]}
+  // instant: true = 이름을 다 치는 순간 Enter 없이 곧바로 실행한다(`/의상` 등 미니 프리셋 창 - 사용자 11-20 "완성되면 즉시 UI Draw").
+  // choice.run() 이 {next: [...]} 를 돌려주면 엔트리는 **안 닫히고** 그 목록으로 이어진다(해상도 Preset ▸).
+  const BUILTIN_SLASH_COMMANDS = [
+    {name: 'seq', desc: '시퀀스 뼈대 삽입 (:begin / :seq1 / :seq2 / :end)', insert: () => SEQUENCE_SKELETON},
+  ];
+  function allSlashCommands() {
+    let injected = [];
+    try { injected = typeof getSlashCommands === 'function' ? (getSlashCommands() || []) : []; }
+    catch (error) { console.warn('slash command registry failed', error); }
+    return [...BUILTIN_SLASH_COMMANDS, ...injected.filter(c => c && c.name)];
+  }
+  let slashEntry = null;        // {el, input, label, textarea, caret, valueAtOpen, stage} - 열려 있을 때만
+  function isTokenStart(text, caret) {
+    return /(^|[,\n])[ \t]*$/.test(String(text || '').slice(0, caret));
+  }
+  function slashRows(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const stage = slashEntry?.stage;
+    if (stage && stage.arg) {
+      // 값을 받는 명령(/step 23 …): 목록 대신 "이 값으로 적용" 한 줄. Enter 가 입력칸의 값을 읽는다.
+      const raw = String(query || '').trim();
+      return [{tag: raw ? `${stage.cmd.name} ${raw}` : `${stage.cmd.name} …`, _wc_type: 'slash_arg', group: raw ? '↵ 적용' : '값 입력',
+        desc: stage.arg.hint || '', cat: ''}];
+    }
+    if (stage) {
+      return (stage.choices || [])
+        .filter(c => !q || String(c.label || '').toLowerCase().includes(q) || String(c.search || '').toLowerCase().includes(q))
+        .map(c => ({
+          tag: String(c.label || ''), _wc_type: 'slash_choice', cat: '', _choice: c,
+          // 토글 줄은 ON/OFF 를 **배경색**으로 말한다(사용자 지정) - 글로 또 말하지 않는다.
+          group: c.toggle ? (c.current ? 'ON' : 'OFF') : (c.current ? '✓ 현재' : ''),
+          desc: c.desc || '',
+          _rowClass: c.toggle ? (c.current ? ' slash-on' : ' slash-off') : '',
+        }));
+    }
+    // `step 23` 처럼 값을 이어 쳤으면 **첫 낱말**로만 명령을 찾는다(값은 실행 때 읽는다).
+    const head = q.split(/\s+/)[0] || '';
+    return allSlashCommands()
+      .filter(c => !head || c.name.startsWith(head) || (c.aliases || []).some(a => String(a).startsWith(head)))
+      .map(c => ({tag: c.name, _wc_type: 'slash', group: '명령', desc: c.desc || '', cat: '', _cmd: c}));
+  }
+  /** 엔트리 입력에서 명령 이름 뒤의 값(`step 23` → `23`). 없으면 ''. */
+  function slashArgText(input) {
+    const parts = String(input || '').trim().split(/\s+/);
+    return parts.length > 1 ? parts.slice(1).join(' ') : '';
+  }
+  function runSlashArg(cmd, raw) {
+    const arg = cmd.arg || {};
+    const text = String(raw || '').trim();
+    if (!text) { showToast?.(`/${cmd.name} 에는 값이 필요합니다`, 'error'); return false; }
+    if (arg.type === 'text' && typeof arg.apply === 'function') {
+      // 선택지가 연 글 단계(예: 새 프리셋 이름). apply 가 문자열을 돌려주면 그것이 거절 사유다.
+      let problem = null;
+      try { problem = arg.apply(text); } catch (error) { problem = error?.message || String(error); }
+      if (problem) { showToast?.(String(problem), 'error'); return false; }
+      return true;
+    }
+    let value = text;
+    if (arg.type === 'number') {
+      value = Number(text);
+      if (!Number.isFinite(value)) { showToast?.(`/${cmd.name}: 숫자가 아닙니다 — ${text}`, 'error'); return false; }
+      if (arg.integer) value = Math.round(value);
+      if (typeof arg.min === 'number' && value < arg.min) { showToast?.(`/${cmd.name}: 최소 ${arg.min}`, 'error'); return false; }
+      if (typeof arg.max === 'number' && value > arg.max) { showToast?.(`/${cmd.name}: 최대 ${arg.max}`, 'error'); return false; }
+    }
+    try { cmd.run(value); } catch (error) { showToast?.(`명령 실패 — ${error?.message || error}`, 'error'); return false; }
+    return true;
+  }
+  function renderSlashList(query) {
+    acResults = slashRows(query);
+    acSel = acResults.length ? 0 : -1;
+    acMode = true;
+    if (!acResults.length) {
+      tagTooltip.innerHTML = '<div class="chunk-ac-loading">맞는 항목이 없습니다 (Esc 로 닫기)</div>';
+      tagTooltip.classList.add('open', 'ac-mode');
+      tagTooltip.classList.remove('chunk-ac-mode');
+      positionTagTooltip();
+      hideSlashDetail();
+      afterSlashRender();          // 칩 바는 남긴다 - 빈 갈래에서 다른 갈래로 돌아가야 한다
+      return;
+    }
+    renderAutocomplete();
+    afterSlashRender();
+  }
+  /** 토글 뒤: 목록을 다시 만들어 같은 검색어·같은 줄로 다시 그린다 - 창은 그대로. */
+  function refreshSlashStage() {
+    const open = slashEntry;
+    if (!open || !open.stage) return;
+    const stage = open.stage;
+    if (typeof stage.refresh === 'function') {
+      try { stage.choices = stage.refresh(stage.filters?.active) || []; } catch (_error) { /* 옛 목록 그대로 */ }
+    }
+    const keepSel = acSel;
+    renderSlashList(open.input.value);
+    if (keepSel >= 0 && keepSel < acResults.length) { acSel = keepSel; renderAutocomplete(); afterSlashRender(); }
+  }
+  // ── 갈래 칩 · 상세 패널(/preset) ────────────────────────────────────────────
+  //
+  // 목록 위 칩: stage.filters = {groups:[{key,label}], active}. 누르면 refresh(active) 로 다시 만든다.
+  // 상세: 고르는 줄에 c.detail() 이 있으면 오른쪽에 PREFIX/POSTFIX/MAIN/NEGATIVE + 썸네일을 띄운다 -
+  // PE 프리셋 화면의 미리보기와 같은 사양(사용자 지정). 값은 캐시한다.
+  let slashDetailEl = null;
+  const slashDetailCache = new Map();
+  let slashDetailSeq = 0;
+  function afterSlashRender() {
+    const open = slashEntry;
+    if (!open || !open.stage) return;
+    const stage = open.stage;
+    const listEl = tagTooltip.querySelector('.tag-ac-list') || tagTooltip.firstElementChild;
+    if (stage.filters && Array.isArray(stage.filters.groups) && listEl && !tagTooltip.querySelector('.slash-filterbar')) {
+      const bar = document.createElement('div');
+      bar.className = 'slash-filterbar';
+      stage.filters.groups.forEach(g => {
+        if (!g || !g.key) return;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'slash-filter-btn' + (String(g.key) === String(stage.filters.active || '') ? ' is-active' : '');
+        b.textContent = String(g.label || g.key);
+        b.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+        b.addEventListener('click', e => {
+          e.preventDefault(); e.stopPropagation();
+          // 같은 칩을 다시 누르면 기본(현재 갈래)으로 돌아간다.
+          stage.filters.active = String(g.key) === String(stage.filters.active || '') ? '' : String(g.key);
+          acSel = 0;
+          refreshSlashStage();
+          open.input.focus();
+        });
+        bar.appendChild(b);
+      });
+      listEl.parentNode.insertBefore(bar, listEl);
+    }
+    // 마우스가 올라간 줄도 '고르는 줄'이다 - 상세가 따라간다.
+    tagTooltip.querySelectorAll('.tag-ac-item').forEach(el => {
+      el.addEventListener('mouseenter', () => {
+        const idx = +el.dataset.idx;
+        if (Number.isInteger(idx) && idx !== acSel) { acSel = idx; renderAutocomplete(); afterSlashRender(); }
+      });
+    });
+    updateSlashDetail();
+  }
+  function hideSlashDetail() {
+    if (slashDetailEl) { slashDetailEl.remove(); slashDetailEl = null; }
+  }
+  function updateSlashDetail() {
+    const row = acResults[acSel];
+    const choice = row?._choice;
+    if (!slashEntry || !choice || typeof choice.detail !== 'function') { hideSlashDetail(); return; }
+    if (!slashDetailEl) {
+      slashDetailEl = document.createElement('div');
+      slashDetailEl.className = 'slash-detail';
+      document.body.appendChild(slashDetailEl);
+    }
+    const key = String(choice.label || '');
+    const mine = ++slashDetailSeq;
+    const paint = (data) => {
+      if (mine !== slashDetailSeq || !slashDetailEl) return;
+      const f = data?.fields || {};
+      const block = (title, text) => `<div class="slash-detail-label">${escHtml(title)}</div>` +
+        `<div class="slash-detail-text${text ? '' : ' is-empty'}">${escHtml(text || '저장된 값 없음')}</div>`;
+      slashDetailEl.innerHTML = `<div class="slash-detail-head"><b>${escHtml(key)}</b>` +
+        (data?.thumbnail ? `<img class="slash-detail-thumb" src="${escHtml(data.thumbnail)}" alt="">` : '') + '</div>' +
+        block('PREFIX', f.prefix) + block('POSTFIX', f.postfix) + block('MAIN', f.main) + block('NEGATIVE', f.negative);
+      positionSlashDetail();
+    };
+    if (slashDetailCache.has(key)) { paint(slashDetailCache.get(key)); return; }
+    slashDetailEl.innerHTML = `<div class="slash-detail-head"><b>${escHtml(key)}</b></div><div class="slash-detail-text is-empty">불러오는 중…</div>`;
+    positionSlashDetail();
+    Promise.resolve().then(() => choice.detail()).then(data => {
+      slashDetailCache.set(key, data || {});
+      paint(data || {});
+    }).catch(() => paint({}));
+  }
+  function positionSlashDetail() {
+    if (!slashDetailEl) return;
+    const tip = tagTooltip.getBoundingClientRect();
+    const box = slashDetailEl.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    let left = tip.right + 8;
+    if (left + box.width > vw - 8) left = Math.max(8, tip.left - box.width - 8);
+    let top = tip.top;
+    if (top + box.height > vh - 8) top = Math.max(8, vh - box.height - 8);
+    slashDetailEl.style.left = `${Math.round(left)}px`;
+    slashDetailEl.style.top = `${Math.round(top)}px`;
+  }
+  function setSlashStage(stage) {
+    if (!slashEntry) return;
+    slashEntry.stage = stage;
+    slashEntry.label.textContent = stage ? `/${stage.cmd.name} ›` : '/';
+    slashEntry.input.value = '';
+    slashEntry.input.placeholder = stage ? (stage.arg ? (stage.arg.hint || '값') : '고르기') : '명령';
+    renderSlashList('');
+  }
+  /** @param {{command?: string}} [options] `command` 를 주면 그 명령의 **선택지 단계로 바로**
+   *  들어간다(이벤트 맵의 [PE설정] 이 `/pe` 를 이렇게 연다). 목록을 베껴 그리지 않는 것이
+   *  요점이다 - ON/OFF 상태가 두 곳이 되면 반드시 어긋난다. */
+  function openSlashEntry(textarea, caret, options = {}) {
+    closeSlashEntry({restoreFocus: false});
+    acTarget = textarea;
+    const point = getInputCaretPoint(textarea);
+    const rect = textarea.getBoundingClientRect();
+    const lineHeight = parseFloat(window.getComputedStyle(textarea).lineHeight) || 18;
+    const el = document.createElement('div');
+    el.className = 'slash-entry';
+    el.innerHTML = '<span class="slash-entry-mark">/</span>' +
+      '<input class="slash-entry-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="명령">';
+    const label = el.querySelector('.slash-entry-mark');
+    el.style.left = `${Math.round(point?.left ?? rect.left)}px`;
+    el.style.top = `${Math.round(point?.top ?? rect.top)}px`;
+    el.style.height = `${Math.round(lineHeight)}px`;
+    document.body.appendChild(el);
+    const input = el.querySelector('input');
+    slashEntry = {el, input, label, textarea, caret, valueAtOpen: String(textarea.value || ''), stage: null};
+    input.addEventListener('input', () => { if (!runInstantSlash(input.value)) renderSlashList(input.value); });
+    input.addEventListener('keydown', onSlashEntryKey);
+    input.focus();
+    renderSlashList('');
+    const want = String(options.command || '').trim();
+    if (want) {
+      const cmd = allSlashCommands().find(c => String(c?.name || '') === want);
+      if (cmd) { label.textContent = `/${want} ›`; runSlashCommand({_wc_type: 'slash', _cmd: cmd}); }
+    }
+  }
+
+  /** 이름을 다 친 명령이 instant 면 곧바로 실행한다(명령 고르기 단계에서만 · 뒤에 공백 없이 이름과 똑같을 때). */
+  function runInstantSlash(value) {
+    const open = slashEntry;
+    if (!open || open.stage) return false;
+    const typed = String(value || '').toLowerCase();
+    const cmd = typed ? allSlashCommands().find(c => c.instant && String(c.name || '').toLowerCase() === typed) : null;
+    if (!cmd) return false;
+    // 한글 이름(`/의상`)은 마지막 글자가 아직 조합 중이다 - 먼저 놓아 조합을 이 칸에서 끝낸다(새 창의 칸으로 새지 않게).
+    try { open.input.blur(); } catch (_) {}
+    runSlashCommand({_wc_type: 'slash', _cmd: cmd});
+    return true;
+  }
+
+  /** 밖에서 명령 하나를 곧장 여는 길(이벤트 맵 [PE설정]).
+   *  ⚠️ 캐럿 자리는 **엔트리를 띄울 좌표**로만 쓴다 - `/pe` 는 글을 안 넣는다. */
+  function openSlashCommandByName(name, textarea = null) {
+    const host = textarea || promptEdit;
+    if (!host) return false;
+    const caret = Number.isInteger(host.selectionStart) ? host.selectionStart : (host.value || '').length;
+    openSlashEntry(host, caret, {command: name});
+    return true;
+  }
+  function onSlashEntryKey(e) {
+    if (!slashEntry) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSlashEntry({restoreFocus: true}); return; }
+    if (e.key === 'Backspace' && !slashEntry.input.value) {
+      e.preventDefault();
+      if (slashEntry.stage) setSlashStage(null); else closeSlashEntry({restoreFocus: true});
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (acResults.length) { moveAutocompleteSelection(e.key === 'ArrowDown' ? 1 : -1); renderAutocomplete(); afterSlashRender(); }
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.stopPropagation();   // Ctrl+Enter 가 명령 실행과 함께 Generate 를 누르던 것
+      // 한글 조합 중의 Enter 는 글자를 확정하는 키다 - 막지 않고(확정이 끊긴다) 명령은 확정 뒤의 Enter 로
+      // (`/assist 창가의 소녀` 를 치고 Enter 하면 조합 Enter 와 확정 뒤 Enter 가 둘 다 와 명령이 두 번 돌 수 있었다)
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      const row = acResults[acSel] || acResults[0];
+      if (row) runSlashCommand(row); else closeSlashEntry({restoreFocus: true});
+    }
+  }
+  /** 작은 임시 편집창. editor = {title, get() → 글, set(글)}. Ctrl+Enter 저장 · Esc 취소.
+   *  엔트리와 같은 자리(캐럿)에 뜨고, 저장/취소 뒤 textarea 캐럿으로 돌아간다. */
+  function openSlashEditor(open, editor) {
+    const {textarea, caret} = open;
+    const left = open.el.style.left, top = open.el.style.top;
+    closeSlashEntry({restoreFocus: false});
+    const box = document.createElement('div');
+    box.className = 'slash-editor';
+    box.style.left = left;
+    box.style.top = top;
+    box.innerHTML = `<div class="slash-editor-head"><span class="slash-editor-title"></span>` +
+      `<span class="slash-editor-hint">Ctrl+Enter 저장 · Esc 취소</span></div>` +
+      `<textarea class="slash-editor-text" rows="4" spellcheck="false"></textarea>`;
+    box.querySelector('.slash-editor-title').textContent = String(editor.title || '');
+    const text = box.querySelector('textarea');
+    let value = '';
+    try { value = String(editor.get() || ''); } catch (_error) { value = ''; }
+    text.value = value;
+    document.body.appendChild(box);
+    // 화면 밖으로 나가면 안쪽으로 당긴다
+    const rect = box.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    if (rect.right > vw - 8) box.style.left = `${Math.max(8, vw - rect.width - 8)}px`;
+    if (rect.bottom > vh - 8) box.style.top = `${Math.max(8, vh - rect.height - 8)}px`;
+    const done = (save) => {
+      if (!box.isConnected) return;
+      if (save) { try { editor.set(text.value); } catch (error) { showToast?.(`저장 실패 — ${error?.message || error}`, 'error'); } }
+      box.remove();
+      document.removeEventListener('mousedown', outside, true);
+      textarea.focus({preventScroll: true});
+      textarea.setSelectionRange(caret, caret);
+    };
+    const outside = (e) => { if (!box.contains(e.target)) done(false); };
+    text.addEventListener('keydown', e => {
+      // ⚠️ 글로벌 단축키는 document 의 **버블** 단계에 붙어 있다 - 전파를 끊지 않으면
+      //    Ctrl+Enter 가 저장과 **동시에 Generate** 를 눌렀다(사용자 제보 2026-09-13).
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); return; }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); done(true); }
+    });
+    document.addEventListener('mousedown', outside, true);
+    text.focus();
+    text.setSelectionRange(text.value.length, text.value.length);
+  }
+  function closeSlashEntry({restoreFocus = true} = {}) {
+    const open = slashEntry;
+    if (!open) return;
+    slashEntry = null;
+    open.el.remove();
+    hideSlashDetail();
+    hideAutocomplete();
+    if (restoreFocus) {
+      open.textarea.focus({preventScroll: true});
+      open.textarea.setSelectionRange(open.caret, open.caret);
+    }
+  }
+  function runSlashCommand(row) {
+    const open = slashEntry;
+    if (!open) return;
+    if (row._wc_type === 'slash_arg') {
+      const cmd = open.stage?.cmd;
+      // ⚠️ 선택지가 연 글 단계(ask)는 arg 가 stage 에 있다 - 명령의 arg 를 보면 undefined 다.
+      const spec = cmd ? {...cmd, arg: open.stage?.arg || cmd.arg} : null;
+      if (spec && runSlashArg(spec, open.input.value)) closeSlashEntry({restoreFocus: true});
+      else open.input.focus();
+      return;
+    }
+    if (row._wc_type === 'slash_choice') {
+      const choice = row._choice;
+      let result = null;
+      try { result = typeof choice?.run === 'function' ? choice.run() : null; }
+      catch (error) { showToast?.(`명령 실패 — ${error?.message || error}`, 'error'); }
+      if (result && result.stay) {
+        // 토글 - 창은 그대로, 상태만 다시 그린다(사용자 지정: 닫히지 않게 · 토스트 없이).
+        refreshSlashStage();
+        open.input.focus();
+        return;
+      }
+      if (result && result.ask) {
+        // 글을 묻는다(새 프리셋 이름). Enter 가 ask.apply(text) 를 부른다.
+        setSlashStage({cmd: open.stage?.cmd || {name: ''}, choices: [],
+          arg: {type: 'text', hint: result.ask.hint || '', apply: result.ask.apply}});
+        open.input.focus();
+        return;
+      }
+      if (result && result.editor) {
+        // 작은 임시 편집창(prefix/postfix/autohide) - 엔트리 자리에 뜬다.
+        openSlashEditor(open, result.editor);
+        return;
+      }
+      if (result && Array.isArray(result.next)) {
+        // 안 닫힌다 - 다음 목록으로 이어진다(해상도 Preset ▸ 뒤에 그 밴드의 해상도들).
+        setSlashStage({cmd: open.stage?.cmd || {name: ''}, choices: result.next,
+          refresh: typeof result.refresh === 'function' ? result.refresh : null});
+        open.input.focus();
+        return;
+      }
+      // ⚠️ 초점 복귀는 실행이 준 초점을 덮으면 안 된다(prefix ▸ 가 PE 칸에 초점을 준다).
+      //    실행이 초점을 옮겼으면 textarea 로 되돌리지 않는다.
+      const moved = document.activeElement && document.activeElement !== open.input
+        && document.activeElement !== open.textarea && document.activeElement !== document.body;
+      closeSlashEntry({restoreFocus: !moved});
+      return;
+    }
+    const cmd = row._cmd;
+    if (!cmd) { closeSlashEntry({restoreFocus: true}); return; }
+    if (typeof cmd.popup === 'function') {
+      // 작은 창(/assist · /translate, 사용자 지정 2026-10-01) - 엔트리 자리에 뜨고, 끝나면 **엔트리를 연 캐럿**에 글을 넣는다.
+      // 명령 뒤에 이어 친 글(`/assist 창가의 소녀`)은 창에 채워 바로 실행한다(`/preset recom` 의 첫 검색어와 같은 버릇).
+      const seed = slashArgText(open.input.value);
+      const {textarea, caret, valueAtOpen} = open;
+      const left = parseFloat(open.el.style.left) || 0;
+      const top = parseFloat(open.el.style.top) || 0;
+      closeSlashEntry({restoreFocus: false});
+      const backToCaret = () => {
+        textarea.focus({preventScroll: true});
+        const at = slashReanchor(valueAtOpen, caret, textarea.value);
+        if (at != null) textarea.setSelectionRange(at, at);
+      };
+      try {
+        cmd.popup({left, top, seed, insert: text => insertAtSlashCaret(textarea, caret, valueAtOpen, text), cancel: backToCaret});
+      } catch (error) {
+        showToast?.(`명령 실패 — ${error?.message || error}`, 'error');
+        backToCaret();
+      }
+      return;
+    }
+    if (cmd.arg) {
+      // 값을 이어 쳤으면(`step 23`) 바로 적용, 아니면 값 단계로 들어간다.
+      const raw = slashArgText(open.input.value);
+      if (raw) { if (runSlashArg(cmd, raw)) closeSlashEntry({restoreFocus: true}); else open.input.focus(); return; }
+      setSlashStage({cmd, choices: [], arg: cmd.arg});
+      open.input.focus();
+      return;
+    }
+    if (typeof cmd.choices === 'function') {
+      // `/preset recom` 처럼 이름 뒤에 이어 친 글은 선택지 단계의 **첫 검색어**가 된다 - 빠른 자동완성.
+      const seed = slashArgText(open.input.value);
+      let choices = [];
+      try { choices = cmd.choices() || []; }
+      catch (error) { showToast?.(`명령 실패 — ${error?.message || error}`, 'error'); }
+      const filters = typeof cmd.filters === 'function' ? cmd.filters() : null;
+      setSlashStage({cmd, choices, filters, refresh: active => cmd.choices(active) || []});
+      if (seed) { open.input.value = seed; renderSlashList(seed); }
+      open.input.focus();
+      return;
+    }
+    const {textarea} = open;
+    // 열려 있는 동안 본문이 바뀌었으면(WS prompt_sync 등) 기억한 캐럿은 낡았다 - 지금 캐럿을 쓴다.
+    const same = String(textarea.value || '') === open.valueAtOpen;
+    const caret = same ? open.caret : Math.min(textarea.selectionStart ?? open.caret, String(textarea.value || '').length);
+    closeSlashEntry({restoreFocus: true});
+    if (!same) textarea.setSelectionRange(caret, caret);
+    if (typeof cmd.insert === 'function') { applySlashInsert(textarea, caret, cmd); return; }
+    if (typeof cmd.run === 'function') {
+      try { cmd.run(); } catch (error) { showToast?.(`명령 실패 — ${error?.message || error}`, 'error'); }
+    }
+  }
+  /** 토큰 첫머리에서 `/` 가 눌리면 가로챈다(데스크톱). 모바일 IME 는 keydown 이 229 로 와서 못 잡는다 - 아래 input 폴백. */
+  function maybeOpenSlashEntryOnKey(textarea, e) {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return false;
+    // ⚠️ `imeState` 는 bindTagAssist 의 클로저다 - 여기서는 못 본다. 조합 중 여부는 부르는 쪽이 먼저 거른다.
+    if (e.isComposing || e.keyCode === 229) return false;
+    const caret = textarea.selectionStart;
+    if (caret == null || caret !== textarea.selectionEnd) return false;
+    if (!isTokenStart(textarea.value, caret)) return false;
+    e.preventDefault();
+    openSlashEntry(textarea, caret);
+    return true;
+  }
+  /** 폴백: `/` 가 이미 들어와 버렸으면(모바일) 그 한 글자를 도로 빼고 엔트리를 연다. */
+  function maybeOpenSlashEntryOnInput(textarea, e) {
+    if (!e || e.inputType !== 'insertText' || e.data !== '/') return false;
+    const caret = textarea.selectionStart;
+    if (caret == null || caret < 1 || textarea.value[caret - 1] !== '/') return false;
+    if (!isTokenStart(textarea.value, caret - 1)) return false;
+    textarea.setRangeText('', caret - 1, caret, 'end');
+    if (textarea === promptEdit) onPromptEdit();
+    openSlashEntry(textarea, caret - 1);
+    return true;
+  }
+  /** [start, end) 를 `replacement` 로. `execCommand('insertText')` 라 네이티브 undo 한 단계.
+   *  (setRangeText 는 undo 스택을 끊는다 - 안 되는 런타임에서만 폴백.) */
+  function replaceRangeUndoable(textarea, start, end, replacement) {
+    textarea.focus({preventScroll: true});
+    textarea.setSelectionRange(start, end);
+    let inserted = false;
+    try {
+      inserted = typeof document.execCommand === 'function'
+        && document.execCommand('insertText', false, replacement);
+    } catch (_error) { inserted = false; }
+    if (!inserted || !String(textarea.value || '').slice(start).startsWith(replacement)) {
+      textarea.setRangeText(replacement, start, end, 'end');
+      textarea.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+  }
+  /** 작은 창의 결과를 엔트리를 연 캐럿 자리에(앞뒤 태그와 쉼표로 잇는다). 그 사이 글이 바뀌었으면 자리를 다시 찾는다 */
+  function insertAtSlashCaret(textarea, caret, valueAtOpen, text) {
+    if (!textarea || !textarea.isConnected) return false;
+    const value = String(textarea.value || '');
+    let at = slashReanchor(valueAtOpen, caret, value);
+    if (at == null) at = Math.min(Number.isInteger(textarea.selectionStart) ? textarea.selectionStart : value.length, value.length);
+    const joined = slashJoinText(value.slice(0, at), value.slice(at), text);
+    if (!joined) return false;
+    replaceRangeUndoable(textarea, at, at, joined);
+    const end = at + joined.length - (/, $/.test(joined) ? 2 : 0);
+    textarea.setSelectionRange(end, end);
+    if (textarea === promptEdit) onPromptEdit();
+    return true;
+  }
+  function applySlashInsert(textarea, caret, cmd) {
+    if (cmd.name === 'seq' && /:begin\b/i.test(String(textarea.value || ''))) {
+      showToast?.('이미 시퀀스(:begin)가 있습니다. 하나만 둘 수 있습니다.', 'error');
+      return;
+    }
+    const text = String(cmd.insert(caret) || '');
+    if (!text) return;
+    replaceRangeUndoable(textarea, caret, caret, text);
+    if (cmd.name === 'seq') {
+      const firstText = caret + ':begin,\n:seq1 '.length;
+      textarea.setSelectionRange(firstText, firstText + 'text'.length);
+    }
+    if (textarea === promptEdit) onPromptEdit();
+  }
+
   function bindTagAssist(textarea, options = {}) {
     if (!textarea) return;
     textarea._excludeE621Autocomplete = !!options.excludeE621;
+    // 사람이 고른 후보만 넣는다(↑↓ · 마우스) - Enter 는 칸의 주인에게 흘려보낸다(firstDefaultAutocompleteIndex 참조).
+    textarea._acExplicitSelect = !!options.explicitSelect;
+    // 검색 조건 칸 - 설정 > [태그 자동완성 끄기] 가 걸리지 않는다(autocompleteOn).
+    textarea._acSearchField = !!options.searchField;
+    // 자동완성·태그 정보를 떠 있는 팝업 대신 이 요소 안에 그린다(syncTooltipHost).
+    textarea._tagAssistInlineHost = options.inlineHost || null;
     // 카테고리 통째로 빼기. Interactive 의 글로벌 태그 칸이 캐릭터·아티스트를
     // 뺀다 — 그 자리는 그림 전체에 걸리는 태그용이고, 인물과 작가는 캐릭터
     // 슬롯이 맡는다. 값은 백엔드의 `_cat`(artist/character/copyright/e621…).
@@ -2965,6 +4144,7 @@ export function createTagAssistController({
         window.clearTimeout(imeState.stableTimer);
         imeState.stableTimer = null;
       }
+      if (textarea === promptEdit && maybeOpenSlashEntryOnInput(textarea, e)) return;
       scheduleAutocomplete({target: textarea});
     });
     textarea.addEventListener('click', () => {
@@ -2981,6 +4161,9 @@ export function createTagAssistController({
       }
     });
     textarea.addEventListener('focus', () => {
+      // 앞 칸의 후보 목록이 떠 있으면 바로 닫는다 - 그 후보는 앞 칸 것이다. blur 의 200ms 정리를 기다리면 그 사이 Enter 가
+      // 검색칸의 후보를 (자동완성을 끈) 프롬프트 칸에 넣었다(Codex 재리뷰 F3). 슬래시 목록은 제 입력칸이 따로 있어 제외.
+      if (acMode && acTarget && acTarget !== textarea && !slashEntry) hideAutocomplete();
       acTarget = textarea;
       if (!acMode && !openPresetAutocompleteAtCursor(textarea)) checkTagHint();
     });
@@ -3008,7 +4191,8 @@ export function createTagAssistController({
     });
     textarea.addEventListener('blur', () => {
       window.setTimeout(() => {
-        if (document.activeElement !== textarea && !tagTooltip.contains(document.activeElement)) {
+        if (document.activeElement !== textarea && !tagTooltip.contains(document.activeElement)
+            && !(slashEntry && slashEntry.el.contains(document.activeElement))) {
           hideAutocomplete();
           hideTagChipInfoTooltip();
           tagTooltip.classList.remove('open', 'ac-mode', 'preset-event-mode', 'preset-event-observed-mode', 'preset-event-staged-mode', 'preset-event-expression-mode');
@@ -3017,7 +4201,36 @@ export function createTagAssistController({
     });
     textarea.addEventListener('keydown', e => {
       if (imeState.composing || e.isComposing || e.keyCode === 229) return;
+      if (textarea === promptEdit && maybeOpenSlashEntryOnKey(textarea, e)) return;
       if (!acMode || !acResults.length) return;
+      // 이 칸이 자동완성을 끈 칸이면 남은 목록을 고르지 않는다(위 focus 정리의 안전망).
+      if (!slashEntry && !autocompleteOn(textarea)) { hideAutocomplete(); return; }
+      // ⚠️ **Ctrl/⌘ + Enter 는 자동완성보다 세다**(사용자 지정 2026-09-01).
+      //    아래 Enter 가지가 `preventDefault + stopPropagation` 을 걸어 전역
+      //    Ctrl+Enter(=생성)를 삼키고 있었다 - 태그를 치다 생성하려고 누르면
+      //    후보만 들어가고 그림이 안 나갔다. 팝업은 닫고 키는 흘려보낸다.
+      if ((e.key === 'Enter' || e.key === 'Tab') && (e.ctrlKey || e.metaKey)) {
+        hideAutocomplete();
+        return;
+      }
+      if (textarea._acExplicitSelect && e.key === 'Enter') {
+        // 고른 줄이 있으면 그것을 넣고, 없으면 친 그대로 둔다. 어느 쪽이든 Enter 는 막지 않는다 - 칸의 주인(검색)이 받는다
+        // (아티스트 검색 칸: 고른 것을 넣고 바로 검색).
+        const row = acSel >= 0 ? acResults[acSel] : null;
+        // 단계형 후보(청크 그룹 · 와일드카드 master · 중간 프리셋 경로)는 다음 목록을 연다 - 그 Enter 는 고르기의 한 단계라
+        // 예전처럼 삼키고 목록을 둔다(닫으면 하위 후보 응답이 버려졌다 - Codex 리뷰).
+        const stepping = !!row && (row._wc_type === 'chunk_group' || row._wc_type === 'wildcard_master' || row._wc_type === 'ref_folder'
+          || (row._wc_type === 'preset_path' && !row.final));
+        if (stepping) {
+          e.preventDefault();
+          e.stopPropagation();
+          selectAutocomplete(acSel);
+          return;
+        }
+        if (row) selectAutocomplete(acSel);
+        hideAutocomplete();
+        return;
+      }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         moveAutocompleteSelection(1);
@@ -3045,6 +4258,11 @@ export function createTagAssistController({
   }
 
   document.addEventListener('mousedown', e => {
+    if (slashEntry && !slashEntry.el.contains(e.target) && !tagTooltip?.contains(e.target)) {
+      closeSlashEntry({restoreFocus: false});
+    }
+  }, true);
+  document.addEventListener('mousedown', e => {
     if (!promptInfoTooltip || !promptInfoTooltip.classList.contains('open')) return;
     const target = e.target;
     if (promptInfoTooltip.contains(target)) return;
@@ -3053,10 +4271,66 @@ export function createTagAssistController({
   }, true);
   window.addEventListener('resize', positionPromptInfoTooltip);
   window.addEventListener('scroll', positionPromptInfoTooltip, true);
+  // Assist 창 안 편집칸의 말풍선은 그 창을 따라간다 — 결과 칸을 굴려도, 창 크기가 바뀌어도 옛 좌표에 남았다(Codex 11차 R10).
+  // Assist 창은 제 resize 처리에서 자리를 잡는다(이 앱의 앞선 resize 처리가 말풍선을 먼저 놓는다) — 처리가 다 끝난 뒤에 잰다.
+  // requestAnimationFrame 은 가려지거나 느려진 창에서 멈춘다 — setTimeout 으로
+  let assistFollowTimer = 0;
+  function followAssistWindow(event) {
+    if (!tagTooltip?.classList.contains('open') || !acTarget?.closest?.('.as-overlay')) return;
+    if (event?.type === 'scroll' && !event.target?.closest?.('.as-overlay')) return;
+    if (assistFollowTimer) return;
+    assistFollowTimer = window.setTimeout(() => {
+      assistFollowTimer = 0;
+      positionTagTooltip();
+    }, 0);
+  }
+  window.addEventListener('resize', followAssistWindow);
+  window.addEventListener('scroll', followAssistWindow, true);
+
+  // 설정이 바뀌면 떠 있는 것을 바로 맞춘다 - 끄면 닫고, 자리를 바꾸면 다시 놓는다.
+  // ⚠️ 서버는 옵션 하나만 바뀌어도 전체 options 를 다시 보낸다 - 값이 그대로면 닫지 않는다(Codex 리뷰 P2-3).
+  //    닫을 때도 프롬프트의 자동 후보 · 자동 카드만: 슬래시 목록 · 생성 정보에서 연 읽기 전용 카드 · 검색칸 후보는 둔다.
+  let lastSettingEnabled = null;
+  function refreshAutocompleteSetting() {
+    if (!tagTooltip) return;
+    const enabled = autocompleteOn(promptEdit);
+    const was = lastSettingEnabled;
+    lastSettingEnabled = enabled;
+    if (enabled || was === enabled) {
+      if (tagTooltip.classList.contains('open') && !slashEntry) positionTagTooltip();
+      return;
+    }
+    if (acTarget && acTarget._acSearchField) return;
+    window.clearTimeout(acTimer);
+    window.clearTimeout(tagLookupTimer);
+    stopAutocompletePendingRetry();
+    clearAutocompleteTranslationTimer();
+    if (!slashEntry) hideAutocomplete();
+    // 생성 정보에서 연 명시적 조회(읽기 전용 · promptInfoTooltip)는 끄기와 상관없다 - 응답을 기다리는 중이어도
+    // 조회 표식을 지우지 않는다. 지우면 답이 태그 대조에서 떨어져 'loading...' 만 남았다(Codex 재리뷰 F1).
+    if (!tagLookupReadOnly) lastLookupTag = '';
+  }
+
+  /** 칸의 주인이 칸을 감출 때 - 그 칸의 자동완성 목록 · 태그 정보 판 · 기다리는 요청을 지금 끝낸다(Draft PE 패널 · Codex 리뷰 11-21:
+   *  패널을 닫은 뒤 남은 후보를 누르면 저장을 마친 감춘 칸에 들어갔다). 떠 있던 것이 있었으면 true. 다른 칸 것 · 슬래시 목록은 두고 false. */
+  let acDismissSeq = 0;
+  function dismissFor(textarea) {
+    if (!tagTooltip || !textarea || acTarget !== textarea || slashEntry) return false;
+    acDismissSeq += 1;                    // 기다리는 비동기 고르기(옷 무작위)를 무효로
+    const wasOpen = tagTooltip.classList.contains('open');
+    window.clearTimeout(tagLookupTimer);
+    hideAutocomplete();
+    tagTooltip.classList.remove('open');
+    lastLookupTag = '';
+    return wasOpen;
+  }
 
   return {
     bindDefaultTextareas,
     bindTagAssist,
+    dismissFor,
+    refreshAutocompleteSetting,
+    openSlashCommandByName,
     bindTagChipInfoHover,
     lookupPromptInfoTag,
     hidePromptInfoTooltip,

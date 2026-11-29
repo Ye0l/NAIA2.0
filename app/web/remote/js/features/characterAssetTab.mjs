@@ -7,7 +7,7 @@ import {
   appendBenchCandidateBatch,
   benchModeBadge,
   findBenchRequestCandidate,
-} from './benchCandidates.mjs?v=20260717-benchcand4';
+} from './benchCandidates.mjs?v=20261009-benchv5';
 import {createCharacterCreationBench} from './characterCreationBench.mjs?v=20260718-fix1';
 
 // 캐릭터 생성 벤치도 같은 계약을 쓰므로 재수출한다(기존 import 경로 호환).
@@ -31,6 +31,7 @@ const API = {
   remove: '/api/character-asset/delete',
   removeVariation: '/api/character-asset/delete-variation',
   promote: '/api/character-asset/promote',
+  migrate: '/api/character-asset/v5/migrate',
   generate: '/api/character-asset/generate',
   historyThumb: id => `/api/history/thumb/${encodeURIComponent(id)}`,
   // 벤치 후보는 리스가 붙잡고 있으므로 히스토리 퇴출 후에도 이 경로로 살아있다.
@@ -50,6 +51,7 @@ export function createCharacterAssetTabController({
   escHtml,
   showToast,
   showPromptDialog = null,
+  showAppDialog = null,
   bindTagAssist = () => {},
   getGenerationMode,
   getCharacterState = null,
@@ -69,6 +71,9 @@ export function createCharacterAssetTabController({
   let deleteArmed = '';           // 'char:<id>' | 'variation:<hash>' (2-step confirm)
   let deleteArmTimer = null;
   let busy = false;
+  // 신 사양으로 옮기기: 이미 옮긴 구 사양 캐릭터(목록이 알려 준다) · 지금 옮기는 중인 캐릭터.
+  let migratedIds = new Set();
+  let migrating = '';
   let promptEditOpen = false;
   let promptDraft = '';
   // [불러오기시 의상 제거] - 켠 채로 두는 사람이 많을 설정이라 브라우저에 기억한다.
@@ -164,7 +169,10 @@ export function createCharacterAssetTabController({
     render();
     try {
       const state = await api(API.list);
-      characters = Array.isArray(state?.characters) ? state.characters : [];
+      // 신 사양(V5)으로 지은 캐릭터는 [신 사양] 탭의 보관함이 맡는다 - 탭 둘이 같은 것을 두 번 보여 주지 않는다.
+      const everyone = Array.isArray(state?.characters) ? state.characters : [];
+      migratedIds = new Set(everyone.map(item => String(item?.migrated_from || '')).filter(Boolean));
+      characters = everyone.filter(item => item?.spec !== 'v5');
       loadedOnce = true;
       if (selectedId && !characters.some(entry => entry.id === selectedId)) {
         selectedId = '';
@@ -439,13 +447,18 @@ export function createCharacterAssetTabController({
         with_inset: withInset,
         strip_outfit: stripOutfit,
       });
-      if (withInset) {
-        showToast('C1 슬롯 적용 + 레퍼런스 인셋 고정됨 - 해제 전까지 1152x896 인셋으로 생성됩니다', 'success');
+      // 같은 캐릭터가 이미 슬롯에 있으면 서버가 새로 넣지 않고 그 슬롯을 켠다(2026-10-15) - 그 말을 먼저 한다.
+      const dedupe = String(result?.dedupe_notice || '');
+      if (dedupe && !withInset && !withReference) {
+        showToast(dedupe, 'info');
+      } else if (withInset) {
+        // 인셋과 함께면 메인 C1 이 아니라 인셋의 가상 C1 에 들어간다(사용자 결정 2026-10-18 - 메인 슬롯은 그대로).
+        showToast('가상 C1 에 넣고 레퍼런스 인셋으로 고정했습니다 - 해제 전까지 인셋 · 가상 캐릭터로 생성됩니다', 'success');
         // Result 탭 좌상단 핀 배지 갱신(앱 셸 소유)
         if (result.reference_inset) onReferenceInsetPin(result.reference_inset);
       } else if (withReference) {
         if (result.reference_attached) {
-          showToast('C1 슬롯 + Character Reference 적용됨', 'success');
+          showToast(dedupe ? `${dedupe} Character Reference 적용됨` : 'C1 슬롯 + Character Reference 적용됨', 'success');
         } else {
           showToast('C1 슬롯은 적용됐지만 Character Reference 등록에 실패했습니다', 'warning');
         }
@@ -464,6 +477,43 @@ export function createCharacterAssetTabController({
       showToast(`슬롯 적용 실패: ${error.message}`, 'error');
     } finally {
       busy = false;
+      render();
+    }
+  }
+
+  /** 대표 그림의 배경을 지운 **사본**을 신 사양에 만든다(원본은 그대로). 배경 제거는 Anlas 가 든다 - 먼저 묻는다.
+   *  금액은 적지 않는다('Anlas 소모' 로만 - 사용자 지시). */
+  async function migrateSelected() {
+    const id = selectedId;
+    if (!id || migrating || typeof showAppDialog !== 'function') return;
+    const again = migratedIds.has(id);
+    const lines = [
+      ...(again ? ['이미 신 사양으로 옮긴 캐릭터입니다. 사본을 하나 더 만듭니다.'] : []),
+      '대표 그림의 배경을 지운 사본을 신 사양에 만듭니다.',
+      '원본은 구 사양에 그대로 남습니다.',
+      'Anlas 소모',
+    ];
+    const agreed = await showAppDialog('', {
+      title: '신 사양으로 이전', messageHtml: lines.map(line => escHtml(line)).join('<br>'),
+      okText: '이전', cancelText: '취소',
+    });
+    if (!agreed) return;
+    migrating = id;
+    render();
+    try {
+      await postJson(API.migrate, {id, again});
+      migratedIds.add(id);
+      showToast('신 사양에 사본을 만들었습니다 - [신 사양 · V5] 탭에서 볼 수 있습니다', 'success');
+    } catch (error) {
+      if (error.message === 'already_migrated') {
+        // 다른 창에서 이미 옮겼다. 돈이 드는 일이라 다시 묻게 한다(단추가 '이전됨' 으로 바뀐다).
+        migratedIds.add(id);
+        showToast('이미 신 사양으로 옮긴 캐릭터입니다 - 한 번 더 누르면 사본을 하나 더 만듭니다', 'info');
+      } else {
+        showToast(`신 사양으로 이전 실패: ${error.message}`, 'error');
+      }
+    } finally {
+      migrating = '';
       render();
     }
   }
@@ -676,7 +726,10 @@ export function createCharacterAssetTabController({
   let benchLayer = null;
   let benchOpen = false;
   let benchChar = null;          // {id, name, prompt, uc, revision}
-  let benchMode = 'char_reference'; // 'inpaint' | 'char_reference' - 기본은 CR(사용자 지시 2026-07-17)
+  // 생성 모드. V4.5 모드 = 'inpaint'(1/2 Inpaint) | 'char_reference', V5 모드 = 'inpaint_v5'(인페인트만).
+  // 기본은 V5(사용자 지정 2026-10-09 "이제 기본이 V5"). 그 전의 기본은 CR 이었다(2026-07-17).
+  let benchMode = 'inpaint_v5';
+  let benchV45Mode = 'char_reference';   // V4.5 모드로 돌아갈 때 되살릴, 거기서 마지막으로 고른 방식
   let benchReferenceType = 'character'; // 기본 CR 스펙 = Character (사용자 지시 2026-07-17)
   let benchReferenceStrength = 0.8; // 기본 S 0.8 (사용자 지시 2026-07-17)
   let benchReferenceFidelity = 0.9; // 기본 F 0.9
@@ -694,6 +747,7 @@ export function createCharacterAssetTabController({
   const benchFields = {
     inpaint: {main: '', negative: ''},
     char_reference: {main: '', negative: ''},
+    inpaint_v5: {main: '', negative: ''},
   };
   let benchCount = 1;
   let benchDefaultsLoaded = false;
@@ -786,9 +840,11 @@ export function createCharacterAssetTabController({
       const action = button.dataset.action;
       if (action === 'bench-close') closeBench();
       else if (action === 'bench-mode') {
-        const nextMode = button.dataset.mode === 'char_reference' ? 'char_reference' : 'inpaint';
+        const nextMode = ['inpaint', 'char_reference', 'inpaint_v5'].includes(button.dataset.mode)
+          ? button.dataset.mode : 'inpaint';
         if (nextMode !== benchMode) {
           benchMode = nextMode;
+          if (nextMode !== 'inpaint_v5') benchV45Mode = nextMode;
           renderBench();
         }
       }
@@ -884,7 +940,7 @@ export function createCharacterAssetTabController({
       // 덮어쓰면 CUSTOM 시드까지 오염된다 - 완료 시점의 벤치 캐릭터로 검증.
       if (!benchChar || benchChar.id !== characterId) return false;
       if (!benchDefaultsLoaded) {
-        for (const mode of ['inpaint', 'char_reference']) {
+        for (const mode of ['inpaint', 'char_reference', 'inpaint_v5']) {
           const block = defaults?.[mode];
           if (block && typeof block === 'object') {
             benchFields[mode].main = String(block.main_prompt || '');
@@ -1200,7 +1256,29 @@ export function createCharacterAssetTabController({
         </div>
       `;
     }
+    // V5 모드 결과: 1024x1024 캔버스의 오른쪽 절반(저장되는 자리)만 보인다. 자르는 자리는 CSS(`.char-bench-crop.v5`).
+    if (candidate?.mode === 'inpaint_v5') {
+      return `
+        <div class="char-bench-crop v5">
+          <img src="${API.historyImage(candidate.historyId)}" alt="">
+        </div>
+      `;
+    }
     return benchCropImg(candidate.historyId);
+  }
+
+  /** 모드가 모델 계열을 정한다(서버 `_bench_model_for_mode`). 고른 프로파일의 모델이 다른 계열이면 무엇으로
+   *  나가는지 말해 준다 - 말없이 바꾸면 사용자는 고른 모델로 나갔다고 믿는다. */
+  function benchModelNotice() {
+    const profile = selectedBenchProfile();
+    if (!profile || typeof profile.v5 !== 'boolean') return '';
+    if (benchMode === 'inpaint_v5' && !profile.v5) {
+      return '<div class="mod-notice">선택한 프로파일의 모델이 V5 가 아닙니다 - V5 모드에서는 NAID5F 로 나갑니다</div>';
+    }
+    if (benchMode !== 'inpaint_v5' && profile.v5) {
+      return '<div class="mod-notice">선택한 프로파일의 모델이 V5 입니다 - V4.5 모드에서는 NAID4.5F 로 나갑니다</div>';
+    }
+    return '';
   }
 
   function selectedBenchProfile() {
@@ -1233,6 +1311,7 @@ export function createCharacterAssetTabController({
       postfix: String(seed.postfix || ''),
       negative_prompt: String(seed.negative_prompt || ''),
       cr_capable: typeof seed.cr_capable === 'boolean' ? seed.cr_capable : null,
+      v5: typeof seed.v5 === 'boolean' ? seed.v5 : null,
       model: String(params.model || ''),
       cfg_scale: params.cfg_scale ?? '',
       cfg_rescale: params.cfg_rescale ?? '',
@@ -1444,12 +1523,23 @@ export function createCharacterAssetTabController({
               <textarea class="mod-textarea mod-uc char-bench-ta-sm" data-field="bench-uc">${escHtml(benchChar.uc)}</textarea>
               <div class="mod-section-label">Generation Mode</div>
               <div class="char-bench-mode-toggle">
-                <button class="char-bench-mode-btn ${benchMode === 'inpaint' ? 'active' : ''}"
-                  data-action="bench-mode" data-mode="inpaint">1/2 Inpaint</button>
-                <button class="char-bench-mode-btn ${benchMode === 'char_reference' ? 'active' : ''}"
-                  data-action="bench-mode" data-mode="char_reference">Char Reference</button>
+                <button class="char-bench-mode-btn ${benchMode !== 'inpaint_v5' ? 'active' : ''}"
+                  data-action="bench-mode" data-mode="${benchV45Mode}"
+                  title="NAI 4.5 사양: 1/2 Inpaint(1152x896 · 좁은 마스크) 또는 Char Reference">V4.5</button>
+                <button class="char-bench-mode-btn ${benchMode === 'inpaint_v5' ? 'active' : ''}"
+                  data-action="bench-mode" data-mode="inpaint_v5"
+                  title="NAI V5 사양: split screen 인페인트 · 1024x1024 캔버스 · 그릴 곳 51%">V5</button>
               </div>
-              ${benchMode === 'char_reference' && selectedBenchProfile()?.cr_capable === false
+              ${benchMode !== 'inpaint_v5' ? `
+                <div class="char-bench-mode-toggle char-bench-mode-sub">
+                  <button class="char-bench-mode-btn ${benchMode === 'inpaint' ? 'active' : ''}"
+                    data-action="bench-mode" data-mode="inpaint">1/2 Inpaint</button>
+                  <button class="char-bench-mode-btn ${benchMode === 'char_reference' ? 'active' : ''}"
+                    data-action="bench-mode" data-mode="char_reference">Char Reference</button>
+                </div>
+              ` : ''}
+              ${benchModelNotice()}
+              ${benchMode === 'char_reference' && selectedBenchProfile()?.cr_capable === false && !selectedBenchProfile()?.v5
                 ? '<div class="mod-notice">선택한 프로파일이 NAI 4.5가 아닌 모델을 강제합니다 - Char Reference 생성이 거부됩니다</div>'
                 : ''}
               ${benchMode === 'char_reference' ? `
@@ -1478,6 +1568,8 @@ export function createCharacterAssetTabController({
               <textarea class="mod-textarea mod-uc char-bench-ta-sm" data-field="bench-negative">${escHtml(benchFields[benchMode].negative)}</textarea>
               <div class="char-asset-count">${benchMode === 'char_reference'
                 ? 'Char Reference: 원본(A) late-binding / 768x1344 / {1girl|1boy} + PREFIX + MAIN + solo·자세 스캐폴드 + POSTFIX'
+                : benchMode === 'inpaint_v5'
+                ? 'V5 인페인트 고정: strength 1.0 / noise 0.0 / 1024x1024 캔버스 · 왼쪽 칸에 원본 · 그릴 곳 51% / {1girl|1boy} + PREFIX + MAIN(split screen) + solo·자세 스캐폴드 + POSTFIX / 저장 = 오른쪽 절반 그대로(512x1024)'
                 : '인페인트 고정: strength 1.0 / noise 0.0 / 좁은 마스크(512x896) / {1girl|1boy} + MAIN + PREFIX + solo·자세 스캐폴드 + POSTFIX'}</div>
             </div>
             <div class="char-bench-form-footer">
@@ -1600,6 +1692,8 @@ export function createCharacterAssetTabController({
       <div class="char-asset-toolbar">
         <button class="mod-btn-sm char-asset-create-btn" data-action="open-create">+ 캐릭터 생성</button>
         <button class="mod-btn-sm" data-action="refresh">↻</button>
+        <button type="button" class="char-asset-folder-link" data-action="open-folder"
+                data-naia-title="에셋이 저장된 폴더를 엽니다">폴더 열기</button>
         <span class="char-asset-count">${characters.length} characters</span>
       </div>
       <div class="char-asset-grid">
@@ -1689,6 +1783,10 @@ export function createCharacterAssetTabController({
         </div>
         <div class="char-asset-detail-head-actions">
           <button class="mod-btn-sm" data-action="rename">이름변경</button>
+          <button class="mod-btn-sm char-asset-migrate-btn" data-action="migrate-v5" ${migrating ? 'disabled' : ''}
+            data-naia-title="대표 그림의 배경을 지운 사본을 신 사양에 만듭니다. 원본은 그대로 남습니다. Anlas 소모">${
+              migrating === selectedId ? '이전하는 중...'
+                : (migratedIds.has(selectedId) ? '신 사양으로 이전됨' : '신 사양으로 이전')}</button>
           <button class="mod-btn-sm mod-btn-danger" data-action="delete-character" ${busy ? 'disabled' : ''}>
             ${charDeleteArmed ? '한 번 더 클릭하면 삭제' : '캐릭터 삭제'}
           </button>
@@ -1706,11 +1804,12 @@ export function createCharacterAssetTabController({
         ${promptContent}
       </div>
       <div class="char-asset-apply-actions">
-        <button class="mod-btn-sm mod-btn-encode" data-action="apply-c1" ${applyDisabled} ${applyTitle}>C1 적용 (단독)</button>
+        <button class="mod-btn-sm mod-btn-encode" data-action="apply-c1" ${applyDisabled} ${applyTitle}
+          data-naia-title="C1 에 넣습니다. 쓰던 캐릭터 프롬프트는 한 칸씩 밀려 꺼집니다">C1 적용 (단독)</button>
         <button class="mod-btn-sm mod-btn-encode" data-action="apply-c1-cr" ${applyDisabled} ${applyTitle}
           title="C1 슬롯 적용 + 이 이미지를 Character Reference로 등록 (해상도는 자동 정규화)">C1 + CR 적용</button>
         <button class="mod-btn-sm mod-btn-encode" data-action="apply-c1-inset" ${applyDisabled} ${applyTitle}
-          title="C1 슬롯 적용 + 이 이미지를 레퍼런스 인셋(1152x896)으로 고정 - 기존 CR은 전부 비활성화">C1 + 레퍼런스 인셋 적용</button>
+          title="인셋의 가상 C1 에 넣고 이 이미지를 레퍼런스 인셋으로 고정 - 메인 캐릭터 슬롯은 그대로 · 기존 CR은 전부 비활성화">C1 + 레퍼런스 인셋 적용</button>
         <button class="mod-btn-sm" data-action="apply-add" ${applyDisabled} ${applyTitle}>새 슬롯으로 추가</button>
       </div>
     `;
@@ -1720,6 +1819,11 @@ export function createCharacterAssetTabController({
    *  ⚠️ `mod-btn-sm` 을 그대로 입는다 - 옆의 버튼들과 크기가 어긋나면 혼자 튄다.
    *     자리는 Character UC 라벨 줄의 **오른쪽 끝**이다. */
   function stripOutfitToggle() {
+    // 신 사양 화면도 같은 설정을 쓴다. 거기서 바꿨으면 여기서도 바뀌어 있어야 한다 - 그릴 때 다시 읽는다.
+    try {
+      const stored = globalThis.localStorage?.getItem(STRIP_OUTFIT_KEY);
+      if (stored === '1' || stored === '0') stripOutfit = stored === '1';
+    } catch (_) { /* 사생활 모드 */ }
     return `<label class="mod-btn-sm char-asset-strip"`
       + ` data-naia-title="인물 태그 + 캐릭터 특징 + 악세서리/모자만 남기고 의상 태그를 뺍니다. UC 는 그대로 둡니다.">`
       + `<input type="checkbox" data-action="toggle-strip"${stripOutfit ? ' checked' : ''}>`
@@ -1751,6 +1855,10 @@ export function createCharacterAssetTabController({
       if (action === 'select') select(button.dataset.id || '');
       else if (action === 'select-variation') selectVariationInPlace(button.dataset.hash || '');
       else if (action === 'refresh') refreshAll();
+      else if (action === 'open-folder') {
+        Promise.resolve(postJson('/api/character-asset/open-folder', {target: 'assets'}))
+          .catch(error => showToast(`폴더를 열지 못했습니다: ${error.message}`, 'error'));
+      }
       else if (action === 'open-create') openCreationBench();
       else if (action === 'staged-new') saveStaged({kind: 'new'});
       else if (action === 'staged-variation') saveStaged({kind: 'variation', character_id: selectedId});
@@ -1760,6 +1868,7 @@ export function createCharacterAssetTabController({
       else if (action === 'apply-c1-inset') applySlot('c1', false, true);
       else if (action === 'apply-add') applySlot('add_slot');
       else if (action === 'rename') renameSelected();
+      else if (action === 'migrate-v5') migrateSelected();
       else if (action === 'prompt-edit') beginPromptEdit();
       else if (action === 'prompt-edit-save') savePromptEdit();
       else if (action === 'prompt-edit-cancel') cancelPromptEdit();

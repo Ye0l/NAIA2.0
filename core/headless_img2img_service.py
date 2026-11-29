@@ -7,11 +7,20 @@ container while preserving the existing context-facing API.
 from __future__ import annotations
 
 import base64
+import copy
 import io
+import json
+import math
+import threading
 from typing import Any
 
 from core.headless_image_utils import image_to_png_bytes
+from core.nai_model_contract import inpaint_position_policy, nai_key_from_metadata, resolve_nai_model_for_context
 from core.resolution_utils import MAX_1MP_PIXELS, MAX_NAI_SOURCE_PIXELS, snap_resolution_to_multiple
+
+
+class LayerSessionChanged(RuntimeError):
+    """레이어를 올리는 사이에 인페인트 세션이 바뀌었다(라우트는 409 로 돌려준다)."""
 
 
 def _session_position_mode(characters: list[dict[str, Any]] | None) -> str:
@@ -33,6 +42,13 @@ def _session_position_mode(characters: list[dict[str, Any]] | None) -> str:
         if isinstance(character, dict) and character.get("position"):
             return "custom"
     return "auto"
+
+
+# 세션을 **갈아 끼우는** 짧은 자리(닫기 · 열기의 마지막 확인과 설치 · 상태와 순번 읽기)를 묶는다.
+# ⚠️ 닫기는 이벤트 루프에서, 열기는 워커에서 돈다 - 묶지 않으면 열기가 '그사이 닫혔나' 를 본 직후 닫기가
+#    끼어들어, 닫혔다고 알린 세션이 서버에 다시 선다. 상태와 순번을 따로 읽으면 옛 세션에 닫은 뒤의 순번이
+#    붙어 화면의 옛것 거르개를 통과한다(Codex 리뷰 2026-11-14). 안에서는 무거운 일을 하지 않는다.
+_SESSION_SWAP_LOCK = threading.RLock()
 
 
 class HeadlessImg2ImgService:
@@ -258,6 +274,91 @@ class HeadlessImg2ImgService:
                 return out
         return []
 
+    def preview_restore_source(self, value: dict[str, Any]) -> dict[str, Any]:
+        """고른 이미지에 **무엇이 들어 있는지**만 본다. 세션은 건드리지 않는다.
+
+        무엇을 복원할지 묻는 대화상자가 이 값을 쓴다 - 없는 선택지를 내밀면
+        사용자가 고른 뒤에야 실패를 보게 된다(사용자 지정 2026-09-10: 이미지를 먼저
+        고르고, 그 다음에 묻는다).
+
+        ⚠️ 조립은 `_restore_prompts` 와 **같은 함수**로 한다. 여기서 따로 세면 대화상자가
+           말한 개수와 실제로 들어가는 개수가 갈린다.
+        """
+        state = self.context.img2img_session
+        prompt_ctx = value.get("prompt_context") if isinstance(value.get("prompt_context"), dict) else {}
+        params = value.get("generation_params") if isinstance(value.get("generation_params"), dict) else {}
+        characters = self._session_characters_from_sources(
+            params, prompt_ctx, int(state.get("width") or 0), int(state.get("height") or 0))
+        main_prompt = str(prompt_ctx.get("main_prompt") or prompt_ctx.get("final_prompt") or "").strip()
+        return {
+            "label": str(value.get("label") or ""),
+            "has_main": bool(main_prompt),
+            "main_preview": main_prompt[:160],
+            "character_count": len(characters),
+            "character_previews": [str(c.get("prompt") or "")[:60] for c in characters[:4]],
+        }
+
+    def _restore_prompts(self, value: Any) -> dict[str, Any] | None:
+        """EXIF 를 잃은 그림으로 연 세션에, **다른 출처의 프롬프트만** 되살린다.
+
+        제보(2026-09-10): 만화를 그리는 사용자가 포토샵으로 고친 그림을 다시 들여오면
+        메타데이터가 없어 캐릭터·메인 프롬프트가 빈 채로 인페인트가 열린다. 세션은
+        "그 그림의 캐릭터만 쓴다"는 규칙이라(라이브 UI 폴백 없음) 빈 것이 정상 동작이고,
+        고칠 자리는 **사용자가 출처를 직접 지목하는 길**이다.
+
+        ⚠️ 캐릭터 조립은 반드시 `_session_characters_from_sources` 를 쓴다. 세션을 열 때와
+           같은 함수여야 한다 - 손으로 다시 짜면 두 길이 갈린다(같은 실수 이력이 있다).
+        ⚠️ **그림·마스크·캔버스는 건드리지 않는다.** 프롬프트만 바꾼다(사용자 지정).
+           좌표는 캐릭터에 딸려 오므로 `position_mode` 는 원본을 따라 다시 정한다.
+        """
+        context = self.context
+        state = context.img2img_session
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except Exception:
+                return context._toast("프롬프트 복원 값을 읽지 못했습니다", level="error")
+        if not isinstance(value, dict):
+            return context._toast("프롬프트 복원 값이 비어 있습니다", level="error")
+
+        prompt_ctx = value.get("prompt_context") if isinstance(value.get("prompt_context"), dict) else {}
+        params = value.get("generation_params") if isinstance(value.get("generation_params"), dict) else {}
+        characters = self._session_characters_from_sources(
+            params, prompt_ctx, int(state.get("width") or 0), int(state.get("height") or 0))
+        main_prompt = str(prompt_ctx.get("main_prompt") or prompt_ctx.get("final_prompt") or "").strip()
+
+        if not characters and not main_prompt:
+            # 여기서 조용히 성공하면 사용자는 "복원했는데 그대로" 를 보게 된다.
+            return context._toast("그 이미지에는 복원할 프롬프트가 없습니다", level="error")
+
+        # 무엇을 되살릴지는 **이미지를 고른 뒤** 사용자가 정한다(사용자 지정 2026-09-10).
+        # 그림에 든 것과 고른 것이 어긋날 수 있으므로(캐릭터만 골랐는데 캐릭터가 없다)
+        # 교집합이 비면 조용히 넘어가지 말고 그 사실을 말한다.
+        scope = str(value.get("scope") or "both").strip().lower()
+        if scope not in {"both", "main", "characters"}:
+            scope = "both"
+        want_main = scope in {"both", "main"} and bool(main_prompt)
+        want_chars = scope in {"both", "characters"} and bool(characters)
+        if not want_main and not want_chars:
+            missing = "캐릭터" if scope == "characters" else "메인 프롬프트"
+            return context._toast(f"그 이미지에는 {missing}가 없습니다", level="error")
+
+        restored = []
+        if want_main:
+            state["main_prompt"] = main_prompt
+            restored.append("메인 프롬프트")
+        if want_chars:
+            state["characters"] = characters
+            state["position_mode"] = _session_position_mode(characters)
+            restored.append(f"캐릭터 {len(characters)}명")
+        label = str(value.get("label") or "").strip()
+        return self.module_state({
+            "_headless_extra_messages": [
+                context._toast(
+                    f"{' · '.join(restored)} 복원{f' ({label})' if label else ''}", level="success")
+            ]
+        })
+
     @staticmethod
     def _session_has_user_work(state: dict[str, Any]) -> bool:
         """이 세션에 **사람이 손댄 것**이 있는가. 있으면 덮어쓰기를 거절한다.
@@ -273,6 +374,11 @@ class HeadlessImg2ImgService:
             return True
         if state.get("has_mask") or state.get("user_mask_bytes"):
             return True
+        # 올려 둔 이미지와 숨긴 베이스도 작업이다 - 덮어쓰면 다시 올릴 길이 없다.
+        if state.get("layers") or state.get("base_visible", True) is False:
+            return True
+        if state.get("base_flip_x") or state.get("base_flip_y"):
+            return True
         try:
             if abs(float(state.get("base_scale") or 1.0) - 1.0) > 1e-6:
                 return True
@@ -286,7 +392,44 @@ class HeadlessImg2ImgService:
         base = (int(state.get("base_width") or 0), int(state.get("base_height") or 0))
         return canvas != base and all(canvas) and all(base)
 
-    def open_session_from_bytes(
+    def open_session_from_bytes(self, *args, **kwargs):
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        # ⚠️ 닫기 횟수는 **잠금을 기다리기 전에** 적는다. 열기는 그림을 풀고 줄이느라 수백 ms 가
+        #    걸리고 잠금도 기다린다 - 그사이 [세션 닫기] 가 오면 늦게 끝난 열기가 방금 닫은 세션을
+        #    다시 살렸다(Codex 조사 2026-11-14 F3). 닫기가 이긴다.
+        kwargs["_closes_at_entry"] = self.close_count()
+        with pipeline_swap_lock(self.context):
+            return self._draft_locked_open_session_from_bytes(*args, **kwargs)
+
+    # ------------------------------------------------------------------
+    # 세션 순번 - 늦게 도착한 옛 상태를 화면이 버리게 한다
+    # ------------------------------------------------------------------
+
+    def close_count(self) -> int:
+        return int(getattr(self.context, "_img2img_close_count", 0) or 0)
+
+    def session_revision(self) -> int:
+        return int(getattr(self.context, "_img2img_session_revision", 0) or 0)
+
+    def _session_snapshot(self) -> tuple[dict[str, Any], int]:
+        """세션과 그 순번을 **한 번에** 읽는다(닫기 · 설치와 엇갈리지 않게)."""
+        with _SESSION_SWAP_LOCK:
+            session = self.context.img2img_session
+            return (session if isinstance(session, dict) else {}), self.session_revision()
+
+    def _bump_session_revision(self) -> int:
+        """열기 · 닫기마다 순번을 올린다. 화면은 이보다 낮은 순번의 img2img 상태를 버린다.
+
+        ⚠️ 시각(ms)을 바닥으로 쓴다. 0 부터 세면 백엔드를 다시 켰을 때 순번이 되감겨, 옛
+           순번을 들고 있는 화면이 새 서버의 상태를 전부 '옛것' 으로 버린다.
+        """
+        import time
+
+        revision = max(self.session_revision() + 1, time.time_ns() // 1_000_000)
+        self.context._img2img_session_revision = revision
+        return revision
+
+    def _draft_locked_open_session_from_bytes(
         self,
         image_bytes: bytes,
         *,
@@ -295,6 +438,7 @@ class HeadlessImg2ImgService:
         generation_params: dict[str, Any] | None = None,
         prompt_context: dict[str, Any] | None = None,
         resize_1mp: bool = True,
+        _closes_at_entry: int | None = None,
     ) -> dict[str, Any]:
         context = self.context
         if not image_bytes:
@@ -320,6 +464,8 @@ class HeadlessImg2ImgService:
         image = self._session_image_from_bytes(bytes(image_bytes), resize_1mp=resize_1mp)
         png_bytes = self._image_to_png_bytes(image)
         preview, preview_width, preview_height = self._image_preview_data_url(image)
+        from core.event_map.draft import exit_for_owner
+        exit_for_owner(context, "Inpaint")
         context._img2img_window_counter += 1
         params = dict(generation_params or {})
         prompt_ctx = dict(prompt_context or {})
@@ -333,19 +479,27 @@ class HeadlessImg2ImgService:
         )
         negative_prompt = str(params.get("negative_prompt") or params.get("uc") or context.negative_prompt_text or "")
         clean_mode = "inpaint" if str(mode or "").lower() == "inpaint" else "img2img"
-        # V5 인가. 가상 캔버스는 V5 인페인트 **전용**이다(사용자 지정 2026-08-26:
-        # "V5 모드에서는 별도 팝업이 아니라 Result 안에서 직접 수정").
+        # 모든 NAI 인페인트는 같은 캔버스를 쓴다. 일반 img2img는 팝업을 유지한다.
         # ⚠️ 판정이 실패하면 **예전 길**로 간다. 여기서 예외가 새면 결과 우클릭
         #    인페인트가 통째로 죽는데, 그건 캔버스를 못 쓰는 것보다 훨씬 나쁘다.
         try:
-            canvas_supported = bool(context._is_naid5_model()) and clean_mode == "inpaint"
+            canvas_supported = clean_mode == "inpaint"
         except Exception:
             canvas_supported = False
         # 세션 캐릭터를 **먼저** 만든다 - `position_mode` 를 이것으로 정하기 때문이다.
         session_characters = self._session_characters_from_sources(
             params, prompt_ctx, int(image.width), int(image.height)
         )
-        context.img2img_session = {
+        source_preset = params.get("_pe_preset")
+        if not isinstance(source_preset, dict) or not source_preset.get("name"):
+            source_preset = None
+        new_session = {
+            "source_model": nai_key_from_metadata(params.get("model"), params.get("source")),
+            "source_preset": copy.deepcopy(source_preset),
+            "original_main_prompt": main_prompt,
+            "original_negative_prompt": negative_prompt,
+            "model_override": "",
+            "swap": None,
             "active": True,
             "window_id": context._img2img_window_counter,
             "mode": clean_mode,
@@ -399,6 +553,19 @@ class HeadlessImg2ImgService:
             # 변형을 먹인 뒤의 크기(화면이 손잡이를 그리는 데 필요하다).
             "placed_width": int(image.width),
             "placed_height": int(image.height),
+            # ── 레이어(사용자 지정 2026-10-03) ──────────────────────────────
+            # 베이스 위아래에 이미지를 더 올린다. 베이스는 `base_*` 키를 그대로 쓰고
+            # (예전 계약), 덧붙인 것만 `layers` 에 산다. 쌓는 순서는 `layer_order`
+            # 하나가 정한다 - 베이스도 그 안에서 `"base"` 로 자리를 갖는다.
+            "layers": [],
+            "layer_order": ["base"],
+            # 이동·확대·회전이 먹는 레이어. 화면은 이것을 보고 선택 테두리를 그린다.
+            "active_layer": "base",
+            "base_visible": True,
+            # 좌우 · 상하 반전(사용자 지정 2026-10-05). 합성은 반전 -> 확대 -> 회전 순서다.
+            "base_flip_x": False,
+            "base_flip_y": False,
+            "layer_counter": 0,
             # 사용자가 칠한 마스크(캔버스 좌표). 빈 곳 마스크와는 따로 보관해야
             # 오프셋을 다시 옮겼을 때 칠한 것을 잃지 않는다.
             "user_mask_bytes": b"",
@@ -435,6 +602,19 @@ class HeadlessImg2ImgService:
             "generation_terminal_request_ids": [],
             "generation_error": "",
         }
+        # ⚠️ **넣기 직전에 한 번 더 본다.** 위의 검사와 여기 사이에 그림을 풀고 줄이느라
+        #    수백 ms 가 걸리고(워커 스레드), 그동안 이벤트 루프에서 레이어 업로드 · 마스크가
+        #    들어올 수 있다 - 그대로 덮으면 방금 성공한 작업이 사라진다(Codex 재리뷰 2026-10-03).
+        with _SESSION_SWAP_LOCK:
+            current = context.img2img_session or {}
+            if current.get("active") and self._session_has_user_work(current):
+                raise ValueError(
+                    "편집 중인 인페인트 세션이 있습니다. 먼저 [세션 닫기] 를 누른 뒤 다시 여세요."
+                )
+            if _closes_at_entry is not None and self.close_count() != _closes_at_entry:
+                raise ValueError("여는 사이에 세션이 닫혀 열지 않았습니다. 다시 여세요.")
+            context.img2img_session = new_session
+            self._bump_session_revision()
         return self.module_state()
 
     @staticmethod
@@ -445,6 +625,44 @@ class HeadlessImg2ImgService:
             value = 70
         return 1.0 if value == 99 else max(1, min(99, value)) / 100.0
 
+    def validate_model_override(self, value: Any) -> str:
+        """Resolve aliases strictly; an unknown key must never fall back to 4.5."""
+        from core.nai_model_contract import (
+            BUILTIN_NAI_MODEL_SPECS, NAI_LEGACY_KEY_ALIASES,
+            normalize_nai_model_key, resolve_nai_model_spec,
+        )
+
+        if not isinstance(value, str):
+            raise ValueError("Invalid inpaint model")
+        key = normalize_nai_model_key(value)
+        if not key:
+            return ""
+        getter = getattr(self.context, "_nai_model_registry", None)
+        if callable(getter):
+            registry = getter()
+            if not registry.has_key(key):
+                key = NAI_LEGACY_KEY_ALIASES.get(key, key)
+            try:
+                spec = registry.resolve(key)
+            except (KeyError, ValueError) as exc:
+                raise ValueError("Unknown inpaint model") from exc
+        else:
+            key = NAI_LEGACY_KEY_ALIASES.get(key, key)
+            if key not in BUILTIN_NAI_MODEL_SPECS:
+                raise ValueError("Unknown inpaint model")
+            spec = resolve_nai_model_spec(key)
+        if spec.family not in {"v4.5", "v5"}:
+            raise ValueError("Inpaint model must be NAI v4.5 or v5")
+        return spec.key
+
+    def effective_model(self) -> str:
+        state = self.context.img2img_session or {}
+        return str(state.get("model_override") or self.context._current_model_key() or "")
+
+    def position_policy(self) -> str:
+        spec = resolve_nai_model_for_context(self.context, self.effective_model())
+        return inpaint_position_policy(spec.key, {spec.key: spec})
+
     def _anlas_cost_fields(self) -> dict[str, Any]:
         """이 세션으로 생성하면 얼마인가. NAI 가 아니면 뜻이 없으니 0.
 
@@ -452,25 +670,28 @@ class HeadlessImg2ImgService:
         보고 **캔버스 해상도 + 유료 표식**을 세워 준다.
         """
         try:
-            if str(self.context.get_api_mode() or "").upper() != "NAI":
-                return {"nai_anlas_cost": 0, "nai_anlas_cost_if_paid": 0}
-            from core.nai_anlas_cost import cost_params_for_context, estimate_anlas_cost
+            from core.nai_anlas_cost import cost_snapshot_for_context
 
-            params = cost_params_for_context(self.context)
-            return {
-                "nai_anlas_cost": estimate_anlas_cost(self.context, params),
-                "nai_anlas_cost_if_paid": estimate_anlas_cost(
-                    self.context, params, ignore_free=True),
-            }
+            # 금액과 **그 차례**(`nai_cost_rev`)를 함께 싣는다. 금액은 파라미터 메시지 · 레퍼런스 인셋의 상태로도 화면에
+            # 가고, 화면은 차례가 낮은 금액을 버린다 - 이 길만 번호가 없으면 늦게 온 옛 답이 방금 실은 금액을 덮는다
+            # (Codex 리뷰 2026-10-10). NAI 가 아니면 0 이다.
+            snapshot = cost_snapshot_for_context(self.context)
+            snapshot.pop("params", None)
+            return snapshot
         except Exception as exc:   # noqa: BLE001 - 금액 표시가 세션을 죽이면 안 된다
             print(f"[warn] inpaint anlas estimate failed: {ascii(exc)}", flush=True)
             return {}
 
     def module_state(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         context = self.context
-        state = context.img2img_session if isinstance(context.img2img_session, dict) else {}
+        state, revision = self._session_snapshot()
         if not state.get("active"):
-            payload = context._module_state_payload("img2img", {"active": False})
+            # ⚠️ 세션이 끝난 상태도 금액을 싣는다. 끝나면 Generate 는 다시 일반 생성으로 나가는데(레퍼런스 인셋이 켜져
+            #    있으면 그 캔버스로), 여기서 안 실으면 세션 때의 금액이 화면에 남는다 - 유료 인셋을 켠 채 무료 세션을
+            #    열었다 닫으면 0 이 남았다(Codex 리뷰 2026-10-10).
+            payload = context._module_state_payload("img2img", {
+                "active": False, "session_revision": revision, **self._anlas_cost_fields(),
+            })
             if extra:
                 payload.update(extra)
             return payload
@@ -490,6 +711,7 @@ class HeadlessImg2ImgService:
         generation_busy = generation_status in {"submitting", "queued", "running"}
         payload = context._module_state_payload("img2img", {
             "active": True,
+            "session_revision": revision,
             "window_id": int(state.get("window_id", 0) or 0),
             "mode": mode,
             # ⚠️ 캔버스 상태를 여기 안 실으면 화면이 캔버스를 볼 방법이 없다.
@@ -502,6 +724,11 @@ class HeadlessImg2ImgService:
             #    같은 답이 나온다.
             **self._anlas_cost_fields(),
             "source_label": str(state.get("source_label") or "Result Image"),
+            "source_model": str(state.get("source_model") or ""),
+            "source_preset": str((state.get("source_preset") or {}).get("name") or ""),
+            "model_override": str(state.get("model_override") or ""),
+            "effective_model": self.effective_model(),
+            "swap": copy.deepcopy(state.get("swap")),
             "width": int(state.get("width", 0) or 0),
             "height": int(state.get("height", 0) or 0),
             "preview": str(state.get("preview") or ""),
@@ -556,6 +783,7 @@ class HeadlessImg2ImgService:
             # 화면은 이 값으로 캔버스 패널을 띄울지 정한다. `canvas_active` 로는 안 된다 -
             # 사용자가 캔버스를 끄면 패널까지 사라져 다시 켤 방법이 없어진다.
             "canvas_supported": bool(state.get("canvas_supported")),
+            "position_policy": self.position_policy(),
             "canvas_active": bool(state.get("canvas_active")),
             # 무엇 하러 연 캔버스인가. 화면은 이 값으로 '캐릭터 에셋 액자' 버튼을
             # 그때만 띄운다 - 늘 띄우면 평소 인페인트에 쓸데없는 버튼이 붙는다.
@@ -571,16 +799,432 @@ class HeadlessImg2ImgService:
             "placed_height": int(state.get("placed_height") or 0),
             "base_scale": float(state.get("base_scale") or 1.0),
             "base_rotation": float(state.get("base_rotation") or 0.0),
+            # 레이어는 캔버스를 쓰는 세션에만 싣는다. 옛 img2img 팝업 길에는 뜻이 없고,
+            # 베이스 썸네일을 굽느라 그림을 한 번 더 열 이유도 없다.
+            **(self._layers_state(state) if state.get("canvas_supported") else {}),
         }
+
+    # ------------------------------------------------------------------
+    # 레이어(사용자 지정 2026-10-03)
+    # ------------------------------------------------------------------
+
+    # 덧붙일 수 있는 이미지 수. 레이어마다 원본 바이트와 디코드한 그림을 쥐고, 조작
+    # 한 번마다 전부 다시 합성한다 - 끝없이 열어 두면 메모리와 합성 시간이 함께 는다.
+    LAYER_LIMIT = 8
+    # 올린 이미지의 긴 변 상한. 확대는 4배까지라 이보다 큰 원본은 합성만 느리게 한다.
+    LAYER_MAX_SIDE = 2048
+    # 새 레이어가 처음 앉는 크기 - 캔버스의 이 비율 안에 들어오게 줄인다(키우지는 않는다).
+    # 캔버스를 꽉 채우면 베이스가 통째로 가려져 "그림이 사라졌다" 로 읽힌다.
+    LAYER_INITIAL_FIT = 0.6
+    LAYER_THUMB_SIDE = 112
+
+    @staticmethod
+    def _layer_order(state: dict[str, Any]) -> list[str]:
+        """아래 -> 위 순서. 베이스와 덧붙인 레이어가 **꼭 한 번씩** 든다.
+
+        ⚠️ 저장된 순서를 그대로 믿지 않는다. 지운 레이어가 남아 있거나 새 레이어가
+           빠져 있으면 합성이 그것을 건너뛰거나 두 번 그린다 - 여기서 늘 맞춰 준다.
+        """
+        ids = ["base"] + [str(layer.get("id")) for layer in (state.get("layers") or [])]
+        order: list[str] = []
+        for layer_id in state.get("layer_order") or []:
+            layer_id = str(layer_id)
+            if layer_id in ids and layer_id not in order:
+                order.append(layer_id)
+        if "base" not in order:
+            order.insert(0, "base")
+        order.extend(layer_id for layer_id in ids if layer_id not in order)
+        return order
+
+    @staticmethod
+    def _find_layer(state: dict[str, Any], layer_id: Any) -> dict[str, Any] | None:
+        wanted = str(layer_id or "")
+        for layer in state.get("layers") or []:
+            if str(layer.get("id")) == wanted:
+                return layer
+        return None
+
+    @staticmethod
+    def _thumb_data_url(image: Any, max_side: int = 112) -> str:
+        """레이어 목록에 띄울 작은 그림. 투명이 있으면 PNG(체크무늬가 비쳐야 한다)."""
+        thumb = image.copy()
+        thumb.thumbnail((max_side, max_side))
+        buf = io.BytesIO()
+        if thumb.mode == "RGBA":
+            thumb.save(buf, format="PNG", optimize=True)
+            kind = "png"
+        else:
+            thumb.convert("RGB").save(buf, format="JPEG", quality=82)
+            kind = "jpeg"
+        return f"data:image/{kind};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _base_thumb(self) -> str:
+        state = self.context.img2img_session
+        source = state.get("source_bytes") or state.get("image_bytes") or b""
+        key = (int(state.get("window_id", 0) or 0), bool(state.get("resize_1mp", True)), len(source))
+        cached = getattr(self, "_base_thumb_cache", None)
+        if cached and cached[0] == key:
+            return cached[1]
+        try:
+            url = self._thumb_data_url(self._base_image(), self.LAYER_THUMB_SIDE)
+        except Exception:   # noqa: BLE001 - 썸네일 하나 때문에 상태가 죽으면 안 된다
+            url = ""
+        self._base_thumb_cache = (key, url)
+        return url
+
+    def _layer_image(self, layer: dict[str, Any]):
+        """덧붙인 레이어의 그림. 세션이 사는 동안 바뀌지 않으므로 디코드한 것을 쥔다.
+
+        ⚠️ 조작 한 번마다 레이어 수만큼 PNG 를 다시 푸는 것은 베이스에서 이미 한 번
+           치른 실수다(`_base_image` 주석). 창 번호 + id + 바이트 길이가 같으면 그대로 준다.
+        """
+        from PIL import Image
+
+        raw = layer.get("source_bytes") or b""
+        if not raw:
+            return None
+        window = int(self.context.img2img_session.get("window_id", 0) or 0)
+        key = (window, str(layer.get("id")), len(raw))
+        cache = self._layer_cache()
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        try:
+            image = Image.open(io.BytesIO(bytes(raw)))
+            image.load()
+        except Exception as exc:   # noqa: BLE001 - 레이어 하나 때문에 합성이 죽으면 안 된다
+            print(f"[v5-canvas] layer unreadable: {ascii(exc)}", flush=True)
+            return None
+        self._prune_layer_cache()
+        cache[key] = image
+        return image
+
+    def _layer_cache(self) -> dict:
+        cache = getattr(self, "_layer_image_cache", None)
+        if not isinstance(cache, dict):
+            cache = self._layer_image_cache = {}
+        return cache
+
+    def _prune_layer_cache(self) -> None:
+        """지금 세션에 **없는** 레이어의 그림을 놓는다(다른 창 · 지운 레이어).
+
+        ⚠️ 창이 바뀔 때만 버리면, 한 세션에서 올리고 지우기를 되풀이할 때 지운 그림이
+           계속 쌓여 8장 상한이 메모리를 못 막는다(Codex 리뷰 2026-10-03).
+        """
+        state = self.context.img2img_session if isinstance(self.context.img2img_session, dict) else {}
+        window = int(state.get("window_id", 0) or 0)
+        alive = {str(layer.get("id")) for layer in state.get("layers") or []}
+        cache = self._layer_cache()
+        for key in [k for k in cache if k[0] != window or k[1] not in alive]:
+            cache.pop(key, None)
+
+    def _layers_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        """화면이 레이어 목록과 선택 테두리를 그리는 데 필요한 값(아래 -> 위)."""
+        by_id = {str(layer.get("id")): layer for layer in state.get("layers") or []}
+        rows: list[dict[str, Any]] = []
+        for layer_id in self._layer_order(state):
+            if layer_id == "base":
+                rows.append({
+                    "id": "base",
+                    "kind": "base",
+                    "name": "원본",
+                    "visible": state.get("base_visible", True) is not False,
+                    "width": int(state.get("base_width") or 0),
+                    "height": int(state.get("base_height") or 0),
+                    "offset_x": int(state.get("base_offset_x") or 0),
+                    "offset_y": int(state.get("base_offset_y") or 0),
+                    "placed_width": int(state.get("placed_width") or 0),
+                    "placed_height": int(state.get("placed_height") or 0),
+                    "scale": float(state.get("base_scale") or 1.0),
+                    "rotation": float(state.get("base_rotation") or 0.0),
+                    "flip_x": bool(state.get("base_flip_x")),
+                    "flip_y": bool(state.get("base_flip_y")),
+                    "thumb": self._base_thumb(),
+                })
+                continue
+            layer = by_id.get(layer_id)
+            if not layer:
+                continue
+            rows.append({
+                "id": layer_id,
+                "kind": "image",
+                "name": str(layer.get("name") or "이미지"),
+                "visible": layer.get("visible", True) is not False,
+                "width": int(layer.get("width") or 0),
+                "height": int(layer.get("height") or 0),
+                "offset_x": int(layer.get("offset_x") or 0),
+                "offset_y": int(layer.get("offset_y") or 0),
+                "placed_width": int(layer.get("placed_width") or 0),
+                "placed_height": int(layer.get("placed_height") or 0),
+                "scale": float(layer.get("scale") or 1.0),
+                "rotation": float(layer.get("rotation") or 0.0),
+                "flip_x": bool(layer.get("flip_x")),
+                "flip_y": bool(layer.get("flip_y")),
+                "thumb": str(layer.get("thumb") or ""),
+            })
+        active = str(state.get("active_layer") or "base")
+        if active != "base" and active not in by_id:
+            active = "base"
+        return {"layers": rows, "active_layer": active, "layer_limit": self.LAYER_LIMIT}
+
+    def _normalize_layer_image(self, image_bytes: bytes):
+        """올린 파일을 레이어 그림으로. 투명이 실제로 있을 때만 RGBA 로 둔다."""
+        from PIL import Image, ImageOps
+
+        image = Image.open(io.BytesIO(bytes(image_bytes)))
+        image.load()
+        try:
+            image = ImageOps.exif_transpose(image)
+        except Exception:   # noqa: BLE001 - EXIF 가 깨져 있어도 그림은 쓴다
+            pass
+        transparent = image.mode in ("RGBA", "LA", "PA") or (
+            image.mode == "P" and "transparency" in image.info)
+        image = image.convert("RGBA" if transparent else "RGB")
+        if image.mode == "RGBA" and image.getchannel("A").getextrema() == (255, 255):
+            # 알파가 있어도 전부 불투명이면 RGB 로 - 합성이 알파 붙여넣기를 안 탄다.
+            image = image.convert("RGB")
+        longest = max(image.width, image.height)
+        if longest > self.LAYER_MAX_SIDE:
+            ratio = self.LAYER_MAX_SIDE / float(longest)
+            image = image.resize(
+                (max(1, int(round(image.width * ratio))), max(1, int(round(image.height * ratio)))),
+                Image.Resampling.LANCZOS)
+        return image
+
+    def prepare_layer(self, image_bytes: bytes, *, name: str = "") -> dict[str, Any]:
+        """올린 파일을 레이어 재료로 만든다 - **세션을 건드리지 않는다**(워커 스레드용).
+
+        ⚠️ 디코드·축소·PNG·썸네일은 느려서(큰 사진은 수백 ms) 워커에서 돌리지만, 세션에
+           넣는 일은 `insert_layer` 가 **이벤트 루프에서** 한다. 둘을 한 함수로 워커에서
+           돌렸더니 동시 업로드가 같은 `layer_counter` 를 읽어 같은 id 를 붙이거나, 삭제가
+           목록을 갈아 끼운 사이에 버려진 목록에 붙어 사라질 수 있었다(Codex 리뷰
+           2026-10-03 HIGH). WS 명령도 이벤트 루프에서 돌므로 거기서 넣으면 저절로 줄을 선다.
+        """
+        try:
+            image = self._normalize_layer_image(image_bytes)
+        except Exception as exc:
+            raise RuntimeError("이미지를 읽지 못했습니다") from exc
+        label = str(name or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+        if "." in label:
+            label = label.rsplit(".", 1)[0]
+        return {
+            "image": image,
+            "label": label[:40],
+            "source_bytes": self._image_to_png_bytes(image),
+            "thumb": self._thumb_data_url(image, self.LAYER_THUMB_SIDE),
+        }
+
+    def add_layer_from_bytes(self, image_bytes: bytes, *, name: str = "") -> dict[str, Any]:
+        """한 스레드에서 다 하는 길(시험 · 동기 호출용). 라우트는 둘로 나눠 쓴다."""
+        return self.insert_layer(self.prepare_layer(image_bytes, name=name))
+
+    def insert_layer(self, prepared: dict[str, Any], *, window_id: Any = None) -> dict[str, Any]:
+        """준비한 레이어를 **맨 위**에 넣고 그 레이어를 고른다.
+
+        처음 자리는 캔버스 한가운데, 크기는 캔버스의 `LAYER_INITIAL_FIT` 안이다.
+        `window_id` 를 주면 **그 세션일 때만** 넣는다 - 업로드가 오는 사이에 세션을 닫고
+        다른 그림을 열면, 옛 세션의 이미지가 새 세션에 붙는다(Codex 리뷰 2026-10-03 HIGH).
+        """
+        from utils.v5_inpaint_canvas import clamp_scale, placed_size
+
+        context = self.context
+        state = context.img2img_session
+        if not state.get("active"):
+            raise RuntimeError("열려 있는 인페인트 세션이 없습니다")
+        if window_id not in (None, "") and str(window_id) != str(state.get("window_id")):
+            raise LayerSessionChanged("인페인트 세션이 바뀌었습니다 - 이미지를 다시 올려 주세요")
+        if not state.get("canvas_supported"):
+            raise RuntimeError("레이어는 V5 인페인트 캔버스에서만 쓸 수 있습니다")
+        layers = state.setdefault("layers", [])
+        if len(layers) >= self.LAYER_LIMIT:
+            raise RuntimeError(f"레이어는 {self.LAYER_LIMIT}장까지 올릴 수 있습니다")
+        image = prepared["image"]
+        canvas_w, canvas_h = self._canvas_size(state)
+        fit = min(1.0,
+                  canvas_w * self.LAYER_INITIAL_FIT / max(1, image.width),
+                  canvas_h * self.LAYER_INITIAL_FIT / max(1, image.height))
+        scale = clamp_scale(fit)
+        placed_w, placed_h = placed_size(image, scale)
+        counter = int(state.get("layer_counter", 0) or 0) + 1
+        layer_id = f"L{counter}"
+        layer = {
+            "id": layer_id,
+            "name": (prepared.get("label") or f"이미지 {counter}")[:40],
+            "source_bytes": prepared["source_bytes"],
+            "width": int(image.width),
+            "height": int(image.height),
+            "offset_x": int(round((canvas_w - placed_w) / 2)),
+            "offset_y": int(round((canvas_h - placed_h) / 2)),
+            "scale": scale,
+            "rotation": 0.0,
+            "flip_x": False,
+            "flip_y": False,
+            "placed_width": int(placed_w),
+            "placed_height": int(placed_h),
+            "visible": True,
+            "thumb": prepared.get("thumb") or "",
+        }
+        state["layer_counter"] = counter
+        layers.append(layer)
+        # 이미 푼 그림을 그대로 캐시에 넣는다 - 첫 합성이 PNG 를 다시 풀 이유가 없다.
+        cache_key = (int(state.get("window_id", 0) or 0), layer_id, len(layer["source_bytes"]))
+        self._layer_cache()[cache_key] = image
+        state["layer_order"] = self._layer_order(state)      # 새 레이어는 맨 위(끝)에 붙는다
+        state["active_layer"] = layer_id
+        state["canvas_active"] = True
+        print(f"[v5-canvas] layer added: {layer_id} {image.width}x{image.height} {image.mode}", flush=True)
+        return self._recompose_canvas()
+
+    def _layer_command(self, key: str, value: Any) -> dict[str, Any] | None:
+        """`layer_*` 파라미터. 베이스(`"base"`)는 예전 `base_*` 길로 보낸다.
+
+        ⚠️ 베이스를 따로 다시 짜지 않는다 - 확대/회전/초기화 규칙(앵커 · 캔버스 크기
+           되돌리기 · 되돌리기와의 순서)은 `base_*` 쪽이 이미 실측으로 맞춰 둔 것이다.
+        """
+        context = self.context
+        state = context.img2img_session
+        payload = value if isinstance(value, dict) else {"id": value}
+        layer_id = str(payload.get("id") or "base")
+        layer = None if layer_id == "base" else self._find_layer(state, layer_id)
+        if layer_id != "base" and layer is None:
+            return context._toast("그 레이어는 이미 없습니다", level="error")
+
+        if key == "layer_select":
+            state["active_layer"] = layer_id
+            return self.module_state()
+        if key == "layer_visible":
+            visible = context._coerce_bool(payload.get("visible", True))
+            if layer is None:
+                state["base_visible"] = visible
+            else:
+                layer["visible"] = visible
+            return self._recompose_canvas()
+        if key == "layer_move":
+            order = self._layer_order(state)
+            index = order.index(layer_id)
+            step = -1 if str(payload.get("dir") or "").lower() == "down" else 1
+            target = index + step
+            if 0 <= target < len(order):
+                order[index], order[target] = order[target], order[index]
+                state["layer_order"] = order
+                return self._recompose_canvas()
+            return self.module_state()
+        if key == "layer_remove":
+            if layer is None:
+                return context._toast("원본은 지울 수 없습니다 - 숨기려면 눈 단추를 누르세요", level="error")
+            state["layers"] = [item for item in state.get("layers") or [] if item is not layer]
+            state["layer_order"] = [item for item in self._layer_order(state) if item != layer_id]
+            if str(state.get("active_layer") or "base") == layer_id:
+                state["active_layer"] = "base"
+            self._prune_layer_cache()
+            return self._recompose_canvas()
+
+        if key == "layer_flip":
+            return self._flip_layer(layer, str(payload.get("axis") or "x").strip().lower())
+
+        # ── 여기부터 기하 ────────────────────────────────────────────────
+        if layer is None:
+            if key == "layer_offset":
+                return self._set_base_offset(payload)
+            if key == "layer_scale":
+                return self._set_base_transform(scale=payload.get("value"), at=payload.get("at"))
+            if key == "layer_rotation":
+                return self._set_base_transform(rotation=payload.get("value"), at=payload.get("at"))
+            if key == "layer_reset":
+                return self.set_param("base_reset", None)
+            return None
+        from utils.v5_inpaint_canvas import clamp_scale, normalize_rotation, placed_size
+
+        if key == "layer_offset":
+            position = self._normalized_position(payload)
+            if position is None:
+                return context._toast("레이어 위치를 읽지 못했습니다", level="error")
+            layer["offset_x"] = int(round(position["x"]))
+            layer["offset_y"] = int(round(position["y"]))
+            return self._recompose_canvas()
+        if key in {"layer_scale", "layer_rotation"}:
+            at = payload.get("at")
+            if not isinstance(at, dict):
+                # ⚠️ 기준점이 없으면(슬라이더 · ± · 가운데 버튼 회전) **레이어 한가운데**를
+                #    붙잡는다. 베이스처럼 캔버스 한가운데를 잡으면, 구석에 놓은 스티커를
+                #    돌리는 순간 캔버스 반대편으로 휙 날아간다(실측 2026-10-03: 30° 에
+                #    중심이 x 668 -> 761).
+                at = {
+                    "x": float(layer.get("offset_x") or 0) + float(layer.get("placed_width") or 0) / 2.0,
+                    "y": float(layer.get("offset_y") or 0) + float(layer.get("placed_height") or 0) / 2.0,
+                }
+            anchor = self._anchor_from_canvas_point(at, layer_id)
+            if key == "layer_scale":
+                layer["scale"] = clamp_scale(payload.get("value"))
+            else:
+                layer["rotation"] = normalize_rotation(payload.get("value"))
+            return self._recompose_canvas(anchor, anchor_layer=layer_id)
+        if key == "layer_reset":
+            image = self._layer_image(layer)
+            canvas_w, canvas_h = self._canvas_size(state)
+            if image is not None:
+                fit = min(1.0,
+                          canvas_w * self.LAYER_INITIAL_FIT / max(1, image.width),
+                          canvas_h * self.LAYER_INITIAL_FIT / max(1, image.height))
+                layer["scale"] = clamp_scale(fit)
+                placed_w, placed_h = placed_size(image, layer["scale"])
+                layer["offset_x"] = int(round((canvas_w - placed_w) / 2))
+                layer["offset_y"] = int(round((canvas_h - placed_h) / 2))
+            layer["rotation"] = 0.0
+            layer["flip_x"] = layer["flip_y"] = False
+            return self._recompose_canvas()
+        return None
+
+    @staticmethod
+    def _oriented(image: Any, flip_x: Any, flip_y: Any):
+        """반전을 먹인 그림. 안 뒤집었으면 **같은 객체**를 그대로 준다(예전과 바이트까지 같다)."""
+        if not flip_x and not flip_y:
+            return image
+        from PIL import Image
+
+        if flip_x:
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if flip_y:
+            image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        return image
+
+    def _flip_layer(self, layer: dict[str, Any] | None, axis: str) -> dict[str, Any]:
+        """좌우(`x`) · 상하(`y`) 반전 - **화면에 보이는 그대로** 거울처럼 뒤집는다.
+
+        합성 순서는 반전 -> 확대 -> 회전이다. 돌려 둔 레이어를 그 자리에서 뒤집으려면 원본만
+        뒤집어서는 안 된다: 거울(H)과 회전(R)은 `H·R(θ) = R(-θ)·H` 로 엇갈리므로 **회전의
+        부호도 함께 바꾼다.** 안 바꾸면 왼쪽으로 30° 기운 스티커가 뒤집힌 뒤에도 왼쪽으로
+        기울어 있다 - 거울상은 오른쪽으로 기운다.
+
+        자리는 그대로다. 따로 붙잡을 필요가 없다 - θ 와 -θ 의 회전 상자는 크기가 같아
+        (모서리 집합이 서로 거울상이다) 같은 오프셋이 곧 같은 한가운데다. 베이스도 같은 규칙이다.
+        """
+        from utils.v5_inpaint_canvas import normalize_rotation
+
+        context = self.context
+        state = context.img2img_session
+        if axis not in {"x", "y"}:
+            return context._toast("반전 방향을 읽지 못했습니다", level="error")
+        flag = f"flip_{axis}"
+        if layer is None:
+            state[f"base_{flag}"] = not bool(state.get(f"base_{flag}"))
+            state["base_rotation"] = normalize_rotation(-float(state.get("base_rotation") or 0.0))
+        else:
+            layer[flag] = not bool(layer.get(flag))
+            layer["rotation"] = normalize_rotation(-float(layer.get("rotation") or 0.0))
+        if not state.get("canvas_active"):
+            return self.module_state()
+        return self._recompose_canvas()
 
     def generation_event_payload(self) -> dict[str, Any]:
         """Small cross-client lifecycle event; deliberately excludes image/mask bytes."""
-        state = self.context.img2img_session if isinstance(self.context.img2img_session, dict) else {}
+        state, revision = self._session_snapshot()
         if not state.get("active"):
             return {
                 "type": "img2img_generation_state",
                 "module_id": "img2img",
                 "active": False,
+                "session_revision": revision,
                 "generation_status": "inactive",
                 "can_retry": False,
                 "can_generate": False,
@@ -593,11 +1237,13 @@ class HeadlessImg2ImgService:
             "type": "img2img_generation_state",
             "module_id": "img2img",
             "active": True,
+            "session_revision": revision,
             "window_id": int(state.get("window_id", 0) or 0),
             "mode": mode,
             # 화면이 옛 재개 dock 을 띄울지 정하는 데 쓴다 - V5 캔버스에는 이미
             # 편집/결과 보기/세션 닫기가 있어서 두 경로가 겹치면 안 된다.
             "canvas_supported": bool(state.get("canvas_supported")),
+            "position_policy": self.position_policy(),
             "has_mask": bool(state.get("has_mask")),
             "can_retry": retryable,
             "can_generate": retryable and not generation_busy,
@@ -753,29 +1399,44 @@ class HeadlessImg2ImgService:
     #    도 없는 빈 세션으로 보고 다른 그림을 **묻지도 않고** 덮어썼다 - 새 세션이
     #    열리면 window_id 가 바뀌어 초안이 통째로 미아가 된다(Codex HIGH 2026-08-28).
     _USER_EDIT_KEYS = ("main_prompt", "negative_prompt", "strength", "noise",
-                       "add_character", "mask_draft_dirty", "position_mode")
+                       "add_character", "mask_draft_dirty", "position_mode",
+                       "restore_prompts")
     _USER_EDIT_PREFIXES = ("char_prompt_", "char_uc_", "char_active_",
                            "remove_character_", "char_position_")
 
     def set_param(self, key: str, value: Any) -> dict[str, Any] | None:
         context = self.context
         if key == "close":
-            context.img2img_session = {}
+            with _SESSION_SWAP_LOCK:
+                context.img2img_session = {}
+                context._img2img_close_count = self.close_count() + 1
+                self._bump_session_revision()
+            # 닫은 세션의 레이어 그림을 붙잡고 있지 않는다.
+            self._prune_layer_cache()
             return self.module_state()
         if not context.img2img_session.get("active"):
             return context._toast("No active Img2Img session", level="error")
+        if key == "model_override":
+            try:
+                model = self.validate_model_override(value)
+            except ValueError as exc:
+                return context._toast(str(exc), level="error")
+            context.img2img_session["model_override"] = model
+            return self.module_state()
         if key in self._USER_EDIT_KEYS or key.startswith(self._USER_EDIT_PREFIXES):
             context.img2img_session["user_edited"] = True
         if key == "position_mode":
             # ⚠️ **RAND 는 받지 않는다**(사용자 지정). 세션 캐릭터에는 뜻이 없다.
             mode = str(value or "").strip().lower()
             if mode not in {"auto", "custom"}:
-                return context._toast("가상 캐릭터에는 AUTO/CUSTOM 만 있습니다", level="error")
+                return context._toast("가상 캐릭터에는 AI's Choice/CUSTOM 만 있습니다", level="error")
             context.img2img_session["position_mode"] = mode
         elif key == "main_prompt":
             context.img2img_session["main_prompt"] = str(value or "")
         elif key == "negative_prompt":
             context.img2img_session["negative_prompt"] = str(value or "")
+        elif key == "restore_prompts":
+            return self._restore_prompts(value)
         elif key == "strength":
             context.img2img_session["strength"] = max(1, min(99, int(float(value))))
         elif key == "noise":
@@ -810,6 +1471,8 @@ class HeadlessImg2ImgService:
                 return self._recompose_canvas()
         elif key == "auto_mask":
             return self._auto_mask()
+        elif key.startswith("layer_"):
+            return self._layer_command(key, value)
         elif key == "canvas_active":
             return self._set_canvas_active(context._coerce_bool(value))
         elif key == "canvas_size":
@@ -830,6 +1493,7 @@ class HeadlessImg2ImgService:
             state = context.img2img_session
             state["base_scale"], state["base_rotation"] = 1.0, 0.0
             state["base_offset_x"] = state["base_offset_y"] = 0
+            state["base_flip_x"] = state["base_flip_y"] = False
             # 캔버스 크기도 원본으로 되돌린다. 이게 곧 "원본 그대로" 상태다 -
             # 화면의 `가상 캔버스` 토글이 하던 일을 초기화가 대신한다(사용자 지적
             # 2026-08-26: "역할이 모호합니다"). 실제로 토글은 켜나 끄나 결과가 같았다:
@@ -949,6 +1613,18 @@ class HeadlessImg2ImgService:
             session["base_offset_y"] = 0
             session["base_scale"] = 1.0
             session["base_rotation"] = 0.0
+            session["base_flip_x"] = session["base_flip_y"] = False
+        if session.get("canvas_active"):
+            # ⚠️ 캔버스 세션은 **합성으로 끝낸다.** 위에서 만든 미리보기는 베이스 한 장뿐이라,
+            #    그대로 돌려주면 화면에는 원본만 보이는데(숨긴 베이스가 다시 보이고 올린 레이어 ·
+            #    옮긴 자리가 사라진다) 생성은 남아 있던 `canvas_dirty` 로 다시 합성해 **다른 그림**을
+            #    보낸다(Codex 리뷰 2026-10-05: 1024x1024 처럼 크기가 그대로인 그림에서 드러났다).
+            #    미리보기 · 마스크 · 전송본을 같은 길(`_recompose_canvas`)로 맞춘다.
+            if size_changed:
+                # 칠한 마스크는 옛 캔버스의 것이다 - 남겨 두면 방금 버린 마스크가 합성에서 되살아난다.
+                session["user_mask_bytes"] = b""
+                session["user_mask_canvas"] = (int(image.width), int(image.height))
+            return self._recompose_canvas()
         return self.module_state()
 
     # ------------------------------------------------------------------
@@ -1014,21 +1690,27 @@ class HeadlessImg2ImgService:
         self._base_image_cache = (key, image)
         return image
 
-    def _anchor_from_canvas_point(self, point: Any) -> tuple[float, float, float, float] | None:
+    def _anchor_from_canvas_point(
+        self, point: Any, layer_id: str = "base"
+    ) -> tuple[float, float, float, float] | None:
         """캔버스의 한 점을 '지금 그림의 어느 자리인가' 로 바꿔 둔다.
 
         확대/회전을 하고 나서도 그 점이 같은 자리를 가리키게 하려면, 변형 **전에**
-        비율로 재 둬야 한다.
+        비율로 재 둬야 한다. `layer_id` 가 어느 레이어의 자리로 잴지 정한다.
 
         ⚠️ 점을 안 주면 **캔버스 한가운데**다. 예전에는 앵커가 아예 없어 놓인 상자의
            좌상단이 고정됐고, 그래서 키울수록 그림이 우하단으로 도망갔다(실측: 200%
            에서 그림 한가운데가 캔버스 우하단 모서리, 400% 에서는 화면 밖).
         """
         state = self.context.img2img_session
+        layer = None if layer_id == "base" else self._find_layer(state, layer_id)
+        if layer_id != "base" and layer is None:
+            return None
         canvas_w = int(state.get("canvas_width") or 0)
         canvas_h = int(state.get("canvas_height") or 0)
-        placed_w = int(state.get("placed_width") or 0)
-        placed_h = int(state.get("placed_height") or 0)
+        source = layer if layer is not None else state
+        placed_w = int(source.get("placed_width") or 0)
+        placed_h = int(source.get("placed_height") or 0)
         if canvas_w <= 0 or canvas_h <= 0 or placed_w <= 0 or placed_h <= 0:
             return None
         try:
@@ -1036,8 +1718,12 @@ class HeadlessImg2ImgService:
             anchor_y = float(point["y"])
         except (TypeError, ValueError, KeyError):
             anchor_x, anchor_y = canvas_w / 2.0, canvas_h / 2.0
-        off_x = float(state.get("base_offset_x") or 0)
-        off_y = float(state.get("base_offset_y") or 0)
+        if layer is not None:
+            off_x = float(layer.get("offset_x") or 0)
+            off_y = float(layer.get("offset_y") or 0)
+        else:
+            off_x = float(state.get("base_offset_x") or 0)
+            off_y = float(state.get("base_offset_y") or 0)
         return (
             anchor_x,
             anchor_y,
@@ -1045,11 +1731,66 @@ class HeadlessImg2ImgService:
             (anchor_y - off_y) / placed_h,
         )
 
+    def _compose_layers(
+        self,
+        base: Any,
+        canvas_w: int,
+        canvas_h: int,
+        *,
+        user_mask: Any = None,
+        anchor: tuple[float, float, float, float] | None = None,
+        anchor_layer: str = "base",
+        encode_canvas: bool = False,
+    ) -> dict[str, Any]:
+        """베이스와 덧붙인 레이어를 `layer_order` 대로 쌓는다. 기하는 `compose_layers` 가 SSOT.
+
+        ⚠️ `_recompose_canvas` 와 `_auto_mask` 가 **같은 함수**를 지난다. 자동 마스킹이
+           베이스만 보고 빈 곳을 재면, 올려 둔 이미지가 덮은 자리까지 칠해 그 이미지를
+           지워 버린다.
+        """
+        from utils.v5_inpaint_canvas import compose_layers
+
+        state = self.context.img2img_session
+        by_id = {str(layer.get("id")): layer for layer in state.get("layers") or []}
+        specs: list[dict[str, Any]] = []
+        for layer_id in self._layer_order(state):
+            if layer_id == "base":
+                specs.append({
+                    "id": "base",
+                    "image": self._oriented(base, state.get("base_flip_x"), state.get("base_flip_y")),
+                    "offset_x": int(state.get("base_offset_x") or 0),
+                    "offset_y": int(state.get("base_offset_y") or 0),
+                    "scale": state.get("base_scale", 1.0),
+                    "rotation": state.get("base_rotation", 0.0),
+                    "visible": state.get("base_visible", True) is not False,
+                    "anchor": anchor if anchor_layer == "base" else None,
+                })
+                continue
+            layer = by_id.get(layer_id)
+            image = self._layer_image(layer) if layer else None
+            if image is None:
+                continue
+            specs.append({
+                "id": layer_id,
+                "image": self._oriented(image, layer.get("flip_x"), layer.get("flip_y")),
+                "offset_x": int(layer.get("offset_x") or 0),
+                "offset_y": int(layer.get("offset_y") or 0),
+                "scale": layer.get("scale", 1.0),
+                "rotation": layer.get("rotation", 0.0),
+                "visible": layer.get("visible", True) is not False,
+                "anchor": anchor if anchor_layer == layer_id else None,
+            })
+        return compose_layers(
+            specs, canvas_w=canvas_w, canvas_h=canvas_h,
+            user_mask=user_mask, encode_canvas=encode_canvas,
+        )
+
     def _recompose_canvas(
         self,
         anchor: tuple[float, float, float, float] | None = None,
         *,
         encode_canvas: bool = False,
+        anchor_layer: str = "base",
     ) -> dict[str, Any]:
         """캔버스/오프셋/칠한 마스크로 전송용 이미지와 마스크를 다시 만든다.
 
@@ -1057,10 +1798,10 @@ class HeadlessImg2ImgService:
            캔버스 전체를 PNG 로 굽고 있었는데(실측 62ms), 그건 생성할 때나 필요한
            물건이다. 대신 `canvas_dirty` 를 세워 두고, `generation_commands` 가
            그때 한 번 굽는다.
+
+        `anchor` 는 `anchor_layer` 레이어에만 먹는다(확대/회전한 그 레이어).
         """
         from PIL import Image
-
-        from utils.v5_inpaint_canvas import build_payload, png_bytes
 
         state = self.context.img2img_session
         base = self._base_image()
@@ -1107,16 +1848,9 @@ class HeadlessImg2ImgService:
                 print(f"[v5-canvas] user mask unreadable: {exc}", flush=True)
                 user_mask = None
 
-        payload = build_payload(
-            base,
-            canvas_w=canvas_w,
-            canvas_h=canvas_h,
-            offset_x=int(state.get("base_offset_x") or 0),
-            offset_y=int(state.get("base_offset_y") or 0),
-            scale=state.get("base_scale", 1.0),
-            rotation=state.get("base_rotation", 0.0),
-            user_mask=user_mask,
-            anchor=anchor,
+        payload = self._compose_layers(
+            base, canvas_w, canvas_h,
+            user_mask=user_mask, anchor=anchor, anchor_layer=anchor_layer,
             encode_canvas=encode_canvas,
         )
         if encode_canvas:
@@ -1126,9 +1860,17 @@ class HeadlessImg2ImgService:
             # 전송본은 미뤄 둔다. 화면은 아래 미리보기만 있으면 된다.
             state["canvas_dirty"] = True
         state["width"], state["height"] = payload["width"], payload["height"]
-        state["base_offset_x"], state["base_offset_y"] = payload["offset_x"], payload["offset_y"]
-        state["placed_width"], state["placed_height"] = payload["placed_width"], payload["placed_height"]
-        state["base_scale"], state["base_rotation"] = payload["scale"], payload["rotation"]
+        # 가두고 앵커를 먹인 뒤의 기하를 각 레이어에 되적는다 - 화면은 이 값으로
+        # 선택 테두리를 그리고, 다음 조작은 이 값에서 시작한다.
+        geometry = payload["layers"]
+        base_geo = geometry["base"]
+        state["base_offset_x"], state["base_offset_y"] = base_geo["offset_x"], base_geo["offset_y"]
+        state["placed_width"], state["placed_height"] = base_geo["placed_width"], base_geo["placed_height"]
+        state["base_scale"], state["base_rotation"] = base_geo["scale"], base_geo["rotation"]
+        for layer in state.get("layers") or []:
+            geo = geometry.get(str(layer.get("id")))
+            if geo:
+                layer.update(geo)
         state["mask_bytes"] = payload["mask_bytes"]
         state["has_mask"] = bool(payload["has_mask"])
         if payload["has_mask"]:
@@ -1150,7 +1892,6 @@ class HeadlessImg2ImgService:
         from utils.v5_inpaint_canvas import (
             AUTO_MASK_RADIUS_PX,
             MASK_SCALE,
-            build_payload,
             dilate_mask,
             downscale_mask,
             mask_is_empty,
@@ -1162,20 +1903,11 @@ class HeadlessImg2ImgService:
         base = self._base_image()
         canvas_w = int(state.get("canvas_width") or base.width)
         canvas_h = int(state.get("canvas_height") or base.height)
-        # 지금 놓인 그대로의 빈 곳. 기하는 `build_payload` 가 SSOT 다 - 여기서 다시
-        # 계산하면 화면이 보는 것과 어긋날 자리가 생긴다.
-        probe = build_payload(
-            base,
-            canvas_w=canvas_w,
-            canvas_h=canvas_h,
-            offset_x=int(state.get("base_offset_x") or 0),
-            offset_y=int(state.get("base_offset_y") or 0),
-            scale=state.get("base_scale", 1.0),
-            rotation=state.get("base_rotation", 0.0),
-            user_mask=None,
-            # 빈 곳만 알면 된다 - 캔버스를 굽고 버릴 이유가 없다(62ms).
-            encode_canvas=False,
-        )
+        # 지금 놓인 그대로의 빈 곳. 기하는 `compose_layers` 가 SSOT 다 - 여기서 다시
+        # 계산하면 화면이 보는 것과 어긋날 자리가 생긴다. 올려 둔 레이어가 덮은 곳은
+        # 빈 곳이 아니다(베이스만 보면 그 레이어를 칠해 지운다).
+        # 빈 곳만 알면 된다 - 캔버스를 굽고 버릴 이유가 없다(62ms).
+        probe = self._compose_layers(base, canvas_w, canvas_h, user_mask=None, encode_canvas=False)
         gap = probe.get("mask_image")
         if gap is None or mask_is_empty(gap):
             return self.context._toast(
@@ -1345,8 +2077,12 @@ class HeadlessImg2ImgService:
             "_remote_queue_source": "Inpaint" if mode == "inpaint" else "Img2Img",
             "_remote_queue_label": str(state.get("source_label") or "Result Image"),
         }
+        if state.get("model_override"):
+            overrides["model"] = state["model_override"]
         if mode == "inpaint":
             overrides["mask_bytes"] = state.get("mask_bytes")
+            # Empty means zero session characters, never a fallback to the main module.
+            overrides["_inpaint_session_characters"] = True
         # ⚠️ 예전에는 (prompt, uc) 튜플만 실어 **좌표가 통째로 버려졌다**
         #    (api_service: "Sketchbook은 위치 미지원 -> 기본값(0.5, 0.5)").
         #    dict 로 실으면 그쪽이 position 을 함께 읽는다. 좌표를 안 준 캐릭터가
@@ -1357,7 +2093,10 @@ class HeadlessImg2ImgService:
         canvas_w = int(state.get("width") or 0)
         canvas_h = int(state.get("height") or 0)
         char_data = []
+        policy = self.position_policy() if mode == "inpaint" else "continuous"
         for character in state.get("characters") or []:
+            if policy == "none":
+                break
             if not character.get("active", True):
                 continue
             prompt = str(character.get("prompt") or "").strip()
@@ -1375,6 +2114,14 @@ class HeadlessImg2ImgService:
             if isinstance(position, dict):
                 ratio = to_canvas_position(canvas_w, canvas_h, position.get("x"), position.get("y"))
                 if ratio:
+                    if policy == "grid5":
+                        # Use the unrounded ratio: 0.1999 belongs to the first cell.
+                        ratio = {
+                            axis: (2 * min(4, max(0, math.floor(
+                                min(1.0, max(0.0, float(position[axis]) / size)) * 5
+                            ))) + 1) / 10
+                            for axis, size in (("x", canvas_w), ("y", canvas_h))
+                        }
                     entry["position"] = ratio
             char_data.append(entry)
         if char_data:

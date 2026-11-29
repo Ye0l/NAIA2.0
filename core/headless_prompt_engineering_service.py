@@ -9,11 +9,119 @@ from typing import Any
 
 from core.nai_model_contract import NAI_PRESET_FILTER_GROUPS, nai_model_badge
 
-HIRES_OVERLAY_DISALLOWED_NAMES = {"", "*randomized", "(프리셋 없음)"}
+HIRES_OVERLAY_DISALLOWED_NAMES = {"", "*randomized", "*snapshot", "(프리셋 없음)"}
 
+
+QUICK_CATEGORIES = ("NAI5F", "NAI5M", "NAI5C", "NAI4.5F", "NAI4.5C", "ETC")
+_QUICK_CATEGORY_BY_BADGE = {
+    ("v5", "full"): "NAI5F",
+    ("v5", "medium"): "NAI5M",
+    ("v5", "curated"): "NAI5C",
+    ("v4.5", "full"): "NAI4.5F",
+    ("v4.5", "curated"): "NAI4.5C",
+}
 
 # 어느 프리셋을 보고 친 글인지 표식을 함께 받는 키들(위 `_text_and_preset_stamp`).
 _STAMPED_TEXT_KEYS = frozenset({"pre_prompt", "post_prompt", "auto_hide"})
+# 랜덤 프리셋(`*randomized` · `*randomized:이름`)을 고른 동안 받지 않는 글 - 굴림이 채우는 칸이다.
+_RANDOMIZED_READONLY_KEYS = frozenset({"pre_prompt", "post_prompt"})
+
+
+# ANIMA 기본 추천(사용자 지정 2026-09-27) — COMFYUI(외부 ComfyUI · 관리형 ANIMA 엔진 공통)와 WEBUI 가 같이 쓴다.
+# Prefix 는 모드마다 그대로 두고 Postfix · Negative · Steps 27 · CFG 4.8 만 맞춘다(관리형 엔진 기본값과 같다).
+ANIMA_RECOMMENDED_POST_PROMPT = (
+    "(sketch, thin jaggy lines:0.42), (3d background, depth of field, blurry background, detailed background, "
+    "film grain, specular highlights, hyper-detailed skin textures, cinematic atmospheric depth, "
+    "shimmering highlights on the wet skin, rim lighting, moody chiaroscuro:0.53)"
+)
+ANIMA_RECOMMENDED_NEGATIVE = (
+    "worst quality, low quality, score_1, score_2, score_3, artist name, blurry, jpeg artifacts, "
+    "chromatic aberration, muted color, shadow, thick outlines"
+)
+ANIMA_RECOMMENDED_STEPS = 27
+ANIMA_RECOMMENDED_CFG = 4.8
+# ANIMA 모드(관리형 엔진) 기본 프리셋(사용자 지정 2026-09-30) - 프리셋 색인이 ANIMA 로 따로 선 뒤 첫 진입에 프리셋이
+# 없으면 'default' 를 이것으로 만든다. Prefix · Postfix 만 다르고 나머지는 COMFYUI ANIMA 추천(@myowa)과 같다.
+ANIMA_MODE_DEFAULT_PRE_PROMPT = "newest, year2024, (best quality), highres, absurdres"
+ANIMA_MODE_DEFAULT_POST_PROMPT = "(sketch, thin jaggy lines:0.42)"
+
+
+def wildcard_trace_from_context(ctx: Any) -> dict[str, Any]:
+    """프롬프트 컨텍스트에서 이번에 펼쳐진 와일드카드 - `{history: [{name, value, location?, slot?, slot_label?}],
+    state: [{name, current, total, dependent?, master?}]}`. 없으면 `{}`.
+
+    생성 추적(`HeadlessGenerationService._build_generation_trace` - 그림 메타의 `prompt_context.wildcards`)과
+    Random 응답의 PE 디버그 1차(`debug_snapshot.wildcards`)가 **함께 쓴다**. `<와일드카드>` 는 Random 의 파이프라인에서도
+    펼쳐지는데, 1차가 이것을 안 실어 디버그 창은 생성한 뒤에야 와일드카드를 보였다(사용자 제보 2026-10-17).
+
+    JSON-safe 만 담고 항목 수 · 길이를 자른다(매 PNG 청크에 실린다). 실패해도 raise 하지 않는다.
+    """
+    _MAX_ITEMS = 60
+    _MAX_LEN = 200
+    _cap = lambda s: (s[:_MAX_LEN] + "…") if len(s) > _MAX_LEN else s
+    if ctx is None:
+        return {}
+    try:
+        history: list[dict[str, Any]] = []
+        rolls = getattr(ctx, "wildcard_rolls", None)
+        if isinstance(rolls, list) and rolls:
+            # 위치 인식 롤(블록별 뷰/위치 스코핑 freeze). (location, key, slot) 단위로 마지막
+            # 값을 유지해 같은 키가 prefix·postfix 등 다른 블록에 있어도 따로 표시된다.
+            seen: dict = {}
+            for roll in rolls:
+                if not isinstance(roll, dict):
+                    continue
+                key = str(roll.get("key", ""))
+                if not key:
+                    continue
+                seen[(roll.get("location"), key, roll.get("slot"))] = roll
+            for (loc, key, slot), roll in seen.items():
+                entry = {"name": _cap(key), "value": _cap(str(roll.get("value", "")))}
+                if loc is not None:
+                    entry["location"] = str(loc)
+                if slot is not None:
+                    entry["slot"] = slot
+                slot_label = roll.get("slot_label")
+                if slot_label is not None:
+                    entry["slot_label"] = slot_label
+                history.append(entry)
+                if len(history) >= _MAX_ITEMS:
+                    break
+        else:
+            # 폴백: 위치 인식 롤이 없으면(구 경로/캐릭터 스냅샷 재사용) 키-only 히스토리.
+            wc_history = getattr(ctx, "wildcard_history", None)
+            if isinstance(wc_history, dict):
+                for name, values in wc_history.items():
+                    if not values:
+                        continue
+                    chosen = values[-1] if isinstance(values, (list, tuple)) else values
+                    history.append({"name": _cap(str(name)), "value": _cap(str(chosen))})
+                    if len(history) >= _MAX_ITEMS:
+                        break
+
+        state: list[dict[str, Any]] = []
+        wc_state = getattr(ctx, "wildcard_state", None)
+        if isinstance(wc_state, dict):
+            for name, info in wc_state.items():
+                if not isinstance(info, dict):
+                    continue
+                entry: dict[str, Any] = {
+                    "name": _cap(str(name)),
+                    "current": int(info.get("current", 0) or 0),
+                    "total": int(info.get("total", 0) or 0),
+                }
+                if "master_name" in info:
+                    entry["dependent"] = True
+                master = info.get("master_name")
+                if master and str(master) not in {"", "unknown"}:
+                    entry["master"] = _cap(str(master))
+                state.append(entry)
+                if len(state) >= _MAX_ITEMS:
+                    break
+
+        return {"history": history, "state": state} if (history or state) else {}
+    except Exception:
+        return {}
 
 
 class HeadlessPromptEngineeringService:
@@ -107,7 +215,7 @@ class HeadlessPromptEngineeringService:
 
         if key == 'auto_hide_add':
             store = get_prompt_engineering_store(context)
-            settings = store.state(context.get_api_mode())['settings']
+            settings = store.state(self._preset_mode())['settings']
             current = str(settings.get('auto_hide_prompt') or '')
             existing = {part.strip().lower() for part in current.replace(chr(10), ',').split(',')}
             if tag.lower() in existing:
@@ -156,6 +264,21 @@ class HeadlessPromptEngineeringService:
                 ' 개별 제외 태그 ] 에서 수정합니다.', level='info'),
             self.state(),
         ]
+    def _boost_v2_save_root(self) -> Any:
+        # boost_v2_service._save_root 와 같은 해석: runtime save_dir, 없으면 repo_root/save.
+        from pathlib import Path
+
+        save_dir = getattr(getattr(self.context, "runtime_paths", None), "save_dir", None)
+        return save_dir if save_dir else Path(getattr(self.context, "repo_root", ".")) / "save"
+
+    def _boost_v2_settings(self) -> dict[str, Any]:
+        from core.boost_v2 import load_boost_v2_settings, normalize_boost_v2_settings
+
+        try:
+            return load_boost_v2_settings(save_root=self._boost_v2_save_root())
+        except Exception:
+            return normalize_boost_v2_settings(None)
+
     def debug_snapshot(self) -> dict[str, Any]:
         current_context = getattr(self.context, "current_prompt_context", None)
         current_metadata = getattr(current_context, "metadata", None)
@@ -171,20 +294,24 @@ class HeadlessPromptEngineeringService:
 
     def state(self) -> dict[str, Any]:
         from core.prompt_engineering_settings import (
+            RANDOMIZED_PRESET,
             get_prompt_engineering_store,
+            is_randomized_preset_name,
+            is_snapshot_preset_name,
             load_category_filter_overrides,
-            load_ollama_boost_settings,
+            randomized_slot_label,
         )
 
         context = self.context
         store = get_prompt_engineering_store(context)
         self.ensure_first_run_recommended_preset()
+        preset_mode = self._preset_mode()   # 프리셋 색인 - 관리형 ANIMA 는 "ANIMA"(api_mode 는 COMFYUI)
+        if store.state().pop("randomized_needs_roll", False):
+            # 랜덤 칸으로 열렸다(다시 켰거나 목록을 다시 읽었다). 살아 있는 Prefix · Postfix 는 직전 프리셋의 것이라
+            # 그 칸의 풀에서 한 번 굴려 채운다 - 고를 때 굴리는 것과 같은 이유다.
+            self._roll_randomized_preset()
         settings = store.collect_settings()
-        # Ollama Boost 설정은 *전역*(디스크 SSOT)이라 모드별 캐시(settings)가 아니라
-        # 디스크에서 fresh 읽는다 — 모드 전환 시 stale 값 표시 → 재저장 시 데이터 손실
-        # (다른 모드에서 바꾼 nl_weight를 덮어씀) 방지. boost-time 읽기와 동일 SSOT.
         _runtime_paths = getattr(context, "runtime_paths", None)
-        ollama_boost = load_ollama_boost_settings(save_root=getattr(_runtime_paths, "save_dir", None))
         # 카테고리 필터 오버라이드도 전역 디스크 SSOT — 모드 캐시가 아니라 fresh 읽는다.
         category_filters = load_category_filter_overrides(save_root=getattr(_runtime_paths, "save_dir", None))
         state = store.state()
@@ -195,19 +322,34 @@ class HeadlessPromptEngineeringService:
             mode: str | None = None,
             thumbnails: dict[str, str] | None = None,
         ) -> dict[str, Any]:
-            if name == "*randomized":
-                return {
+            if is_randomized_preset_name(name):
+                # 랜덤 칸. 기본 칸은 모델을 기억하지 않아 배지가 없고(화면이 어느 갈래에서든 보여 준다),
+                # 더한 칸은 기억하는 모델로 배지와 갈래가 정해진다 - 프리셋과 같은 필터에 실린다.
+                view = store.randomized_view(name)
+                summary = {
                     "name": name,
-                    "api_mode": context.get_api_mode(),
+                    "api_mode": preset_mode,
+                    "randomized": True,
+                    "randomized_pool": list(view["pool"]),
                     "description": "Randomized preset pool",
                     "pre_prompt_preview": "",
                     "post_prompt_preview": "",
                     "thumbnail_url": "",
                 }
-            data = store.read_preset_data(name, mode or context.get_api_mode())
+                if preset_mode.upper() == "NAI" and randomized_slot_label(name):
+                    badge = nai_model_badge((view.get("main_settings") or {}).get("model"), context)
+                    summary.update({
+                        "model_key": badge["key"],
+                        "model_label": badge["label"],
+                        "model_family": badge["family"],
+                        "model_group": badge["group"],
+                        "model_variant": badge.get("variant", ""),
+                    })
+                return summary
+            data = store.read_preset_data(name, mode or preset_mode)
             module_settings = data.get("module_settings") if isinstance(data, dict) else {}
             module_settings = module_settings if isinstance(module_settings, dict) else {}
-            api_mode = str(data.get("api_mode") or mode or context.get_api_mode())
+            api_mode = str(data.get("api_mode") or mode or preset_mode)
             # 프리셋이 어느 모델로 저장됐는지. Quick Preset 목록의 `[NAI4.5C]` 배지와
             # 그 위 필터 바(ALL/NAI5/NAI4.5/ETC)가 이 값을 쓴다. NAI 프리셋만 의미가
             # 있고(다른 모드는 모델 개념이 다르다), 모델을 안 적고 저장된 옛 프리셋은
@@ -217,7 +359,7 @@ class HeadlessPromptEngineeringService:
                 main_settings = data.get("main_settings") if isinstance(data, dict) else {}
                 main_settings = main_settings if isinstance(main_settings, dict) else {}
                 badge = nai_model_badge(main_settings.get("model"), context)
-            return {
+            summary = {
                 "name": name,
                 "api_mode": api_mode,
                 "model_key": badge["key"],
@@ -238,17 +380,48 @@ class HeadlessPromptEngineeringService:
                 # 목록 단위 벌크 맵으로 조회(프리셋별 stat 프로브 방지).
                 "thumbnail_url": str((thumbnails or {}).get(name) or data.get("thumbnail_url") or ""),
             }
+            if is_snapshot_preset_name(name):
+                source = str(data.get("source") or "")
+                summary.update(snapshot=True, snapshot_source=source, description="Snapshot",
+                               thumbnail_url=store.snapshot_store(mode or preset_mode).image_url(source))
+            return summary
 
         webui_presets = store.list_preset_names("WEBUI")
         from core.prompt_engineering_settings import preset_thumbnail_url_map
 
-        current_mode_key = str(context.get_api_mode() or "").strip().upper()
-        current_thumbs = preset_thumbnail_url_map(context, list(preset_options), current_mode_key)
-        webui_thumbs = preset_thumbnail_url_map(context, list(webui_presets), "WEBUI")
+        current_mode_key = preset_mode
+        # WEBUI이면 같은 썸네일 디렉터리를 두 번 읽지 않는다. fresh 목록과 캐시된 옵션의 차이는 보존한다.
+        thumb_names = (list(dict.fromkeys([*preset_options, *webui_presets]))
+                       if current_mode_key == "WEBUI" else list(preset_options))
+        current_thumbs = preset_thumbnail_url_map(context, thumb_names, current_mode_key)
+        webui_thumbs = (current_thumbs if current_mode_key == "WEBUI"
+                        else preset_thumbnail_url_map(context, list(webui_presets), "WEBUI"))
+        # 랜덤 칸이 여럿이다(사용자 지정 2026-10-04). 풀 · Inject 는 **지금 보는 칸**의 것을 싣는다 - 랜덤 칸을
+        # 고른 채로만 관리 화면이 열리므로 화면이 본 칸과 같다(고르지 않았으면 기본 칸).
+        randomized = store.randomized_view()
+        summaries = [preset_summary(name, thumbnails=current_thumbs) for name in preset_options]
+        quick_favorites = []
+        if current_mode_key == "NAI":
+            by_name = {summary["name"]: summary for summary in summaries}
+            for name in store.quick_favorite_names():
+                summary = by_name.get(name)
+                if summary is None:
+                    continue
+                quick_favorites.append({
+                    "name": name,
+                    "category": _QUICK_CATEGORY_BY_BADGE.get(
+                        (summary.get("model_family"), summary.get("model_variant")), "ETC"
+                    ),
+                    "model_label": summary["model_label"],
+                    "thumbnail_url": summary["thumbnail_url"],
+                })
         payload = {
+            "api_mode": current_mode_key,
             "preset": state["current_preset"],
             "preset_options": preset_options,
-            "preset_summaries": [preset_summary(name, thumbnails=current_thumbs) for name in preset_options],
+            "preset_summaries": summaries,
+            "quick_favorites": quick_favorites,
+            "quick_categories": list(QUICK_CATEGORIES),
             # Quick Preset 위 필터 바의 갈래. 프론트가 이름을 박지 않도록 계약에서 준다.
             # NAI 모드에서만 의미가 있으므로 다른 모드에서는 빈 목록을 보낸다.
             "preset_filter_groups": (
@@ -259,12 +432,17 @@ class HeadlessPromptEngineeringService:
             "webui_preset_summaries": [
                 preset_summary(name, "WEBUI", thumbnails=webui_thumbs) for name in webui_presets
             ],
-            "randomized_active": state["current_preset"] == "*randomized",
-            "randomized_preset_list": list(state["randomized_preset_list"]),
+            "randomized_active": is_randomized_preset_name(state["current_preset"]),
+            "randomized_name": randomized["name"],
+            "randomized_names": store.randomized_names(),
+            "randomized_can_delete": randomized["name"] != RANDOMIZED_PRESET,
+            # 이번에 뽑힌 프리셋 - 지금 고른 랜덤 프리셋에서 굴린 것일 때만(다른 칸에서 굴린 이름을 싣지 않는다).
+            "randomized_picked": self._randomized_picked(state),
+            "randomized_preset_list": list(randomized["pool"]),
             "randomized_available_presets": store.randomized_available_presets(),
-            "randomized_wildcard_front": str(state.get("randomized_wildcard_front") or ""),
-            "randomized_wildcard_back": str(state.get("randomized_wildcard_back") or ""),
-            "randomized_wildcard_enabled": bool(state.get("randomized_wildcard_enabled")),
+            "randomized_wildcard_front": randomized["wildcard_front"],
+            "randomized_wildcard_back": randomized["wildcard_back"],
+            "randomized_wildcard_enabled": randomized["wildcard_enabled"],
             "pre_prompt": settings.get("pre_prompt", ""),
             "post_prompt": settings.get("post_prompt", ""),
             "auto_hide": settings.get("auto_hide_prompt", ""),
@@ -273,34 +451,43 @@ class HeadlessPromptEngineeringService:
             "ollama_auto_boost": bool(getattr(context, "ollama_auto_boost", False)),
             "e621_settings": dict(settings.get("e621_settings") or {}),
             "danbooru_settings": dict(settings.get("danbooru_weight_settings") or {}),
-            "ollama_boost_settings": ollama_boost,
+            "boost_v2_settings": self._boost_v2_settings(),
             "category_filters": category_filters,
             "debug_snapshot": self.debug_snapshot(),
             "preset_can_save_current": state["current_preset"] not in ("", "(프리셋 없음)", "*randomized"),
-            "preset_can_delete": state["current_preset"] not in ("", "(프리셋 없음)", "*randomized", "default"),
+            "preset_can_delete": state["current_preset"] not in ("", "(프리셋 없음)", "*randomized", "*snapshot", "default"),
         }
         return context._module_state_payload("prompt_engineering", payload)
 
     def ensure_first_run_recommended_preset(self) -> tuple[bool, str]:
-        from core.prompt_engineering_settings import get_prompt_engineering_store
+        from core.prompt_engineering_settings import get_prompt_engineering_store, is_snapshot_preset_name
 
         context = self.context
         store = get_prompt_engineering_store(context)
-        mode = context.get_api_mode()
-        if mode == "COMFYUI" and not self._is_comfyui_anima_mode():
+        mode = self._preset_mode()
+        if is_snapshot_preset_name(store.state(mode).get("current_preset")):
             return False, ""
-        if mode not in {"NAI", "WEBUI", "COMFYUI"}:
-            return False, ""
-        if store.load_last_used_preset(mode):
-            return False, ""
-        user_presets = [
-            name
-            for name in store.list_preset_names(mode)
-            if name not in {"", "default", "*randomized"}
-        ]
-        if user_presets:
-            return False, ""
-        ok, message = self.create_and_apply_recommended_preset(save_current=False)
+        if mode == "ANIMA":
+            # ANIMA 색인에 프리셋 파일이 하나도 없으면 **무조건** default(ANIMA 기본값) - 사용자 지정 09-30. 마지막 프리셋
+            # 기록은 보지 않는다(지운 프리셋을 가리키는 기록이 남아 있으면 빈 색인이 빈 default 로 시작했다).
+            if store.list_preset_names(mode):
+                return False, ""
+            ok, message = self._create_anima_mode_default(store)
+        else:
+            if mode == "COMFYUI" and not self._is_comfyui_anima_mode():
+                return False, ""
+            if mode not in {"NAI", "WEBUI", "COMFYUI"}:
+                return False, ""
+            if store.load_last_used_preset(mode):
+                return False, ""
+            user_presets = [
+                name
+                for name in store.list_preset_names(mode)
+                if name not in {"", "default", "*randomized"}
+            ]
+            if user_presets:
+                return False, ""
+            ok, message = self.create_and_apply_recommended_preset(save_current=False)
         if ok:
             print(f"Remote Web: first-run recommended preset applied: {message}", flush=True)
         return ok, message
@@ -324,10 +511,16 @@ class HeadlessPromptEngineeringService:
     def persist_active_settings(self) -> tuple[bool, str]:
         from core.prompt_engineering_settings import get_prompt_engineering_store
 
-        return get_prompt_engineering_store(self.context).persist_active_settings()
+        # 떠나온 모드의 편집까지 쓴다 - COMFYUI <-> ANIMA 는 엔진만 바꿔도 프리셋 색인이 바뀐다(09-30)
+        return get_prompt_engineering_store(self.context).persist_all_dirty()
 
     def set_param(self, key: str, value: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
-        from core.prompt_engineering_settings import get_prompt_engineering_store
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            return self._draft_locked_set_param(key, value)
+
+    def _draft_locked_set_param(self, key: str, value: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
+        from core.prompt_engineering_settings import get_prompt_engineering_store, is_randomized_preset_name
 
         context = self.context
         store = get_prompt_engineering_store(context)
@@ -339,7 +532,7 @@ class HeadlessPromptEngineeringService:
             #    저장이 그것을 파일에 박는다(사용자 제보 2026-08-25).
             #    보고 친 프리셋과 지금 프리셋이 다르면 **버린다** - 사용자는 그 글을
             #    이 프리셋에 쓰려고 친 적이 없다.
-            current = str(store.state(context.get_api_mode()).get("current_preset") or "")
+            current = str(store.state(self._preset_mode()).get("current_preset") or "")
             if current and current != stamp:
                 print(
                     f"[info] dropped stale prompt-engineering edit ({key}):"
@@ -347,6 +540,14 @@ class HeadlessPromptEngineeringService:
                     flush=True,
                 )
                 return self.state()
+        if key in _RANDOMIZED_READONLY_KEYS and is_randomized_preset_name(
+            store.state(self._preset_mode()).get("current_preset")
+        ):
+            # 랜덤 프리셋의 Prefix · Postfix 는 **뽑힌 프리셋의 글**이다 - 읽기 전용(사용자 지정 2026-10-05).
+            # 고친 글은 어디에도 저장되지 않고 다음 Random 의 굴림이 덮으므로, 받으면 '고쳐졌다' 고 보일 뿐이다.
+            # 입구가 여럿이라(PE 창 · 빠른 수정 창 · /prefix · Artist Thumbnail · 에이전트) 여기 한 곳에서 막는다.
+            print(f"[info] dropped prompt-engineering edit ({key}): randomized preset is read-only", flush=True)
+            return self.state()
         if key == "pre_prompt":
             store.apply_settings({"pre_prompt": text_value})
         elif key == "post_prompt":
@@ -354,8 +555,29 @@ class HeadlessPromptEngineeringService:
         elif key == "auto_hide":
             store.apply_settings({"auto_hide_prompt": text_value})
         elif key == "preset":
+            # The client flushes stamped edits before this explicit user switch.
+            # Persist only the departing module draft; generated Main is not a save.
+            if text_value not in store.preset_options():
+                return context._toast(f"프리셋을 찾을 수 없습니다: {text_value}", level="error")
+            if text_value == "*snapshot":
+                working = store.read_preset_data(text_value)
+                saved_model = (working.get("main_settings") or {}).get("model")
+                if (context._snapshot_service()._support_blocker()
+                        or nai_model_badge(saved_model, context)["family"] not in {"v4.5", "v5"}):
+                    return context._toast("Snapshot은 NAI V4.5 / V5에서 지원됩니다", level="error")
+            try:
+                store.persist_active_settings()
+            except OSError as exc:
+                return [
+                    context._toast(f"현재 프리셋 저장 실패 — 전환을 취소했습니다: {exc}", level="error"),
+                    self.state(),
+                ]
             if not store.set_preset(text_value):
                 return context._toast(f"프리셋을 찾을 수 없습니다: {text_value}", level="error")
+            if is_randomized_preset_name(text_value):
+                # 랜덤 칸을 고른 순간 그 칸의 풀에서 **한 번 굴려 둔다.** 안 굴리면 다음 Random 까지 앞 프리셋의
+                # Prefix · Postfix 가 그대로 남는다 - NAI5 칸을 골랐는데 4.5 프리셋의 글이 보이고 쓰인다(실측 10-04).
+                self._roll_randomized_preset()
             return self._apply_preset_main_settings_response(store, text_value)
         elif key == "preset_save_current":
             ok, message = store.save_current_preset(main_settings=self._capture_main_settings())
@@ -365,14 +587,21 @@ class HeadlessPromptEngineeringService:
             ok, message = store.create_preset(text_value, main_settings=self._capture_main_settings())
             if not ok:
                 return context._toast(message, level="error")
-        elif key == "preset_apply_recommended":
-            # 값은 고른 모델 키(`NAID5F` / `NAID4.5F`). 예전 클라이언트는 `"true"` 를
-            # 보내는데, 그건 모델 키가 아니라 아래 판정에서 자연히 V4.5 로 떨어진다.
-            ok, message = self.create_and_apply_recommended_preset(model_key=text_value)
+        elif key in ("preset_apply_recommended", "preset_apply_artist_bench"):
+            # ⚠️ 영점은 **제 키로** 온다. 값으로 갈랐다가는 `"artist_bench"` 가 모델
+            #    키 자리에 들어가, 판정에 걸리지 않아 조용히 V4.5 추천이 적용된다.
+            if key == "preset_apply_artist_bench":
+                ok, message = self.create_and_apply_recommended_preset(flavor="artist_bench")
+                label = "V5 영점 프리셋 적용"
+            else:
+                # 값은 고른 모델 키(`NAID5F` / `NAID4.5F`). 예전 클라이언트는 `"true"` 를
+                # 보내는데, 그건 모델 키가 아니라 아래 판정에서 자연히 V4.5 로 떨어진다.
+                ok, message = self.create_and_apply_recommended_preset(model_key=text_value)
+                label = "추천 프리셋 적용"
             if not ok:
                 return context._toast(message, level="error")
             return [
-                context._toast(f"추천 프리셋 적용: {message}", level="success"),
+                context._toast(f"{label}: {message}", level="success"),
                 self.state(),
                 context.generation_param_schema_payload(),
                 {
@@ -386,6 +615,32 @@ class HeadlessPromptEngineeringService:
             ok, message = store.delete_preset(text_value or store.state()["current_preset"])
             if not ok:
                 return context._toast(message, level="error")
+        elif key in {"preset_quick_toggle", "preset_quick_remove"}:
+            if key == "preset_quick_toggle" and self._preset_mode() != "NAI":
+                return [context._toast("Quick 은 NAI 모드에서만 씁니다", level="error"), self.state()]
+            try:
+                if key == "preset_quick_toggle":
+                    ok, message = store.toggle_quick_favorite(text_value)
+                    if not ok:
+                        return [context._toast(message, level="error"), self.state()]
+                else:
+                    store.remove_quick_favorite(text_value)
+            except OSError:
+                return [context._toast("Quick 목록을 저장하지 못했습니다.", level="error"), self.state()]
+            return self.state()
+        elif key == "preset_rename":
+            # 값 = {"from": 옛 이름, "to": 새 이름}(사용자 요청 2026-10-17 - Manage Preset 의 [이름 바꾸기]).
+            try:
+                payload = json.loads(text_value or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            old_name = str(payload.get("from") or store.state()["current_preset"])
+            ok, message = store.rename_preset(old_name, str(payload.get("to") or ""))
+            if not ok:
+                return [context._toast(message, level="error"), self.state()]
+            return [context._toast(f"이름을 바꿨습니다: {old_name} → {message}", level="success"), self.state()]
         elif key == "randomized_add":
             ok, message = store.add_randomized_preset(text_value)
             if not ok:
@@ -408,6 +663,20 @@ class HeadlessPromptEngineeringService:
                 str(payload.get("back") or ""),
                 bool(payload.get("enabled")),
             )
+        elif key == "randomized_slot_create":
+            # 랜덤 칸을 하나 더한다(값 = 이름). 지금의 생성 설정을 그 칸이 기억하고 그 칸으로 넘어간다 -
+            # 프리셋 만들기(`preset_create`)와 같은 손놀림이다. 지우기는 `preset_delete` 가 그 이름으로 받는다.
+            # 떠나는 프리셋의 편집은 먼저 적어 둔다(프리셋을 바꿀 때와 같다).
+            try:
+                store.persist_active_settings()
+            except OSError as exc:
+                return [
+                    context._toast(f"현재 프리셋 저장 실패 — 랜덤 칸을 만들지 않았습니다: {exc}", level="error"),
+                    self.state(),
+                ]
+            ok, message = store.create_randomized_slot(text_value, main_settings=self._capture_main_settings())
+            if not ok:
+                return context._toast(message, level="error")
         elif key == "e621_settings":
             settings = json.loads(text_value or "{}")
             if not isinstance(settings, dict):
@@ -420,17 +689,22 @@ class HeadlessPromptEngineeringService:
                 return context._toast("Invalid Danbooru settings", level="error")
             store.save_danbooru_weight_settings(settings)
             store.apply_settings({"danbooru_weight_settings": settings})
-        elif key == "ollama_boost_settings":
-            # 영속 설정(세션 전용 ollama_auto_boost 토글과는 별개). merge+clamp+coerce 는
-            # store/normalize_ollama_boost_settings 가 담당한다(e621_settings 패턴 동일).
-            from core.prompt_engineering_settings import normalize_ollama_boost_settings
+        elif key == "boost_v2_settings":
+            # Boost v2(llama.cpp) 전역 설정 — 디스크 SSOT(boost_v2_user.json)만. PE 프리셋/모드 캐시에 안 싣는다.
+            from core.boost_v2 import save_boost_v2_settings
 
             settings = json.loads(text_value or "{}")
             if not isinstance(settings, dict):
-                return context._toast("Invalid Ollama Boost settings", level="error")
-            normalized = normalize_ollama_boost_settings(settings)
-            store.save_ollama_boost_settings(normalized)
-            store.apply_settings({"ollama_boost_settings": normalized})
+                return context._toast("Invalid Boost v2 settings", level="error")
+            current = self._boost_v2_settings()
+            saved = save_boost_v2_settings({**current, **settings}, save_root=self._boost_v2_save_root())
+            # 할당 장치나 모델이 바뀌면 곧바로 옮긴다(도는 요청은 끝낸 뒤) — boost_v2_routes 가 구독.
+            # 엔진은 Assist 도 쓰므로 Boost 백엔드와 무관하게 알린다(엔진이 놀고 있으면 내리고, Auto Boost 가 켜져 있으면 다시 올린다).
+            if saved.get("model") != current.get("model") or saved.get("device") != current.get("device"):
+                try:
+                    context.publish("boost_v2_device_changed", {"device": saved.get("device"), "model": saved.get("model")})
+                except Exception:
+                    pass
         elif key == "category_filters":
             # 단일 카테고리 부분 업데이트:
             #   {"category": <option_key>, "exclude": [...], "include": [...], "hide": [...]}
@@ -484,8 +758,8 @@ class HeadlessPromptEngineeringService:
             # 항상 OFF로 시작하고 사용자가 직접 켜야만 ON. (pp_* 영속 경로와 분리)
             enabled = context._coerce_bool(value)
             context.ollama_auto_boost = enabled
-            # 모델 상주 관리: ON이면 미리 warm-up(상주), OFF면 언로드. 구독자가 데몬
-            # 스레드로 처리(이벤트 루프/응답 비차단). ollama_routes에서 구독.
+            # 엔진 관리: ON이면 앱 내장 엔진을 미리 올리고, OFF면 Boost 의 임대를 놓는다(boost_v2_routes 가 구독 —
+            # 뒤에서 처리해 이벤트 루프/응답을 막지 않는다).
             try:
                 context.publish("ollama_auto_boost_changed", {"enabled": enabled})
             except Exception:
@@ -501,7 +775,7 @@ class HeadlessPromptEngineeringService:
         return self.state()
 
     def create_and_apply_recommended_preset(
-        self, *, save_current: bool = True, model_key: str = "",
+        self, *, save_current: bool = True, model_key: str = "", flavor: str = "",
     ) -> tuple[bool, str]:
         """추천 프리셋을 만들어 즉시 적용한다.
 
@@ -509,13 +783,33 @@ class HeadlessPromptEngineeringService:
         2026-08-21). V5 와 V4.5 는 같은 프롬프트에 다르게 반응해서 추천 묶음 자체가
         다르다 - 하나로 뭉뚱그리면 어느 쪽에서도 추천이 아니게 된다.
         빈 값이면 지금까지처럼 V4.5 추천을 쓴다(기존 동작 유지).
+
+        `flavor="artist_bench"` 는 **V5 영점 프리셋**이다(사용자 지정 2026-09-19).
+        추천과 목적이 다르다 - 추천은 '예쁘게', 영점은 '작가 말고는 전부 같게' 다.
+        ⚠️ 그래서 모드를 **묻지 않고 NAI 로 못 박는다**. 영점의 근거인 `bench_0914`
+           가 NAID5F 로 뽑은 설정이라, 다른 백엔드에 얹으면 영점이 아니다.
         """
         from core.prompt_engineering_settings import get_prompt_engineering_store
 
         context = self.context
         store = get_prompt_engineering_store(context)
-        mode = context.get_api_mode()
-        if mode == "COMFYUI":
+        mode = self._preset_mode()
+        if str(flavor or "").strip() == "artist_bench":
+            if mode != "NAI":
+                return False, "V5 영점 프리셋은 NAI 모드에서만 적용할 수 있습니다."
+            # 이름은 사용자가 지정했다 - 이미 있으면 숫자가 붙는다(덮어쓰지 않는다).
+            preset_name = self._unique_preset_name(store, "artist_bench_recommend", mode)
+            # 추천과 같은 틀: 지금 설정 위에 **영점만** 얹는다. 통째로 갈면 프리셋이
+            # 담지 않는 다른 모듈 설정이 조용히 사라진다.
+            module_settings = store.collect_settings(mode)
+            module_settings.update(self._artist_bench_recommended_module_settings())
+            main_settings = self._artist_bench_recommended_main_settings()
+        elif mode == "ANIMA":
+            # 관리형 ANIMA 엔진 - 자기 색인에 ANIMA 모드 기본값으로(첫 진입의 'default' 와 같은 값)
+            preset_name = self._unique_preset_name(store, "recommend_anima", mode)
+            module_settings = self._anima_mode_default_module_settings()
+            main_settings = self._anima_mode_main_settings()
+        elif mode == "COMFYUI":
             if not self._is_comfyui_anima_mode():
                 return False, "추천 설정 적용은 COMFYUI ANIMA 모드에서만 지원됩니다."
             preset_name = self._unique_preset_name(store, "recommend_anima", mode)
@@ -563,12 +857,46 @@ class HeadlessPromptEngineeringService:
         if not store.set_preset(preset_name, mode):
             return False, f"프리셋을 적용할 수 없습니다: {preset_name}"
         self._apply_main_settings(main_settings)
+        # ⚠️ **프리셋을 적용한 뒤**다. 프리셋 적용이 세션 플래그를 안 건드리므로
+        #    순서는 사실 상관없지만, 나중에 그 계약이 바뀌어도 영점이 이기게 둔다.
+        if str(flavor or "").strip() == "artist_bench":
+            self._zero_session_resolution_flags()
         return True, preset_name
+
+    def _preset_mode(self) -> str:
+        """프리셋 색인(PE 모드) - api_mode 그대로이되 관리형 ANIMA 는 "ANIMA"(prompt_engineering_mode_of)."""
+        from core.prompt_engineering_settings import prompt_engineering_mode_of
+
+        return prompt_engineering_mode_of(self.context)
+
+    def _create_anima_mode_default(self, store: Any) -> tuple[bool, str]:
+        """ANIMA 색인이 비었다(첫 진입) - 'default' 를 ANIMA 모드 기본값으로 만들어 적용한다(사용자 지정 09-30).
+
+        이미 'default' 파일이 있으면 두지 않는다(사용자가 고친 것일 수 있다). 적용하면 마지막 프리셋이 'default' 로
+        남아 다음 진입부터는 여기 오지 않는다.
+        """
+        mode = "ANIMA"
+        if "default" in store.list_preset_names(mode):
+            return False, ""
+        main_settings = self._anima_mode_main_settings()
+        store.write_preset_data("default", mode, {
+            "api_mode": mode,
+            "module_settings": self._anima_mode_default_module_settings(),
+            "main_settings": main_settings,
+        })
+        store.refresh(mode)
+        if not store.set_preset("default", mode):
+            return False, "프리셋을 적용할 수 없습니다: default"
+        self._apply_main_settings(main_settings)
+        return True, "default"
 
     def _is_comfyui_anima_mode(self) -> bool:
         context = self.context
         if context.get_api_mode() != "COMFYUI":
             return False
+        from core.anima_engine.integration import managed_anima
+        if managed_anima(context):
+            return True
         sampling_mode = str(context.remote_params.get("sampling_mode") or "").strip().lower()
         comfyui_sampling_mode = str(context.remote_params.get("comfyui_sampling_mode") or "").strip().lower()
         workflow_type = str(
@@ -656,20 +984,28 @@ class HeadlessPromptEngineeringService:
         from core.prompt_engineering_settings import (
             PRESET_RUNTIME_STATE_KEYS,
             get_prompt_engineering_store,
+            is_snapshot_preset_name,
         )
 
         # 세션 전역으로 두는 값은 프리셋에 싣지 않는다. ⚠️ 목록이 **둘**이다 -
         # 저장 시 `normalize_preset_main_settings` 가 `PRESET_RUNTIME_STATE_KEYS`
         # (랜덤 해상도 등)를 어차피 벗겨 내므로, 그 키로 여기까지 오면 파일은 안
         # 바뀌는데 "반영했다" 고 답하고 쓸데없이 쓰기까지 한다.
-        if key in RUNTIME_REMOTE_PARAM_KEYS or key in PRESET_RUNTIME_STATE_KEYS:
+        if key in RUNTIME_REMOTE_PARAM_KEYS:
             return ""
         try:
             context = self.context
             store = get_prompt_engineering_store(context)
-            mode_key = context.get_api_mode()
+            mode_key = self._preset_mode()
             state = store.state(mode_key)
             name = str(state.get("current_preset") or "")
+            if key in PRESET_RUNTIME_STATE_KEYS and not is_snapshot_preset_name(name):
+                return ""
+            # Custom Payload 는 Snapshot 에도 싣지 않는다(적용 때 벗겨지는 죽은 사본 · 리뷰 11-21).
+            if key.startswith("webui_custom_payload"):
+                return ""
+            if is_snapshot_preset_name(name) and key.startswith("web_session_"):
+                return ""
             # 고른 프리셋이 없거나 '랜덤' 자리면 반영할 대상이 없다.
             if name in {"", "(프리셋 없음)", "*randomized"}:
                 return ""
@@ -721,7 +1057,7 @@ class HeadlessPromptEngineeringService:
         try:
             context = self.context
             store = get_prompt_engineering_store(context)
-            mode_key = context.get_api_mode()
+            mode_key = self._preset_mode()
             state = store.state(mode_key)
             name = str(state.get("current_preset") or "")
             if name in {"", "(프리셋 없음)", "*randomized"}:
@@ -768,7 +1104,7 @@ class HeadlessPromptEngineeringService:
 
             context = self.context
             store = get_prompt_engineering_store(context)
-            name = str(store.state(context.get_api_mode()).get("current_preset") or "")
+            name = str(store.state(self._preset_mode()).get("current_preset") or "")
         except Exception:   # noqa: BLE001 - 판정 실패가 편집을 막으면 안 된다
             return False
         if not name or name == stamp_text:
@@ -814,7 +1150,7 @@ class HeadlessPromptEngineeringService:
         try:
             context = self.context
             store = get_prompt_engineering_store(context)
-            mode_key = context.get_api_mode()
+            mode_key = self._preset_mode()
             state = store.state(mode_key)
             name = str(state.get("current_preset") or "")
             if name in {"", "(프리셋 없음)", "*randomized"}:
@@ -840,6 +1176,24 @@ class HeadlessPromptEngineeringService:
             print(f"[warn] preset prompt sync failed: {ascii(exc)}", flush=True)
             return ""
 
+    @staticmethod
+    def _randomized_picked(state: dict[str, Any]) -> str:
+        """지금 고른 랜덤 프리셋이 이번에 뽑은 프리셋의 이름. 굴린 적이 없거나 풀이 비었으면 빈 글."""
+        picked = state.get("randomized_picked")
+        if not isinstance(picked, dict) or picked.get("slot") != state.get("current_preset"):
+            return ""
+        return str(picked.get("preset") or "")
+
+    def _roll_randomized_preset(self) -> None:
+        """지금 고른 랜덤 칸의 풀에서 한 번 뽑아 Prefix · Postfix 에 놓는다 - Random 이 하는 것과 같은 굴림이다
+        (풀이 비었으면 아무 일도 없다). 굴림은 장식이라, 실패가 프리셋 전환을 막지 않는다."""
+        try:
+            from core.prompt_engineering_runtime import PromptEngineeringRandomizedSubscriber
+
+            PromptEngineeringRandomizedSubscriber(self.context).handle()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] randomized preset roll failed: {ascii(exc)}", flush=True)
+
     def _apply_preset_main_settings_response(self, store: Any, preset_name: str):
         """On a preset swap, restore the preset's generation params + prompt and
         surface params/prompt_sync so the client UI updates."""
@@ -853,13 +1207,24 @@ class HeadlessPromptEngineeringService:
             # returning {} for COMFYUI/WEBUI-only names (no params/negative applied
             # at all). set_preset() above already reads module_settings with the
             # active mode, so this must match it.
-            preset_data = store.read_preset_data(preset_name, context.get_api_mode())
+            preset_data = store.read_preset_data(preset_name, self._preset_mode())
         except Exception:
             preset_data = None
         main_settings = preset_data.get("main_settings") if isinstance(preset_data, dict) else None
         if not isinstance(main_settings, dict) or not main_settings:
+            from core.event_map.draft import active
+            if active(context):
+                context.event_map_draft.rebuild()
             return self.state()
-        self._apply_main_settings(main_settings)
+        from core.prompt_engineering_settings import is_snapshot_preset_name
+
+        snapshot = is_snapshot_preset_name(preset_name)
+        if snapshot:
+            self.apply_snapshot_main_settings(main_settings)
+            context.save_remote_ui_state()
+            context.publish("remote_params_changed", context.generation_param_schema_payload())
+        else:
+            self._apply_main_settings(main_settings)
         return [
             self.state(),
             context.generation_param_schema_payload(),
@@ -868,48 +1233,112 @@ class HeadlessPromptEngineeringService:
                 "prompt": context.prompt_text,
                 "negative": context.negative_prompt_text,
                 "negative_prompt": context.negative_prompt_text,
+                **({"force": True} if snapshot else {}),
             },
         ]
 
-    def _apply_main_settings(self, main_settings: dict[str, Any]) -> None:
-        from core.prompt_engineering_settings import normalize_preset_main_settings
+    def apply_snapshot_main_settings(self, main_settings):
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            return self._draft_locked_apply_snapshot_main_settings(main_settings)
+
+    def _draft_locked_apply_snapshot_main_settings(self, main_settings: dict[str, Any]) -> list[dict[str, str]]:
+        """Apply each Snapshot parameter independently, keeping session A4 keys."""
+        from core.snapshot_store import main_setting_section, snapshot_defaults
+        from core.headless_remote_state_service import (
+            REMOTE_BOOLEAN_PARAMS, REMOTE_INT_PARAMS, REMOTE_FLOAT_PARAMS,
+            REMOTE_OPTION_DEFAULTS, RUNTIME_REMOTE_PARAM_KEYS,
+        )
 
         context = self.context
-        prompt_dirty = False
-        # Strip per-preset runtime-state keys (random_resolution/auto_fit_resolution)
-        # so preset application never clobbers those session flags (future01 parity).
-        for key, value in normalize_preset_main_settings(dict(main_settings or {})).items():
-            if key == "prompt":
-                context.prompt_text = str(value or "")
-                prompt_dirty = True
-            elif key in {"negative", "negative_prompt"}:
-                context.negative_prompt_text = str(value or "")
-                prompt_dirty = True
-            elif key == "webui_hiresfix_assist":
-                enabled = context._coerce_bool(value)
-                state = context._normalized_webui_hiresfix_assist_state(
-                    context.webui_hiresfix_assist_state
-                )
-                state["enabled"] = enabled
-                state["webui_hiresfix_assist"] = enabled
-                context.webui_hiresfix_assist_state = state
-                context.set_param(str(key), enabled)
-            elif key == "webui_hiresfix_assist_target":
-                target = 768 if str(value).strip() == "768" else 512
-                state = context._normalized_webui_hiresfix_assist_state(
-                    context.webui_hiresfix_assist_state
-                )
-                state["target"] = target
-                state["webui_hiresfix_assist_target"] = target
-                context.webui_hiresfix_assist_state = state
-                context.set_param(str(key), target)
-            else:
-                context.set_param(str(key), value)
-        if main_settings or prompt_dirty:
-            context.save_remote_ui_state()
-            context.publish("remote_params_changed", context.generation_param_schema_payload())
+        extra_keys = snapshot_defaults()["extra_main_keys"]
+        # 아직 세션에 등장하지 않은 선언된 키도 유효하다. 현재 값 유무로 복원을 막지 않는다.
+        known = (set(context.remote_params or {}) | REMOTE_BOOLEAN_PARAMS | REMOTE_INT_PARAMS
+                 | REMOTE_FLOAT_PARAMS | set(REMOTE_OPTION_DEFAULTS) | RUNTIME_REMOTE_PARAM_KEYS
+                 | {"prompt", "negative", "negative_prompt", *extra_keys}
+                 # 해상도 프리셋의 **이름**. 켜짐 여부(`nai_resolution_preset_enabled`)만 선언돼 있어, 한 번도 고른 적
+                 # 없는 세션에서는 '모르는 파라미터' 로 건너뛰고 오류를 띄웠다(실측 2026-10-05 - 빈 사용자 폴더에서
+                 # 기본 스냅샷을 불러오면 매번 "되돌리지 못한 항목 1개"). 담을 때는 늘 함께 담긴다.
+                 | {"nai_resolution_preset"})
+        from core.event_map.draft import active
+        draft_saved = None
+        skipped = []
+        for key, value in main_settings.items():
+            try:
+                if not isinstance(key, str) or key.startswith(("_", "web_session_")):
+                    raise ValueError("Internal/session parameter is not restorable")
+                if key not in known:
+                    raise ValueError("Unknown generation parameter")
+                if key == "model" and nai_model_badge(value, context)["family"] not in {"v4.5", "v5"}:
+                    raise ValueError("Unsupported Snapshot model")
+                if key == "prompt" and active(context):
+                    draft_saved = str(value or "")
+                elif key in extra_keys:
+                    context.set_param(key, value)
+                else:
+                    self._apply_main_settings({key: value}, persist=False)
+            except Exception as exc:
+                skipped.append({"section": main_setting_section(key), "key": key, "reason": str(exc)})
+        if active(context):
+            context.event_map_draft.rebuild(saved=draft_saved)
+        return skipped
 
-    def restore_main_prompt_from_preset(self) -> bool:
+    def _apply_main_settings(self, main_settings: dict[str, Any], *, persist: bool = True) -> None:
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            from core.prompt_engineering_settings import normalize_preset_main_settings
+
+            context = self.context
+            prompt_dirty = False
+            draft_saved = None
+            # Strip per-preset runtime-state keys (random_resolution/auto_fit_resolution)
+            # so preset application never clobbers those session flags (future01 parity).
+            for key, value in normalize_preset_main_settings(dict(main_settings or {})).items():
+                if key == "prompt":
+                    from core.event_map.draft import active
+                    if active(context):
+                        draft_saved = str(value or "")
+                        if not persist:  # Snapshot applies individual fields before its final rebuild.
+                            context.event_map_draft.state["saved_prompt"] = draft_saved
+                    else:
+                        context.prompt_text = str(value or "")
+                    prompt_dirty = True
+                elif key in {"negative", "negative_prompt"}:
+                    context.negative_prompt_text = str(value or "")
+                    prompt_dirty = True
+                elif key == "webui_hiresfix_assist":
+                    enabled = context._coerce_bool(value)
+                    state = context._normalized_webui_hiresfix_assist_state(
+                        context.webui_hiresfix_assist_state
+                    )
+                    state["enabled"] = enabled
+                    state["webui_hiresfix_assist"] = enabled
+                    context.webui_hiresfix_assist_state = state
+                    context.set_param(str(key), enabled)
+                elif key == "webui_hiresfix_assist_target":
+                    target = 768 if str(value).strip() == "768" else 512
+                    state = context._normalized_webui_hiresfix_assist_state(
+                        context.webui_hiresfix_assist_state
+                    )
+                    state["target"] = target
+                    state["webui_hiresfix_assist_target"] = target
+                    context.webui_hiresfix_assist_state = state
+                    context.set_param(str(key), target)
+                else:
+                    context.set_param(str(key), value)
+            from core.event_map.draft import active
+            if persist and active(context):
+                context.event_map_draft.rebuild(saved=draft_saved)
+            if persist and (main_settings or prompt_dirty):
+                context.save_remote_ui_state()
+                context.publish("remote_params_changed", context.generation_param_schema_payload())
+
+    def restore_main_prompt_from_preset(self):
+        from core.headless_random_prompt_service import pipeline_swap_lock
+        with pipeline_swap_lock(self.context):
+            return self._draft_locked_restore_main_prompt_from_preset()
+
+    def _draft_locked_restore_main_prompt_from_preset(self) -> bool:
         """Bug 2b — lazy empty-prompt restore. When the active mode's main prompt
         box is empty, pull the matched (last-used, else resolved current) preset's
         ``main_settings.prompt`` into it and persist that into the mode's prompt
@@ -923,10 +1352,11 @@ class HeadlessPromptEngineeringService:
         from core.prompt_engineering_settings import get_prompt_engineering_store
 
         context = self.context
-        if str(context.prompt_text or "").strip():
+        from core.event_map.draft import saved_prompt
+        if saved_prompt(context).strip():
             return False
         store = get_prompt_engineering_store(context)
-        mode = context.get_api_mode()
+        mode = self._preset_mode()
         # Resolve to the *validated* current preset, not the raw last-used name:
         # store.state() already resolves a stale/nonexistent last-used preset down
         # to "default", so this also covers the "matched (last-used) preset" the
@@ -949,7 +1379,11 @@ class HeadlessPromptEngineeringService:
         )
         if not prompt:
             return False
-        context.prompt_text = prompt
+        from core.event_map.draft import active
+        if active(context):
+            context.event_map_draft.state["saved_prompt"] = prompt
+        else:
+            context.prompt_text = prompt
         context.save_remote_ui_state()
         return True
 
@@ -982,13 +1416,7 @@ class HeadlessPromptEngineeringService:
         cls = HeadlessPromptEngineeringService
         return {
             "pre_prompt": "(@myowa), newest, year2024, (best quality), highres, absurdres",
-            "post_prompt": (
-                "(3d background, blurry background:1.5), (musk, oekaki, crosshatching, sketch, "
-                "watercolor \\(medium\\), airbrush \\(medium\\), cel rendering:0.4), "
-                "(delicate colored lineart, highly aesthetic Pixiv style illustration, clean composition, "
-                "high-quality digital art, very thin lineart, low contrast shading, cinematic lighting, "
-                "very beautiful and detailed scene:0.8)"
-            ),
+            "post_prompt": ANIMA_RECOMMENDED_POST_PROMPT,
             # Parity with the NAI/WEBUI recommended presets. COMFYUI ANIMA used to
             # ship an empty auto-hide list and no preprocessing options, so its
             # recommended preset silently skipped closed-eyes sync, auto-hide, and
@@ -1002,26 +1430,36 @@ class HeadlessPromptEngineeringService:
         }
 
     @staticmethod
+    def _anima_mode_default_module_settings() -> dict[str, Any]:
+        """ANIMA 모드 기본(사용자 지정 09-30) - Prefix · Postfix 만 ANIMA 모드 값, 나머지는 @myowa 추천 그대로."""
+        settings = HeadlessPromptEngineeringService._comfyui_anima_recommended_module_settings()
+        settings["pre_prompt"] = ANIMA_MODE_DEFAULT_PRE_PROMPT
+        settings["post_prompt"] = ANIMA_MODE_DEFAULT_POST_PROMPT
+        return settings
+
+    @staticmethod
+    def _anima_mode_main_settings() -> dict[str, Any]:
+        """관리형 ANIMA 모드의 기본 · 추천(10-01) - 외부 ComfyUI ANIMA 추천과 같되 샘플러는 euler.
+
+        처음(10-01) 까닭은 SPD 가속이 Euler 전용이라서였다 - 11-05 부터 SPD 를 쓰지 않는다(Spectrum 만,
+        core/anima_engine/profile.py). 기본 Euler 는 그대로 둔다: 그동안 관리형은 Euler 로 돌았고 Spectrum 기준선도 Euler 다.
+        사용자 결정(10-01): 기본은 Euler, 이미 er_sde 가 적힌 기존 프리셋은 그대로 둔다.
+        """
+        settings = HeadlessPromptEngineeringService._comfyui_anima_recommended_main_settings()
+        settings["sampler"] = "euler"
+        return settings
+
+    @staticmethod
     def _comfyui_anima_recommended_main_settings() -> dict[str, Any]:
         return {
-            "negative": (
-                "ai-generated, face in shadow, (worst quality), low quality, cropped, (score_1), "
-                "score_2, score_3, artist logo, unfinished, work-in-progress, blank, letterboxed, "
-                "blurry, jpeg artifacts, sepia, mutated, mutated digits, missing fingers, extra digit, "
-                "fewer digits, artistic error, bad anatomy, watermark, patreon username, web address, "
-                "patreon logo, weibo username, watermark, mature female, adult female, adolescent, "
-                "wide hips, narrow waist, long body, (multiple views:1.3), monochrome, greyscale, "
-                "retro artstyle, (outline, thick outlines:1.15), bold lines, thick borders, messy shading, "
-                "(western comics \\(style\\):1.5), furry, english text, spot color, doodle on background, "
-                "gif artifacts, muted color, high contrast, oversaturated colors, glossy highlights"
-            ),
+            "negative": ANIMA_RECOMMENDED_NEGATIVE,
             "sampling_mode": "anima",
             "comfyui_sampling_mode": "anima",
             "workflow_type": "unet",
             "sampler": "er_sde",
             "scheduler": "simple",
-            "steps": 30,
-            "cfg_scale": 5.1,
+            "steps": ANIMA_RECOMMENDED_STEPS,
+            "cfg_scale": ANIMA_RECOMMENDED_CFG,
             "rescale_cfg": 0.5,
             "anima_weight": "1",
         }
@@ -1030,13 +1468,7 @@ class HeadlessPromptEngineeringService:
     def _webui_recommended_module_settings() -> dict[str, Any]:
         return {
             "pre_prompt": "newest, year 2024, (best quality), score_8, highres, absurdres",
-            "post_prompt": (
-                "(perspective, foreshortening, dutch angle:0.75), "
-                "(dynamic facial expressions), exaggerated and dark environment, "
-                "violent composition, (low-contrast, muted color, watercolor \\(medium\\), "
-                "highly aesthetic Pixiv style illustration, clean composition, view focus "
-                "concentrated on the character with blurry background, high-quality digital art.:0.75)"
-            ),
+            "post_prompt": ANIMA_RECOMMENDED_POST_PROMPT,
             "auto_hide_prompt": (
                 "monochrome, doujin cover, bad source, __censor__, uncensored, female pubic hair, "
                 "bad id, _logo, bad twitter id, comic, __background__, ~blurry background, "
@@ -1091,22 +1523,9 @@ class HeadlessPromptEngineeringService:
                 "SGM Uniform",
             ),
             "resolution": "1024 x 1024",
-            "steps": 32,
-            "cfg_scale": 5.0,
-            "negative": (
-                "ai-generated, 3d, (worst quality), low quality, (score_1), score_2, score_3, "
-                "realistic, furry, furry female, anthro, unfinished, work-in-progress, "
-                "absurdly detailed composition, blank, blank background, letterboxed, blurry, "
-                "jpeg artifacts, mutated, mutated digits, missing fingers, extra digit, fewer digits, "
-                "artistic error, unusual anatomy, watermark, patreon username, web address, patreon logo, "
-                "weibo username, (artist logo, twitter username, signature), watermark, (multiple views), "
-                "distorted anatomy, english text, anatomically incorrect, doodle on background, "
-                "bad perspective, high contrast, cool colored, glitch, distortion, colorful, neon palette, "
-                "detailed background, (vignetting, shiny skin, shaded face, face in shadow, underexposed face, "
-                "underexposed body, dark body, body in shadow, low-key lighting, cast shadow, diagonal shadow, "
-                "shadow across face, shadow across torso, harsh shadow, dramatic lighting, spotlight, rim light, "
-                "split lighting, chiaroscuro:0.85)"
-            ),
+            "steps": ANIMA_RECOMMENDED_STEPS,
+            "cfg_scale": ANIMA_RECOMMENDED_CFG,
+            "negative": ANIMA_RECOMMENDED_NEGATIVE,
             "seed": "-1",
             "seed_fixed": False,
             "enable_hr": False,
@@ -1334,6 +1753,155 @@ class HeadlessPromptEngineeringService:
             "DECRISP": True,
         }
     @staticmethod
+    def _artist_bench_recommended_module_settings() -> dict[str, Any]:
+        """V5 영점(zero-point) 프롬프트 묶음 — `bench_0914` 기준.
+
+        사용자 지정 2026-09-19. 작가 썸네일을 뽑을 때 쓴 **기준 설정**이다 -
+        작가를 비교하려면 작가 말고는 전부 같아야 하고, 그 '같음' 의 정의가 이것이다.
+
+        ⚠️ `pre_prompt` 가 `0.75::` 로 **열린 채 끝나고** `post_prompt` 가
+           `countershade ::` 로 **닫는다**. 둘 사이에 ARTIST PROMPT 가 들어와
+           하나의 가중치 구문이 된다 - 한쪽만 고치면 구문이 깨진다.
+
+        ⚠️ 이 블록은 프리셋 파일에서 **생성**했다. 다시 동기화할 때도 손으로
+           옮기지 말 것 - `auto_hide_prompt` 만 1,448자다.
+        """
+        return {
+            "pre_prompt": "-1::artist collaboration ::, 0.75::",
+            "post_prompt": (
+                "countershade ::, year 2024, masterpiece, very aesthetic, high-quality digital art, "
+                "high complexity, -0.25::low complexity, detailed background ::, 0.15::ultra "
+                "complexity ::, no text, depthness"
+            ),
+            "auto_hide_prompt": (
+                "monochrome, doujin cover, bad source, __censor__, uncensored, female pubic hair, bad"
+                " id, _logo, bad twitter id, comic, __background__, ~blurry background, ~sky "
+                "background, character doll, stuffed animal, stuffed toy, speech bubble, cyclops, "
+                "pov, 3d, glasses, mole, text focus, thought bubble, watermark, web address, body "
+                "writing, fake screenshot, facing away, |_|, __piercing__, tattoo, _tattoo, _text, "
+                "sound effects, greyscale, multiple views, __pubic hair__, peeing, rabbit, "
+                "__censor__, pregnant, __chess__, trading card, __(medium)__, __theme__, child on "
+                "child, covered clitoris, _gag, sketch, poke_, __pokemon__, recording, viewfinder, "
+                "multiple boys, __measuring__, multiple views, big belly, curvy, doll joints, "
+                "dark-skinned male, looking at viewer, timestamp, battery indicator, tan, fake phone "
+                "screenshot, stomach bulge, __beach__, __shower__, on table, huge penis, __bug__, "
+                "giant insect, belly, eye mask, circle cut, dark nipples, signature, alternate race, "
+                "alternate species, dark nipples, livestream, slap mark, x-ray, armpit hair, health "
+                "bar, snapchat, facial mark, emoji, command spell, dark areolae, __piercing__, "
+                "__bed__, __pillow__, __sheet__, body markings, obese, __long tongue__, toddlercon, "
+                "__name__, handprint, __pasties__, mini person, __butt plug__, __eyepatch__, oppai "
+                "loli, sex toy, loli, chibi, chibi inset, makeup, mascara, large breasts, runny "
+                "makeup, third eye, anal hair, __halo__, __(style)__, __(cosplay)__, shikishi"
+            ),
+            "preprocessing_options": {
+                "remove_author": True,
+                "remove_work_title": True,
+                "remove_character_name": True,
+                "remove_character_features": True,
+                "remove_clothes": False,
+                "remove_clothing_event": False,
+                "remove_color": True,
+                "remove_location_and_background_color": True,
+                "remove_expression": False,
+                "remove_pose_action": False,
+                "remove_meta_tags": True,
+                "remove_object_tags": False,
+                "remove_noise_tags": False,
+                "closed_eyes_sync": True,
+                "e621_auto_boost": False,
+                "danbooru_auto_weight": False,
+                "tag_implication_compression": False,
+                "category_annotation": True
+            },
+            "e621_settings": {
+                "weight": 1.05,
+                "hidden_tags": [],
+                "mode": "confused"
+            },
+            "danbooru_weight_settings": {
+                "magnitude": 3,
+                "rating_blend": 0.3,
+                "override_on": True,
+                "override_scale": 0.9,
+                "override_min": 0.55,
+                "override_max": 1.25,
+                "rating_override_on": True,
+                "rating_override": "s",
+                "invert_weight": False
+            },
+            "ollama_boost_settings": {
+                "nl_weight": 1.0,
+                "effort": "rich",
+                "include_prefix": False,
+                "include_postfix": False,
+                "include_e621": False,
+                "allow_scent_style": True,
+                "allow_material_style": True,
+                "allow_light_style": False,
+                "emphasize_framing": False
+            },
+        }
+
+    @staticmethod
+    def _artist_bench_recommended_main_settings() -> dict[str, Any]:
+        """V5 영점 생성 파라미터 — `bench_0914` 기준.
+
+        ⚠️ `prompt` 는 **담지 않는다.** 벤치를 돌릴 때 쓴 작가 둘이 박혀 있어,
+           담으면 리모컨에서 고른 작가와 싸운다(V5 추천도 같은 이유로 안 담는다).
+        ⚠️ `random_resolution`/`auto_fit_resolution` 은 **여기 적지 않는다.** 적어도
+           `normalize_preset_main_settings` 가 걷어내서 아무 일도 안 일어난다
+           (프리셋이 세션 플래그를 덮지 않게 하는 계약). 그래서 영점은 그 둘을
+           `_zero_session_resolution_flags()` 로 **따로** 끈다 - 죽은 값을 적어 두면
+           시험은 "꺼진다" 를 지키는데 화면은 켜져 있다(실측에서 그랬다).
+        """
+        return {
+            "DECRISP": False,
+            "DYN": False,
+            "SMEA": False,
+            "VAR+": False,
+            "cfg_rescale": 0.0,
+            "cfg_scale": 6.7,
+            "enable_hr": True,
+            "height": 896,
+            "model": "NAID5F",
+            "nai_resolution_preset": "normal",
+            "nai_resolution_preset_enabled": True,
+            "negative": (
+                "lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg"
+                " artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone,"
+                " multiple views, logo, too many watermarks, negative space, blank page, @_@, "
+                "mismatched pupils, glowing eyes, bad anatomy, no human, head out of frame, "
+                "perspective, closed eyes, monochrome, comic"
+            ),
+            "prompt_fixed": False,
+            "resolution": "1152 x 896",
+            "sampler": "k_euler_ancestral",
+            "scheduler": "karras",
+            "seed": "787421061",
+            "seed_fixed": False,
+            "steps": 23,
+            "transparent_background": False,
+            "width": 1152,
+            "wildcard_standalone": False,
+        }
+
+    def _zero_session_resolution_flags(self) -> None:
+        """Rnd Res / Auto Res 를 끈다 - **영점 전용**이다.
+
+        작가를 비교하려면 작가 말고는 전부 같아야 하는데, Rnd Res 가 켜져 있으면
+        1152x896 이 매 생성마다 딴 값으로 덮인다. 프리셋으로는 못 끄므로(위 주석)
+        세션 파라미터를 직접 민다.
+
+        ⚠️ 추천 설정에는 하지 않는다. 그쪽은 '예쁘게' 가 목적이라 사용자가 켜 둔
+           Rnd Res 를 빼앗을 이유가 없다(그 문제는 사용자가 미결정으로 남겨 뒀다).
+        """
+        for key in ("random_resolution", "auto_fit_resolution"):
+            try:
+                self.context.set_param(key, False)
+            except Exception:
+                pass
+
+    @staticmethod
     def _nai_recommended_main_settings() -> dict[str, Any]:
         return {
             "model": "NAID4.5F",
@@ -1344,7 +1912,7 @@ class HeadlessPromptEngineeringService:
             "cfg_scale": 5.8,
             "cfg_rescale": 0.28,
             "negative": (
-                "text, logo, signature, watermark, too many watermarks, chili inset, "
+                "text, logo, signature, watermark, too many watermarks, chibi inset, "
                 "0.4::artist:nameo (judgemasterkou), artist:matsunaga kouyou::, artist collaboration, "
                 "chibi, 1990s (style), bad anatomy, distorted anatomy, disfigured, bad hands, "
                 "missing finger, extra digits, mutation, extra arms, extra legs, long neck, bad feet, "
@@ -1442,8 +2010,10 @@ class HeadlessPromptEngineeringService:
             return False, f"삭제 실패: {exc}"
 
     def hires_overlay_path(self, preset_name: str) -> Path | None:
+        from core.prompt_engineering_settings import is_randomized_preset_name
+
         name = str(preset_name or "").strip()
-        if name in HIRES_OVERLAY_DISALLOWED_NAMES:
+        if name in HIRES_OVERLAY_DISALLOWED_NAMES or is_randomized_preset_name(name):
             return None
         safe_name = Path(name).name
         if safe_name != name:

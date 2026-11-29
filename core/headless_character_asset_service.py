@@ -15,6 +15,7 @@ display name only.
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import math
@@ -26,7 +27,38 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.nai_model_contract import resolve_nai_model_for_context
+from core import character_builder_v5 as builder_v5
 from utils import character_asset_storage as asset_storage
+
+# 지금 이 스레드가 하고 있는 '인셋을 바꾸는 일' - 겹쳐 부른 깊이와, 일이 시작될 때의 켜고 끄기 차례.
+_INSET_OP = threading.local()
+
+
+def _inset_serialized(method):
+    """레퍼런스 인셋을 **바꾸는** 일은 한 번에 하나만 한다(`_reference_inset_op_lock` · 재진입 가능).
+
+    배치 · 해상도 · 그림을 바꾸는 길은 전부 "지금 핀을 읽고 -> 잠금 밖에서 다시 굽고 -> 새 핀으로 갈아 끼운다" 인데,
+    굽는 동안 다른 요청이 핀을 바꾸면 **늦게 끝난 쪽이 그것을 되돌린다** - 배치를 끌어 놓자마자 그림을 붙여넣으면
+    붙여넣은 그림이 옛 그림으로 돌아갔다(Codex 리뷰 2026-10-10). 그래서 읽기부터 갈아 끼우기까지를 한 줄로 세운다.
+    ⚠️ 생성 요청이 읽는 길(`reference_inset_generation_params` · `reference_inset_state`)은 이 잠금을 잡지 않는다 -
+       굽는 동안에도 지금 핀으로 바로 나간다. 여기서 `_retain_lock` 을 쥔 채 이 잠금을 잡지 말 것(순서: 이 잠금 -> `_retain_lock`).
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        depth = getattr(_INSET_OP, "depth", 0)
+        if depth == 0:
+            # 이 일이 **시작될 때**(줄을 서기 전)의 켜고 끄기 차례를 붙잡는다. 일이 끝날 때 차례가 달라져 있으면
+            # 그 사이에 사용자가 켜거나 끈 것이다 - 이 일이 인셋을 켜지 않는다(`set_reference_inset_pin` 의 끝).
+            with self._retain_lock:
+                _INSET_OP.toggle_epoch = self._reference_inset_toggle_epoch
+        _INSET_OP.depth = depth + 1
+        try:
+            with self._reference_inset_op_lock:
+                return method(self, *args, **kwargs)
+        finally:
+            _INSET_OP.depth = depth
+
+    return wrapper
 
 CHARACTER_ASSET_DIR_NAME = "character_asset"
 ASSET_ID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -42,7 +74,22 @@ BENCH_DEFAULT_MAIN_PROMPT = "2koma, borderless panels"
 BENCH_LEGACY_DEFAULT_MAIN_PROMPT = "2koma, borderless panel"
 BENCH_DEFAULT_EXTRA_NEGATIVE = "border, border, nsfw"
 BENCH_LEGACY_DEFAULT_EXTRA_NEGATIVE = "border"
-BENCH_MODES = ("inpaint", "char_reference")
+BENCH_MODES = ("inpaint", "char_reference", "inpaint_v5")
+# V5 모드(사용자 지정 2026-10-09). 레퍼런스 인셋과 같은 틀이다: 왼쪽 칸에 원본, 오른쪽이 그릴 곳.
+#   - 캔버스 1024x1024(무료 대역의 끝) · 경계선은 **그릴 곳 51%** 가 남는 자리(= 인셋 한계의 가장 넓은 칸).
+#   - 기본 입력은 `split screen`(V5 가 칸 나눔을 알아보는 태그 - 인셋 핀과 같다). 인페인트만 된다.
+#   - 저장은 **캔버스의 오른쪽 절반**(512x1024)을 그 크기 그대로 잘라 넣는다(키우지 않는다 - 리샘플로 키우면
+#     흐려질 뿐이다). 경계선(496)부터가 아니라 512 부터인 까닭: 모델이 경계선 오른쪽에 검은 칸 테두리를 이어
+#     그린다(라이브 실측 2026-10-09 · NAID5F: x 488 ~ 505 가 검정) - 거기서 자르면 저장본에 검은 띠가 들어간다.
+BENCH_V5_MODE = "inpaint_v5"
+BENCH_V5_CANVAS = (1024, 1024)
+# 테두리가 더 두껍게 그려진 판은 검은 세로줄이 끝나는 데까지 더 민다(`utils.trim_panel_border_left`).
+BENCH_V5_SAVE_LEFT = 512
+BENCH_V5_DEFAULT_MAIN_PROMPT = "split screen"
+BENCH_V5_DEFAULT_EXTRA_NEGATIVE = "border, nsfw"
+# 모드가 요구하는 계열과 고른 프로파일의 모델이 다를 때 대신 보내는 모델.
+BENCH_V5_FALLBACK_MODEL = "NAID5F"
+BENCH_V45_FALLBACK_MODEL = "NAID4.5F"
 BENCH_REFERENCE_TYPES = {"character&style", "character"}
 # 생성 벤치 랜덤 슬롯 풀(data/random_*.txt). 각 줄 = 콤마로 구분된 태그 한 세트.
 RANDOM_CHARACTER_POOLS = {
@@ -56,6 +103,7 @@ BENCH_PROMPT_SOURCES = {"primary", "current", "preset"}
 BENCH_MODE_DEFAULTS = {
     "inpaint": {"main_prompt": BENCH_DEFAULT_MAIN_PROMPT, "extra_negative": BENCH_DEFAULT_EXTRA_NEGATIVE},
     "char_reference": {"main_prompt": "", "extra_negative": ""},
+    BENCH_V5_MODE: {"main_prompt": BENCH_V5_DEFAULT_MAIN_PROMPT, "extra_negative": BENCH_V5_DEFAULT_EXTRA_NEGATIVE},
 }
 
 _REFERENCE_PIVOT_CURRENT = (
@@ -168,6 +216,21 @@ def reencode_with_nai_meta(edited_image, source_image, parameters: dict) -> byte
     return buffer.getvalue()
 
 
+class InsetConflict(ValueError):
+    """인셋 작업이 지금 상태와 부딪친다(이미 지운 판 · 지우는 중) - 라우트가 409 로 돌려준다."""
+
+
+def _has_transparent_background(image: Any) -> bool:
+    """그림의 5% 이상이 완전히 투명한가 = 배경이 이미 지워져 있다. 알파가 없으면 False."""
+    try:
+        if image.mode not in ("RGBA", "LA") and "transparency" not in image.info:
+            return False
+        alpha = image.convert("RGBA").getchannel("A")
+        return alpha.histogram()[0] >= 0.05 * image.width * image.height
+    except Exception:      # noqa: BLE001 - 판정 실패는 '아니다' 로
+        return False
+
+
 class HeadlessCharacterAssetService:
     def __init__(self, context: Any):
         self.context = context
@@ -178,7 +241,7 @@ class HeadlessCharacterAssetService:
         self._prompt_meta_cache: dict[tuple[str, int], dict[str, Any]] = {}
         # (primary path, mtime_ns) -> (canvas_png, small_mask_png). Canvases are
         # ~1MB each; keep only a handful.
-        self._bench_canvas_cache: dict[tuple[str, int], tuple[bytes, bytes]] = {}
+        self._bench_canvas_cache: dict[tuple[str, int, str], tuple[bytes, bytes]] = {}
         # (primary path, mtime_ns) -> normalized CR image_data (base64, ~1-2MB).
         self._bench_reference_cache: dict[tuple[str, int], str] = {}
         # (primary path, mtime_ns) -> Metadata Viewer-compatible prompt profile.
@@ -197,6 +260,44 @@ class HeadlessCharacterAssetService:
         # 인셋 인페인트가 되도록 고정한다. 해제는 사용자만(Result 탭 X 버튼).
         # {character_id, variation, canvas_png, mask_png, width, height}
         self._reference_inset_pin: Optional[dict[str, Any]] = None
+        # 업스케일해 둔 레퍼런스 원본 `{(character_id, variation): png}`. 배치를 바꿀 때마다 여기서 다시 굽는다.
+        self._reference_inset_upscaled_sources: dict[tuple[str, str, str], bytes] = {}
+        # 생성 결과에서 인셋 칸을 잘라 낼 것인가(사용자 지정 2026-10-09). 핀이 아니라 이 세션의 설정이다 -
+        # 그림을 바꿔 꽂아도 유지된다. **기본은 켜짐**이다(사용자 지시 2026-10-11 - 예전에는 꺼진 채로 시작했다).
+        # 앱을 다시 켜면 켜진 채로 시작한다.
+        self._reference_inset_crop_result = True
+        # 칸을 빼고 남긴 결과를 NovelAI 업스케일(서버 배율 - 실측 2배)에 보낸 뒤 1MP 로 줄여 넣는다(사용자 지시 2026-10-18).
+        # 이 세션의 설정 · 기본 꺼짐 · Anlas 가 든다. 칸을 빼고 남기기가 꺼져 있으면 실리지 않는다.
+        self._reference_inset_auto_upscale = False
+        # 칸의 바탕색("white" | "black" - 사용자 결정 2026-10-11). 핀이 아니라 이 세션의 설정이다(그림을 바꿔 꽂아도
+        # 유지된다). 투명한 그림의 뒤와 그림이 덮지 않은 칸이 이 색으로 나간다. 앱을 다시 켜면 흰색이다.
+        self._reference_inset_background = "white"
+        # 칸의 방향("horizontal" = 칸이 왼쪽 | "vertical" = 칸이 위 - 사용자 지시 2026-10-18). 이 세션의 설정이다 -
+        # 앱을 다시 켜면 좌우다. 세로는 가로 모델 공간에서 굽고 돌려 세운다(`set_reference_inset_pin`).
+        self._reference_inset_orientation = "horizontal"
+        # 인셋의 **가상 캐릭터 프롬프트**(사용자 결정 2026-10-18) `[{prompt, uc}]`. 인셋이 켜져 있는 동안 생성은 메인
+        # 캐릭터 슬롯 대신 이것만 쓴다(우회 모드 - 인페인트 세션의 가상 캐릭터와 같은 길). 인셋에 붙은 세션 설정이다:
+        # 그림을 바꿔도 남고 앱을 다시 켜면 사라진다. POS 는 AUTO 만이다(좌표를 싣지 않는다).
+        self._reference_inset_characters: list[dict[str, str]] = []
+        self._reference_inset_extracting = False
+        # 붙여넣은 그림에서 읽은 캐릭터 프롬프트(사용자 지시 2026-10-18 - NAI 그림이면 C1 을 '프롬프트 인식됨' 으로 보여 준다).
+        # 그림의 지문(source_id) -> {prompt, uc, features, clothes}. 몇 장만 쥔다.
+        self._reference_inset_recognized: dict[str, dict[str, Any]] = {}
+        # 지금 배경을 지우는 중인 그림 열쇠들(`begin_reference_inset_bg_removal`).
+        self._reference_inset_bg_inflight: set[tuple] = set()
+        # 인셋이 **켜져 있는가**. 꽂아 둔 것(`_reference_inset_pin` - 그림 · 배치 · 해상도)과 따로다:
+        # 꺼도 꽂아 둔 것은 남고, 다시 켜면 그대로 이어진다(사용자 결정 2026-10-10). 앱을 켜면 꺼진 채다.
+        self._reference_inset_enabled = False
+        # 인셋을 바꾸는 일을 한 줄로 세우는 잠금(`_inset_serialized`) · 지금 NAI 업스케일에 가 있는 그림들.
+        self._reference_inset_op_lock = threading.RLock()
+        # 켜고 끌 때마다 올라가는 차례. 먼저 시작된 일(붙여넣기 · Storage 꺼내기)이 굽는 사이에 사용자가 끄면,
+        # 그 일이 끝나면서 인셋을 도로 켜면 안 된다 - 끈 뒤의 일반 생성이 인셋으로 나간다(Codex 리뷰 2026-10-10).
+        self._reference_inset_toggle_epoch = 0
+        # 상태가 바뀔 때마다 올라가는 번호(`sync_seq`) + 이 실행의 표식(`sync_session`). 화면이 여러 길(창의 요청
+        # 줄 · 띠의 x · 해상도 메뉴)로 답을 받으므로, 늦게 온 옛 답이 새 상태를 덮지 않게 번호로 가린다.
+        self._reference_inset_sync_session = uuid.uuid4().hex[:12]
+        self._reference_inset_sync_seq = 0
+        self._reference_inset_upscaling: set[tuple[str, str, str]] = set()
         # data/random_*.txt lines. 수 MB라 1회만 읽는다.
         self._random_pools: dict[str, list[str]] = {}
 
@@ -286,57 +387,413 @@ class HeadlessCharacterAssetService:
             return self._pinned_candidates.pop(str(pin_id or "").strip(), None) is not None
 
     # ------------------------------------------------- reference inset pin
+    @_inset_serialized
     def set_reference_inset_pin(
         self,
         character_id: str,
         variation: str = "",
         width: Any = 0,
         height: Any = 0,
+        box: Any = None,
+        use_upscaled: bool = False,
+        source_override: Optional[bytes] = None,
+        stored_id: str = "",
+        enable: Optional[bool] = None,
+        character_layout: bool = False,
+        orientation: Optional[str] = None,
+        second: Optional[dict[str, Any]] = None,
+        split: Any = None,
+        bg_removed: bool = False,
     ) -> dict[str, Any]:
         """선택 이미지를 레퍼런스 인셋 소스로 고정한다(Dev0714 Comic Panel 계보).
 
         prepare_reference_inpaint_canvas가 고른 캔버스 왼쪽에 이미지를 붙이고
         보존 마스크(+우측 seam 스트립)를 만든다. 핀이 살아 있는 동안 plain NAI
         생성은 전부 이 캔버스 위 인셋 인페인트로 나간다(주입은
-        headless_image_module_param_service). 이번 버전은 마스크 크롭 저장 미지원 -
-        결과는 캔버스 전체가 히스토리에 남는다.
+        headless_image_module_param_service). 결과는 캔버스 전체가 히스토리에 남는다
+        (`set_reference_inset_crop_result` 를 켜면 그린 부분만 남는다).
 
         캔버스는 `REFERENCE_INSET_CANVAS_SIZES` 중에서 고른다(사용자 지정 2026-08-25).
-        안 주면 기본 1152x896. 목록에 없는 값은 조용히 기본값으로 떨어뜨린다 -
+        안 주면 기본(3:2 의 1216x832 - 2026-10-11). 목록에 없는 값은 조용히 기본값으로 떨어뜨린다 -
         아무 숫자나 통과시키면 돈이 나가는 요청이 엉뚱한 크기로 나간다.
+
+        ``box`` 는 인셋의 배치(`{x, y, height, divider}`)다(사용자 지정 2026-10-09 - 화면의 작은 창에서 정한다):
+        `divider` = 경계선(왼쪽에 붙은 칸의 너비), `x · y · height` = 칸 안의 그림 자리와 크기.
+        안 주면 기본 배치다. **새로 꽂는 핀은 늘 기본 배치 · 에셋의 그림 · 업스케일 전으로 시작한다.**
+        기본 배치는 그림이 무엇이냐에 따라 다르다: **에셋의 캐릭터**는 칸 가운데에 살짝 키워 놓고
+        (`character_reference_inset_box` - 사용자 지시 2026-10-11), 붙여넣은 그림 · Storage 의 그림은 예전 그대로다.
+        [기본값] 도 같은 자리로 돌아간다. ``character_layout`` = 에셋이 아닌 그림(신 사양 제작 화면의 시험 그림)도
+        캐릭터로 보고 그 자리에 놓는다.
+
+        ``use_upscaled`` · ``source_override`` 는 지금 핀의 것을 이어 갈 때만 준다(배치 · 해상도를 바꾸는 길):
+        업스케일해 둔 원본으로 굽는가 / 붙여넣은 그림으로 칸을 덮었는가(`stored_id` = 그 그림이 Storage 의 어느 것인가).
+
+        ``character_id`` 가 비어 있으면 **에셋 없는 인셋**이다 - 붙여넣은 그림(`source_override`)만으로 선다
+        (사용자 결정 2026-10-10: Fn 에서 바로 연다). ``enable`` 은 켜짐을 함께 정한다(None = 지금 그대로).
+        ``orientation`` = 이 방향으로 굽고, **핀과 함께** 세션의 방향으로 싣는다(방향 바꾸기 - None = 지금 방향).
+        ``second`` = 칸의 **둘째 그림** `{png, stored_id, box}`(사용자 결정 2026-10-18 - 두 장 상한). 있으면 칸이 ``split``
+        (모델 공간 y)에서 두 칸으로 나뉘고 그림마다 제 칸 안에 놓인다(`box` 없으면 기본 = 칸 안에 통째로 들어가게).
         """
+        import hashlib
+
         from PIL import Image
 
         from utils.reference_inpaint_preprocess import (
             ReferenceInsetPreprocessSpec,
+            character_reference_inset_box,
+            classic_reference_inset_layout,
+            default_reference_inset_box,
+            default_reference_inset_cell_box,
+            default_reference_inset_divider,
+            normalize_reference_inset_cell_box,
+            normalize_reference_inset_split,
+            reference_inset_split_limits,
+            normalize_reference_inset_box,
+            normalize_reference_inset_divider,
             prepare_reference_inpaint_canvas,
+            reference_inset_open_ratio,
             resolve_reference_inset_canvas,
         )
 
-        character_id = self._validate_id(character_id)
-        variation = self._validate_hash(variation) if str(variation or "").strip() else ""
-        canvas_w, canvas_h = resolve_reference_inset_canvas(width, height)
-        spec = ReferenceInsetPreprocessSpec(canvas_width=canvas_w, canvas_height=canvas_h)
-        path = self.resolve_image_path(character_id, variation)
-        with Image.open(path) as opened:
+        override = bytes(source_override) if source_override else None
+        if str(character_id or "").strip() or not override:
+            character_id = self._validate_id(character_id)
+            variation = self._validate_hash(variation) if str(variation or "").strip() else ""
+            path = self.resolve_image_path(character_id, variation)
+        else:
+            character_id, variation, path = "", "", None      # 에셋 없는 인셋 - 붙여넣은 그림뿐이다
+        # 상하 모드: width · height 는 실제(세로) 캔버스다. 굽기는 **전치한 가로 모델 공간**에서 예전 코드 그대로 하고
+        # 캔버스 · 마스크만 다시 전치한다. box · divider 는 모델 공간 값이다(화면도 같은 값으로 그린다).
+        orientation = orientation or self._reference_inset_orientation
+        vertical = orientation == "vertical"
+        canvas_w, canvas_h = resolve_reference_inset_canvas(*((height, width) if vertical else (width, height)))
+        from utils.reference_inpaint_preprocess import REFERENCE_INSET_PANEL_COLORS
+
+        background = self._reference_inset_background
+        spec = ReferenceInsetPreprocessSpec(
+            canvas_width=canvas_w, canvas_height=canvas_h, panel_rgb=REFERENCE_INSET_PANEL_COLORS[background],
+        )
+        source_id = hashlib.sha1(override).hexdigest()[:16] if override else ""
+        # 에셋의 그림이면 그 파일 **내용**의 지문 - 같은 캐릭터 id 에서 대표 그림이 바뀌어도(바리에이션 올리기) 알아본다
+        # (배경 제거가 잡은 그림과 보낸 그림이 같은지 보는 열쇠 - Codex 리뷰).
+        # ⚠️ 한 번 읽은 바이트로 지문도 내고 그림도 굽는다 - 따로 읽으면 그 사이에 파일이 바뀌어 지문과 그림이 갈린다(Codex 리뷰).
+        asset_bytes = path.read_bytes() if (path is not None and not override) else b""
+        asset_digest = hashlib.sha1(asset_bytes).hexdigest()[:16] if asset_bytes else ""
+        with self._retain_lock:
+            upscaled_png = (
+                self._reference_inset_upscaled_sources.get((character_id, variation, source_id)) if use_upscaled else None
+            )
+        with Image.open(io.BytesIO(override if override else asset_bytes)) as opened:
             opened.load()
-            result = prepare_reference_inpaint_canvas(opened, spec)
+            source = opened.transpose(Image.Transpose.TRANSPOSE) if vertical else opened
+            source_size = (int(source.width), int(source.height))
+            # 배경이 이미 투명한 그림이면 '배경 지운 판' 이다 - Storage 로 다시 꽂은 지운 그림 · 투명한 그림에 Anlas 를
+            # 다시 쓰지 않게(Codex 리뷰). 표시를 따로 쥐지 않아도 그림이 말해 준다.
+            bg_removed = bool(bg_removed) or _has_transparent_background(opened)
+            classic_box, classic_divider = classic_reference_inset_layout(source_size, spec)
+            # 칸에 든 것이 에셋의 캐릭터면(붙여넣은 그림으로 덮지 않았으면) 가운데 · 살짝 키운 자리가 기본이다.
+            as_character = bool(character_layout) or bool(character_id and not override)
+            default_box = (
+                character_reference_inset_box(source_size, spec) if as_character
+                else default_reference_inset_box(source_size, spec)
+            )
+            default_divider = default_reference_inset_divider(source_size, spec)
+            if box is None:
+                placed, divider = default_box, default_divider
+            else:
+                divider = normalize_reference_inset_divider(box.get("divider"), source_size, spec)
+                placed = normalize_reference_inset_box(box, source_size, spec, divider=divider)
+            custom = placed != default_box or divider != default_divider
+            # 예전 배치와 **똑같을 때만** 예전 길로 굽는다(같은 그림 · 같은 마스크). 기본 배치라도 범위(그릴 곳
+            # 51 ~ 60%)에 맞추느라 경계가 옮겨졌으면 칸 방식으로 굽는다.
+            panelled = placed != classic_box or divider != classic_divider
+            open_ratio = reference_inset_open_ratio(divider, spec)
+            # 둘째 그림: 칸을 두 칸으로 나누고 그림마다 제 칸에 놓는다. 기본 = 반반 · 칸 안에 통째로.
+            second_png = bytes(second["png"]) if second and second.get("png") else None
+            second_image = None
+            split_px = default_split = None
+            placed2 = None
+            if second_png:
+                with Image.open(io.BytesIO(second_png)) as opened2:
+                    opened2.load()
+                    second_image = (opened2.transpose(Image.Transpose.TRANSPOSE) if vertical else opened2.copy())
+                second_size = (int(second_image.width), int(second_image.height))
+                second_clear = bool(second.get("bg_removed")) or _has_transparent_background(second_image)
+                default_split = int(reference_inset_split_limits(spec)["default_split"])
+                split_px = normalize_reference_inset_split(split, spec) if split is not None else default_split
+                cell1 = default_reference_inset_cell_box(source_size, spec, divider, 0, split_px)
+                cell2 = default_reference_inset_cell_box(second_size, spec, divider, split_px, spec.canvas_height)
+                placed = cell1 if box is None else normalize_reference_inset_cell_box(
+                    box, source_size, spec, divider, 0, split_px)
+                placed2 = cell2 if not second.get("box") else normalize_reference_inset_cell_box(
+                    second["box"], second_size, spec, divider, split_px, spec.canvas_height)
+                custom = (placed != cell1 or placed2 != cell2 or divider != default_divider
+                          or split_px != default_split)
+                panelled = True
+
+            def bake(image: Any) -> Any:
+                if second_image is not None:
+                    return prepare_reference_inpaint_canvas(
+                        image, spec, box=placed, divider=divider, second=(second_image, placed2), split=split_px
+                    )
+                return prepare_reference_inpaint_canvas(
+                    image, spec, box=placed if panelled else None, divider=divider if panelled else None
+                )
+
+            # 업스케일해 둔 원본이 있으면 그것을 줄여 놓는다(비율이 같아 자리 · 크기 계산은 똑같이 나온다).
+            if upscaled_png:
+                with Image.open(io.BytesIO(upscaled_png)) as big:
+                    big.load()
+                    result = bake(big.transpose(Image.Transpose.TRANSPOSE) if vertical else big)
+            else:
+                result = bake(source)
+        canvas_image, mask_image = result.canvas_image, result.small_mask_image
+        if vertical:
+            canvas_image = canvas_image.transpose(Image.Transpose.TRANSPOSE)
+            mask_image = mask_image.transpose(Image.Transpose.TRANSPOSE)
         canvas_buffer = io.BytesIO()
-        result.canvas_image.save(canvas_buffer, format="PNG")
+        canvas_image.save(canvas_buffer, format="PNG")
         mask_buffer = io.BytesIO()
-        result.small_mask_image.save(mask_buffer, format="PNG")
+        mask_image.save(mask_buffer, format="PNG")
         pin = {
             "character_id": character_id,
             "variation": variation,
             "canvas_png": canvas_buffer.getvalue(),
+            # 이 캔버스의 지문 - '결과에서 칸 빼기' 가 **이 캔버스를 보낸 요청**에서만 자르게 하는 열쇠.
+            "canvas_id": hashlib.sha1(canvas_buffer.getvalue()).hexdigest()[:16],
+            # 업스케일해 둔 원본으로 구웠는가.
+            "upscaled": bool(upscaled_png),
+            # 붙여넣은 그림으로 칸을 덮었으면 그 그림(PNG)과 그 지문. 없으면 에셋의 그림이다.
+            "source_override": override,
+            "source_id": source_id,
+            "asset_digest": asset_digest,
+            # 이 그림이 Storage 의 어느 것인가(꺼냈거나 방금 저장했으면). 없으면 빈 문자열.
+            "stored_id": str(stored_id or ""),
+            # 에셋이 아닌 그림을 캐릭터 자리(가운데 · 살짝 키움)에 놓았는가 - 배치 · 해상도를 바꿀 때 이어 간다.
+            "character_layout": bool(character_layout),
+            # 이 캔버스를 구운 바탕색.
+            "background": background,
             "mask_png": mask_buffer.getvalue(),
-            "width": int(result.canvas_image.width),
-            "height": int(result.canvas_image.height),
+            # 실제 캔버스(세로 모드면 세운 것). box · divider · source 는 모델 공간이다.
+            "width": int(canvas_image.width),
+            "height": int(canvas_image.height),
+            "orientation": "vertical" if vertical else "horizontal",
+            "box": dict(placed),
+            "divider": int(divider),
+            "default_divider": int(default_divider),
+            "custom": custom,
+            "source": source_size,
+            "open_ratio": open_ratio,
+            # 둘째 그림(없으면 None) - 그림 · 지문 · Storage 의 어느 것 · 자리(모델 공간) · 크기(모델 공간).
+            "second": {
+                "png": second_png,
+                "source_id": hashlib.sha1(second_png).hexdigest()[:16],
+                "stored_id": str(second.get("stored_id") or ""),
+                "bg_removed": second_clear,
+                "box": dict(placed2),
+                "source": (int(second_image.width), int(second_image.height)),
+            } if second_png else None,
+            # 첫 그림이 배경을 지운 판인가 - 그림이 바뀔 때까지 다시 지우지 않는다(사용자 지시 2026-10-18 - Anlas).
+            "bg_removed": bool(bg_removed),
+            # 두 칸을 나누는 선(모델 공간 y) · 기본값. 둘째 그림이 없으면 None.
+            "split": split_px,
+            "default_split": default_split,
         }
         with self._retain_lock:
             self._reference_inset_pin = pin
+            # 방향은 핀과 **함께** 바뀐다 - 굽는 동안 상태가 새 방향 · 옛 캔버스로 섞여 나가지 않게(Codex 리뷰 1차).
+            self._reference_inset_orientation = orientation
+            # 켜짐은 이 일이 시작된 뒤로 사용자가 켜고 끄지 않았을 때만 정한다 - 그 사이의 손이 이긴다.
+            started_at = getattr(_INSET_OP, "toggle_epoch", self._reference_inset_toggle_epoch)
+            if enable is not None and started_at == self._reference_inset_toggle_epoch:
+                self._reference_inset_enabled = bool(enable)
+            self._reference_inset_sync_seq += 1
         return self.reference_inset_state()
 
+    @staticmethod
+    def _inset_carry(pin: dict[str, Any], keep_layout: bool = True) -> dict[str, Any]:
+        """배치 · 해상도를 바꿀 때 지금 핀에서 이어 갈 것(업스케일 · 붙여넣은 그림 · Storage 의 어느 것인가 · 둘째 그림).
+        ``keep_layout`` = 둘째 그림의 자리 · 나누는 선도 들고 간다(사용자가 정한 배치일 때만 - 첫 그림의 `box` 와 같은 규칙)."""
+        return {
+            "use_upscaled": bool(pin.get("upscaled")),
+            "source_override": pin.get("source_override"),
+            "stored_id": str(pin.get("stored_id") or ""),
+            "character_layout": bool(pin.get("character_layout")),
+            # 같은 그림을 다시 굽는 길(배치 · 해상도 · 바탕색 · 방향)은 '배경 지운 판' 도 이어 간다.
+            "bg_removed": bool(pin.get("bg_removed")),
+            **HeadlessCharacterAssetService._second_carry(pin, keep_layout),
+        }
+
+    @staticmethod
+    def _second_carry(pin: Optional[dict[str, Any]], keep_layout: bool = True) -> dict[str, Any]:
+        """지금 핀의 둘째 그림을 다시 굽는 길로 넘길 꼴 `{second, split}`."""
+        second = (pin or {}).get("second")
+        if not second:
+            return {"second": None, "split": None}
+        keep = bool(keep_layout and pin.get("custom"))
+        return {
+            "second": {"png": second["png"], "stored_id": second.get("stored_id") or "",
+                       "bg_removed": bool(second.get("bg_removed")),
+                       "box": dict(second["box"]) if keep else None},
+            "split": pin.get("split") if keep else None,
+        }
+
+    # ------------------------------------------------- 켜짐 / 꺼짐
+    def set_reference_inset_enabled(self, enabled: Any) -> dict[str, Any]:
+        """인셋을 켜고 끈다. 꺼도 꽂아 둔 것(그림 · 배치 · 해상도)은 남는다.
+
+        켤 때는 Character Reference 를 끈다 - 둘은 함께 못 쓴다([C1+레퍼런스 인셋] 과 같은 계약). 안 끄면
+        다음 생성이 CR 을 보고 인셋을 도로 끈다. 돌려주는 상태의 `references_disabled` 가 그 사실을 알린다.
+        """
+        coerce = getattr(self.context, "_coerce_bool", None)
+        wanted = bool(coerce(enabled)) if callable(coerce) else bool(enabled)
+        with self._retain_lock:
+            if wanted and not self._reference_inset_pin:
+                raise ValueError("레퍼런스로 쓸 그림이 없습니다 - 그림을 먼저 넣어 주세요.")
+            if self._reference_inset_enabled != wanted:
+                # ⚠️ 차례는 **실제로 바뀌었을 때만** 올린다(아래 `clear_reference_inset_pin` 의 주석).
+                self._reference_inset_enabled = wanted
+                self._reference_inset_toggle_epoch += 1
+                self._reference_inset_sync_seq += 1
+        state = self.reference_inset_state()
+        if wanted:
+            state["references_disabled"] = self._release_character_references_for_inset()
+        return state
+
+    @staticmethod
+    def _started_at_toggle_epoch(toggle_epoch: Any) -> None:
+        """이 일이 **사용자가 누른 순간**에 시작됐다고 적는다(화면이 그때 알던 켜고 끄기 차례).
+
+        서버에 닿은 순간으로 재면 그 앞의 시간을 놓친다: 그림이 올라가는 동안, 창의 요청 줄에서 기다리는 동안 사용자가
+        끄면 서버는 '끈 뒤에 시작된 붙여넣기' 로 보고 인셋을 도로 켠다(Codex 리뷰 3차). 화면이 안 실어 보내면(옛 화면 ·
+        다른 길) 줄을 서기 전에 붙잡은 값을 그대로 쓴다. `_inset_serialized` 로 감싼 일 안에서만 부른다.
+        """
+        try:
+            _INSET_OP.toggle_epoch = int(toggle_epoch)
+        except (TypeError, ValueError):
+            pass
+
+    def _release_character_references_for_inset(self) -> bool:
+        try:
+            return bool(self._disable_all_character_reference_frames())
+        except Exception as exc:      # noqa: BLE001 - 못 꺼도 인셋은 켜졌다. 생성 단계가 한 번 더 본다
+            print(f"[CharacterAsset] character reference disable failed: {exc}")
+            return False
+
+    # ------------------------------------------------- Storage(명시적으로 저장한 그림)
+    def _inset_storage(self):
+        from core.reference_inset_storage import STORAGE_DIR_NAME, ReferenceInsetStorage
+
+        return ReferenceInsetStorage(Path(self.context._save_path(STORAGE_DIR_NAME)))
+
+    def reference_inset_storage_list(self) -> dict[str, Any]:
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            current = str(pin.get("stored_id") or "") if pin else ""
+            second = (pin or {}).get("second")
+            current2 = str(second.get("stored_id") or "") if second else ""
+        # `current2` = 둘째 그림이 Storage 의 어느 것인가(목록에서 고른 그림 쪽을 표시한다).
+        return {"items": self._inset_storage().list(), "current": current, "current2": current2}
+
+    def save_reference_inset_to_storage(self, slot: Any = 1) -> dict[str, Any]:
+        """지금 칸에 있는 그림을 Storage 에 넣는다(사용자가 [저장] 을 눌렀을 때만 - 자동으로 넣지 않는다).
+
+        업스케일해 뒀으면 **올려 둔 판**을 넣는다 - 다음에 꺼낼 때 Anlas 를 다시 쓰지 않는다(사용자 결정).
+        에셋으로 꽂은 그림도 넣을 수 있다. 배치는 넣지 않는다. ``slot`` = 2 면 둘째 그림을 넣는다.
+        """
+        if self._inset_slot(slot) == 2:
+            with self._retain_lock:
+                pin = self._reference_inset_pin
+                second = (pin or {}).get("second")
+                if not second:
+                    raise ValueError("저장할 둘째 그림이 없습니다.")
+                data = bytes(second["png"])
+                removed = bool(second.get("bg_removed"))
+            item = self._inset_storage().save(data)
+            if removed:
+                self._inset_storage().mark_bg_removed(item["id"])     # 다시 꺼내 꽂아도 '지운 판' 이다
+            with self._retain_lock:
+                if self._reference_inset_pin is pin:
+                    second["stored_id"] = item["id"]
+                self._reference_inset_sync_seq += 1
+            return {"item": item, **self.reference_inset_state()}
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                raise ValueError("저장할 그림이 없습니다.")
+            key = (str(pin["character_id"]), str(pin["variation"]), str(pin.get("source_id") or ""))
+            upscaled = self._reference_inset_upscaled_sources.get(key) if pin.get("upscaled") else None
+            override = pin.get("source_override")
+            removed_first = bool(pin.get("bg_removed"))
+        if upscaled:
+            data = bytes(upscaled)
+        elif override:
+            data = bytes(override)
+        else:
+            data = self._normalize_inset_source(self.resolve_image_path(key[0], key[1]).read_bytes())
+        item = self._inset_storage().save(data)
+        if removed_first:
+            self._inset_storage().mark_bg_removed(item["id"])         # 다시 꺼내 꽂아도 '지운 판' 이다
+        with self._retain_lock:
+            if self._reference_inset_pin is pin:
+                pin["stored_id"] = item["id"]
+            self._reference_inset_sync_seq += 1
+        return {"item": item, **self.reference_inset_state()}
+
+    @_inset_serialized
+    def apply_reference_inset_storage(self, item_id: Any, toggle_epoch: Any = None, slot: Any = 1) -> dict[str, Any]:
+        """Storage 의 그림을 칸의 그림으로 쓴다. 인셋을 켜고, 배치는 기본으로 놓는다(배치는 기억하지 않는다).
+        ``toggle_epoch`` = 화면이 누른 순간에 알던 켜고 끄기 차례 - 그 뒤에 사용자가 껐으면 켜지 않는다.
+        ``slot`` = 2 면 **둘째 그림**으로 놓는다(첫 그림이 있어야 한다)."""
+        self._started_at_toggle_epoch(toggle_epoch)
+        storage = self._inset_storage()
+        data = storage.read(item_id)
+        stored = storage.image_id(data)
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            character_id = str(pin["character_id"]) if pin else ""
+            variation = str(pin["variation"]) if pin else ""
+            width, height = (pin["width"], pin["height"]) if pin else (0, 0)
+            carry = self._inset_carry(pin, keep_layout=False) if pin else {}
+        if self._inset_slot(slot) == 2:
+            if not pin:
+                raise ValueError("첫 그림을 먼저 넣어 주세요.")
+            # 붙여넣기와 같은 한계(크기 · 픽셀 · 긴 변)로 맞춘다 - Storage 의 그림은 업스케일본처럼 클 수 있다(Codex 리뷰).
+            # Storage 의 어느 것인가는 원본의 지문으로 남긴다.
+            carry["second"] = {"png": self._normalize_inset_source(data), "stored_id": stored, "box": None,
+                               "bg_removed": storage.is_bg_removed(stored)}
+            state = self.set_reference_inset_pin(character_id, variation, width, height, enable=True, **carry)
+        else:
+            state = self.set_reference_inset_pin(
+                character_id, variation, width, height, source_override=data, stored_id=stored, enable=True,
+                bg_removed=storage.is_bg_removed(stored), **self._second_carry(pin, keep_layout=False),
+            )
+        if state["active"]:
+            state["references_disabled"] = self._release_character_references_for_inset()
+        return state
+
+    def delete_reference_inset_storage(self, item_id: Any) -> dict[str, Any]:
+        """Storage 에서 그림 한 장을 지운다. 지금 칸에 놓여 있는 그림은 그대로다(보관본만 없어진다)."""
+        removed = self._inset_storage().delete(item_id)
+        with self._retain_lock:
+            self._reference_inset_sync_seq += 1      # 지금 칸의 그림이 '저장됨' 에서 풀렸을 수 있다
+        return {"removed": removed, **self.reference_inset_storage_list()}
+
+    def asset_folder(self, target: Any) -> Path:
+        """탐색기로 열 폴더 - "storage"(레퍼런스 인셋 Storage) | "assets"(캐릭터 에셋). 없으면 만든다.
+        화면이 경로를 주지 않는다 - 둘 중 하나를 이름으로 고를 뿐이다(사용자 지시 2026-10-12: [폴더 열기])."""
+        if str(target or "").strip().lower() == "storage":
+            folder = self._inset_storage().root
+        else:
+            folder = self.write_root()
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def reference_inset_storage_image(self, item_id: Any, thumb: bool = False) -> tuple[bytes, str]:
+        storage = self._inset_storage()
+        return (storage.thumb(item_id), "image/jpeg") if thumb else (storage.read(item_id), "image/png")
+
+    @_inset_serialized
     def set_reference_inset_canvas(self, width: Any, height: Any) -> dict[str, Any]:
         """핀은 그대로 두고 **캔버스 크기만** 바꾼다.
 
@@ -345,34 +802,724 @@ class HeadlessCharacterAssetService:
         """
         with self._retain_lock:
             pin = self._reference_inset_pin
-            character_id = str(pin["character_id"]) if pin else ""
-            variation = str(pin["variation"]) if pin else ""
-        if not character_id:
-            raise ValueError("고정된 레퍼런스 인셋이 없습니다.")
-        return self.set_reference_inset_pin(character_id, variation, width, height)
+            if not pin:
+                raise ValueError("고정된 레퍼런스 인셋이 없습니다.")
+            character_id, variation = str(pin["character_id"]), str(pin["variation"])
+            # 사용자가 정한 배치(경계선 · 그림 자리 · 크기)는 들고 간다 - 새 캔버스의 한계에 다시 맞춘다.
+            # 손대지 않은 기본 배치면 새 캔버스의 기본 배치로 간다(그쪽도 그릴 곳 51 ~ 60% 안이다).
+            box = {**pin["box"], "divider": pin["divider"]} if pin.get("custom") else None
+            carry = self._inset_carry(pin)
+        return self.set_reference_inset_pin(character_id, variation, width, height, box=box, **carry)
 
-    def clear_reference_inset_pin(self) -> bool:
+    @_inset_serialized
+    def set_reference_inset_background(self, color: Any) -> dict[str, Any]:
+        """칸의 바탕색을 바꾼다(흰색 <-> 검정). 꽂아 둔 것이 있으면 그 바탕으로 다시 굽는다 - 그림 · 배치는 그대로."""
+        from utils.reference_inpaint_preprocess import REFERENCE_INSET_PANEL_COLORS
+
+        name = str(color or "").strip().lower()
+        if name not in REFERENCE_INSET_PANEL_COLORS:
+            raise ValueError("바탕색은 white · gray · black 입니다.")
         with self._retain_lock:
-            had = self._reference_inset_pin is not None
-            self._reference_inset_pin = None
-        return had
+            pin = self._reference_inset_pin
+            self._reference_inset_background = name
+            if pin:
+                character_id, variation = str(pin["character_id"]), str(pin["variation"])
+                width, height = pin["width"], pin["height"]
+                box = {**pin["box"], "divider": pin["divider"]} if pin.get("custom") else None
+                carry = self._inset_carry(pin)
+        if not pin:
+            return self.reference_inset_state()
+        return self.set_reference_inset_pin(character_id, variation, width, height, box=box, **carry)
 
-    def reference_inset_state(self) -> dict[str, Any]:
-        from utils.reference_inpaint_preprocess import REFERENCE_INSET_CANVAS_SIZES
+    @_inset_serialized
+    def set_reference_inset_orientation(self, orientation: Any) -> dict[str, Any]:
+        """칸의 방향을 바꾼다(`horizontal` = 칸이 왼쪽 | `vertical` = 칸이 위). 꽂아 둔 것이 있으면 캔버스를 돌려
+        (1216x832 -> 832x1216) 다시 굽는다 - 그림은 그대로, 배치는 기본으로 돌아간다(그림의 비율이 모델 공간에서 뒤집힌다)."""
+        from utils.reference_inpaint_preprocess import REFERENCE_INSET_ORIENTATIONS
+
+        name = str(orientation or "").strip().lower()
+        if name not in REFERENCE_INSET_ORIENTATIONS:
+            raise ValueError("방향은 horizontal 또는 vertical 입니다.")
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            baked = pin.get("orientation", "horizontal") if pin else name
+            if pin and baked != name:
+                character_id, variation = str(pin["character_id"]), str(pin["variation"])
+                # 돌린 캔버스. 옛 방향의 캔버스 그대로 넘기면 목록에 없어 기본으로 떨어진다.
+                width, height = pin["height"], pin["width"]
+                carry = self._inset_carry(pin, keep_layout=False)
+            else:
+                # 다시 구울 것이 없다(꽂아 둔 것이 없거나 이미 그 방향) - 설정만 바꾼다.
+                if self._reference_inset_orientation != name:
+                    self._reference_inset_orientation = name
+                    self._reference_inset_sync_seq += 1
+                pin = None
+        if not pin:
+            return self.reference_inset_state()
+        # 방향은 다 구운 핀과 함께 싣는다. 굽다 실패하면 옛 방향 · 옛 핀 그대로다.
+        return self.set_reference_inset_pin(character_id, variation, width, height, orientation=name, **carry)
+
+    def begin_reference_inset_bg_removal(self, slot: Any = 1) -> tuple[tuple, bytes]:
+        """배경 제거를 시작한다 - 그림 열쇠를 **잡는다**. 이미 지운 판이거나 같은 그림이 지우는 중이면 `InsetConflict`.
+
+        확인과 잡기를 한 잠금 안에서 한다(Codex 리뷰: 두 창이 동시에 눌러 둘 다 확인을 지나 Anlas 가 두 번 나갔다).
+        보낼 그림도 **그 열쇠의 그림**으로 함께 돌려준다 `(열쇠, PNG)` - 따로 읽으면 그 사이에 바뀐 그림을 보낸다(Codex 리뷰).
+        끝나면 반드시 `end_reference_inset_bg_removal` 로 놓는다.
+        """
+        # ⚠️ `_retain_lock` 은 다시 잡을 수 없다(threading.Lock) - 아래 두 판정을 이 잠금 안에서 직접 한다.
+        two = self._inset_slot(slot) == 2
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            second = (pin or {}).get("second")
+            if not pin or (two and not second):
+                raise ValueError("배경을 지울 그림이 없습니다.")
+            asset_path = None
+            if two:
+                identity = ("second", str(second["source_id"]))
+                removed = bool(second.get("bg_removed"))
+                data = bytes(second["png"])
+            else:
+                identity = ("first", str(pin["character_id"]), str(pin["variation"]), str(pin.get("source_id") or ""),
+                            str(pin.get("asset_digest") or ""))
+                removed = bool(pin.get("bg_removed"))
+                override = pin.get("source_override")
+                data = bytes(override) if override else b""
+                if not override:
+                    asset_path = (str(pin["character_id"]), str(pin["variation"]))
+            if removed:
+                raise InsetConflict("이미 배경을 지운 그림입니다.")
+            if identity in self._reference_inset_bg_inflight:
+                raise InsetConflict("이 그림의 배경을 지우는 중입니다.")
+            self._reference_inset_bg_inflight.add(identity)
+        if asset_path is not None:
+            # 에셋의 그림 - 잠금 밖에서 읽고, 열쇠에 든 내용 지문과 맞는지 본다(파일이 바뀌었으면 보내지 않는다).
+            import hashlib
+
+            try:
+                data = self.resolve_image_path(*asset_path).read_bytes()
+                if hashlib.sha1(data).hexdigest()[:16] != identity[4]:
+                    # 꽂은 뒤에 에셋의 그림 파일이 바뀌었다 - 칸에 보이는 그림이 아니다. 보내지 않는다.
+                    raise ValueError("에셋의 그림이 바뀌었습니다 - 인셋을 다시 꽂아 주세요.")
+            except Exception:
+                self.end_reference_inset_bg_removal(identity)
+                raise
+        return identity, data
+
+    def end_reference_inset_bg_removal(self, identity: tuple) -> None:
+        with self._retain_lock:
+            self._reference_inset_bg_inflight.discard(identity)
+
+    @_inset_serialized
+    def apply_removed_background(self, png: bytes, slot: Any, expected: Any, size: Any) -> dict[str, Any]:
+        """지운 그림을 칸에 넣고 **그 그림을** Storage 에 저장한다 - 한 줄(인셋 작업 잠금) 안에서(Codex 리뷰: 둘 사이에 다른
+        창이 그림을 바꾸면 그 그림이 저장됐다). 저장이 실패해도 지운 그림은 칸에 남는다 - `store_error` 로 알린다."""
+        state = self.replace_reference_inset_picture(png, slot, expected, size)
+        try:
+            saved = self.save_reference_inset_to_storage(slot)
+        except Exception as exc:      # noqa: BLE001 - 저장 실패가 지운 결과를 버리게 하면 안 된다
+            print(f"[CharacterAsset] removed-background storage save failed: {ascii(exc)}")
+            return {**state, "stored": None, "store_error": str(exc) or type(exc).__name__}
+        item = saved.get("item") or {}
+        return {**{key: value for key, value in saved.items() if key != "item"}, "stored": item.get("id")}
+
+    def reference_inset_bg_removed(self, slot: Any = 1) -> bool:
+        """칸의 그림(``slot``)이 이미 배경을 지운 판인가 - 그러면 다시 보내지 않는다(Anlas)."""
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                return False
+            if self._inset_slot(slot) == 2:
+                return bool((pin.get("second") or {}).get("bg_removed"))
+            return bool(pin.get("bg_removed"))
+
+    def reference_inset_picture_identity(self, slot: Any = 1) -> tuple:
+        """칸의 그림(``slot``)이 무엇인가 - 오래 걸리는 일(배경 제거)이 돌아왔을 때 **아직 같은 그림인지** 보는 열쇠."""
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                return ()
+            if self._inset_slot(slot) == 2:
+                second = pin.get("second")
+                return ("second", str(second["source_id"])) if second else ()
+            return ("first", str(pin["character_id"]), str(pin["variation"]), str(pin.get("source_id") or ""),
+                    str(pin.get("asset_digest") or ""))
+
+    @_inset_serialized
+    def replace_reference_inset_picture(
+        self, png: bytes, slot: Any = 1, expected: Any = None, size: Any = None
+    ) -> dict[str, Any]:
+        """칸의 그림(``slot``)을 **같은 그림의 다른 판**으로 갈아 끼운다 - 배경 제거의 결과(사용자 지시 2026-10-18).
+
+        붙여넣기와 달리 **배치는 그대로** 둔다(같은 그림이라 자리 · 크기가 그대로 뜻을 가진다). 첫 그림이 에셋의 캐릭터였으면
+        캐릭터 자리 기본값도 이어 간다. 업스케일해 둔 판은 옛 그림의 것이라 버린다. Storage 와의 연결도 끊긴다(새 그림이다).
+        ``expected`` = 일을 시작할 때의 그림 열쇠(`reference_inset_picture_identity`) - 그 사이에 그림이 바뀌었으면 거절한다
+        (늦게 온 결과가 새 그림을 덮지 않게 - Codex 리뷰). ``size`` = 원래 그림의 크기 - 보낼 때 64 의 배수로 줄이며 비율이
+        조금 바뀌므로 그 크기로 되돌려 넣는다(안 그러면 그림의 너비가 달라져 배치가 흔들린다 - Codex 리뷰).
+        """
+        if expected is not None and tuple(expected) != self.reference_inset_picture_identity(slot):
+            raise ValueError("배경을 지우는 동안 칸의 그림이 바뀌었습니다 - 다시 눌러 주세요.")
+        if size:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(bytes(png))) as opened:
+                opened.load()
+                target = (int(size[0]), int(size[1]))
+                if opened.size != target and target[0] > 0 and target[1] > 0:
+                    buffer = io.BytesIO()
+                    opened.convert("RGBA").resize(target, Image.Resampling.LANCZOS).save(buffer, format="PNG")
+                    png = buffer.getvalue()
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                raise ValueError("고정된 레퍼런스 인셋이 없습니다.")
+            character_id, variation = str(pin["character_id"]), str(pin["variation"])
+            width, height = pin["width"], pin["height"]
+            box = {**pin["box"], "divider": pin["divider"]} if pin.get("custom") else None
+            carry = self._inset_carry(pin)
+            was_character = bool(pin.get("character_layout")) or bool(character_id and not pin.get("source_override"))
+        data = self._normalize_inset_source(png)
+        if self._inset_slot(slot) == 2:
+            if not carry.get("second"):
+                raise ValueError("둘째 그림이 없습니다.")
+            carry["second"] = {**carry["second"], "png": data, "stored_id": "", "bg_removed": True}
+        else:
+            carry.update(source_override=data, stored_id="", use_upscaled=False, character_layout=was_character,
+                         bg_removed=True)
+        return self.set_reference_inset_pin(character_id, variation, width, height, box=box, **carry)
+
+    # 가상 캐릭터는 NAI 의 캐릭터 상한(6)까지.
+    REFERENCE_INSET_MAX_CHARACTERS = 6
+
+    def set_reference_inset_character(self, key: Any, value: Any = None) -> dict[str, Any]:
+        """인셋의 가상 캐릭터를 고친다 - 캐릭터 퀵 패널이 (가상) 인셋일 때 보내는 키 그대로 받는다.
+
+        `char_prompt_N` · `char_uc_N` · `add_character`(값 = 새 칸의 프롬프트, 없으면 빈 칸) · `remove_character_N` ·
+        `virtual_c1`(값 = 프롬프트 또는 `{prompt, uc}` - C1 을 덮는다, 없으면 만든다) · `position_mode`(auto 만).
+        """
+        name = str(key or "").strip()
+
+        def index_of(prefix: str) -> int:
+            try:
+                return int(name[len(prefix):])
+            except ValueError as exc:
+                raise ValueError(f"잘못된 칸 번호: {name}") from exc
+
+        with self._retain_lock:
+            chars = self._reference_inset_characters
+            if name.startswith("char_prompt_") or name.startswith("char_uc_"):
+                field = "prompt" if name.startswith("char_prompt_") else "uc"
+                index = index_of("char_prompt_" if field == "prompt" else "char_uc_")
+                if not 0 <= index < len(chars):
+                    raise ValueError("그 가상 캐릭터가 없습니다.")
+                chars[index][field] = str(value or "")
+            elif name == "add_character":
+                if len(chars) >= self.REFERENCE_INSET_MAX_CHARACTERS:
+                    raise ValueError(f"가상 캐릭터는 최대 {self.REFERENCE_INSET_MAX_CHARACTERS}명입니다.")
+                chars.append({"prompt": value if isinstance(value, str) else "", "uc": ""})
+            elif name.startswith("remove_character_"):
+                index = index_of("remove_character_")
+                if not 0 <= index < len(chars):
+                    raise ValueError("그 가상 캐릭터가 없습니다.")
+                chars.pop(index)
+            elif name == "virtual_c1":
+                entry = value if isinstance(value, dict) else {"prompt": value}
+                prompt, uc = str(entry.get("prompt") or ""), str(entry.get("uc") or "")
+                if chars:
+                    chars[0] = {"prompt": prompt, "uc": uc}
+                else:
+                    chars.append({"prompt": prompt, "uc": uc})
+            elif name == "position_mode":
+                if str(value or "").strip().lower() != "auto":
+                    raise ValueError("인셋의 가상 캐릭터는 POS AI's Choice 만 씁니다.")
+            else:
+                raise ValueError(f"가상 캐릭터에 없는 기능입니다: {name}")
+            self._reference_inset_sync_seq += 1
+        return self.reference_inset_state()
+
+    def extract_reference_inset_features(self, slot: Any = 1) -> dict[str, Any]:
+        """칸의 그림(``slot``)을 WD 태거에 보내 캐릭터 특징만 고른다(사용자 결정 2026-10-18 - [특징 추출] 단추).
+
+        ⚠️ 그림이 외부(huggingface Space)로 나간다 - 화면이 출처를 함께 띄운다(`tagger_routes` 와 같은 고지).
+        고른 결과를 돌려줄 뿐 가상 캐릭터에 넣지는 않는다 - 넣는 것은 사람이 확인하고 누른다(`virtual_c1` · `add_character`).
+        """
+        from core.inset_feature_extract import split_character_features
+        from core.wd_tagger_service import tag_image
+
+        data, _media = self.reference_inset_source_image(slot)
+        if not data:
+            raise ValueError("특징을 뽑을 그림이 없습니다.")
+        with self._retain_lock:
+            if self._reference_inset_extracting:
+                raise ValueError("특징 추출이 이미 진행 중입니다.")
+            self._reference_inset_extracting = True
+        try:
+            result = tag_image(bytes(data))
+        finally:
+            with self._retain_lock:
+                self._reference_inset_extracting = False
+        split = split_character_features(
+            [row["tag"] for row in result.character],
+            [row["tag"] for row in result.general],
+            getattr(self.context, "filter_data_manager", None),
+            getattr(self.context, "repo_root", None),
+        )
+        return {"ok": True, **split, "elapsed_ms": result.elapsed_ms}
+
+    # 업스케일해 둔 원본을 몇 장까지 쥘까. 한 장이 수 MB 라 많이 쥐지 않는다(오래된 것부터 버린다).
+    REFERENCE_INSET_UPSCALED_SOURCE_LIMIT = 2
+    # 붙여넣는 그림의 한계: 풀기 전에 크기로 거르고, 큰 것은 줄여 쥔다(캔버스는 1MP 다 - 더 큰 것은 쓸 데가 없다).
+    REFERENCE_INSET_SOURCE_MAX_BYTES = 32 * 1024 * 1024
+    REFERENCE_INSET_SOURCE_MAX_PIXELS = 40_000_000
+    REFERENCE_INSET_SOURCE_STORE_SIDE = 4096
+
+    def upscale_reference_inset(self, upscaler: Any) -> dict[str, Any]:
+        """레퍼런스 **원본**을 업스케일러에 한 번 보내 쥐어 두고, 그 뒤로는 거기서 줄여 칸에 놓는다.
+
+        `upscaler(image_bytes) -> PIL.Image` 는 부르는 쪽이 준다(라우트가 NAI 업스케일을 건다 · 시험은 가짜).
+
+        ⚠️ 구운 **캔버스**를 올렸다가 되줄이는 것은 소용없다 - 실측(2026-10-09): NAI 업스케일은 정확히 2배를
+           돌려주고, 그것을 원래 크기로 줄이면 업스케일 전과 같은 그림이다(평균 차 0.11/255). 흐림은 원본보다
+           **키워 놓을 때** 생기므로, 원본을 올려 두어 놓을 때 늘 줄이게 만든다.
+        그래서 배치 · 해상도를 바꿔도 다시 부르지 않는다(같은 그림이면 핀을 다시 꽂아도 쥔 것을 쓴다).
+        붙여넣은 그림으로 칸을 덮었으면 그 그림을 올린다.
+        """
+        from PIL import Image
 
         with self._retain_lock:
             pin = self._reference_inset_pin
             if not pin:
-                return {"active": False}
+                raise ValueError("고정된 레퍼런스 인셋이 없습니다.")
+            already = bool(pin.get("upscaled"))
+            key = (str(pin["character_id"]), str(pin["variation"]), str(pin.get("source_id") or ""))
+            override = pin.get("source_override")
+            cached = key in self._reference_inset_upscaled_sources
+            # 같은 그림이 이미 NAI 에 가 있으면(다른 창 · 연타) 또 보내지 않는다 - 두 번 보내면 Anlas 가 두 번 나간다.
+            flying = not already and not cached and key in self._reference_inset_upscaling
+            if not already and not cached and not flying:
+                self._reference_inset_upscaling.add(key)
+        if already:
+            # 이미 그 원본으로 굽고 있다 - 다시 부르지 않는다.
+            # ⚠️ 잠금을 쥔 채 `reference_inset_state()` 를 부르면 안 된다 - 같은 잠금을 다시 잡아 멈춘다(재진입 불가).
+            return self.reference_inset_state()
+        if flying:
+            raise ValueError("이 그림은 지금 업스케일하는 중입니다 - 끝난 뒤에 다시 눌러 주세요.")
+        if not cached:
+            try:
+                source_bytes = bytes(override) if override else self.resolve_image_path(key[0], key[1]).read_bytes()
+                with Image.open(io.BytesIO(source_bytes)) as opened:
+                    source_w, source_h = opened.size
+                upscaled = upscaler(source_bytes)                # 네트워크를 탄다 - 잠금 밖에서
+                up_w, up_h = upscaled.size
+                # 받은 것이 정말 이 그림을 키운 것인가. 비율이 다르면 그림이 찌그러져 놓인다 - 쓰지 않는다.
+                if up_w <= source_w or up_h <= source_h or abs(up_w / up_h - source_w / source_h) > 0.01:
+                    raise RuntimeError(f"업스케일 결과의 크기가 이상합니다: {source_w}x{source_h} -> {up_w}x{up_h}")
+                buffer = io.BytesIO()
+                # ⚠️ `convert("RGB")` 로 떼면 안 된다. NAI 업스케일은 투명한 자리의 색을 노이즈로 채워 돌려준다 -
+                #    알파를 그냥 버리면 그 노이즈가 인셋 칸의 배경이 된다(사용자 제보 2026-10-11).
+                #    알파를 **쥔 채** 둔다: 바탕색(흰색 · 검정)은 구울 때 얹는다(`flatten_on`).
+                keeps_alpha = upscaled.mode in ("RGBA", "LA") or "transparency" in upscaled.info
+                (upscaled.convert("RGBA") if keeps_alpha else upscaled.convert("RGB")).save(buffer, format="PNG")
+                with self._retain_lock:
+                    sources = self._reference_inset_upscaled_sources
+                    sources[key] = buffer.getvalue()
+                    while len(sources) > self.REFERENCE_INSET_UPSCALED_SOURCE_LIMIT:
+                        sources.pop(next(iter(sources)))
+            finally:
+                with self._retain_lock:
+                    self._reference_inset_upscaling.discard(key)      # 실패해도 다음에 다시 누를 수 있게
+        # '아직 같은 그림인가' 를 보는 것부터 갈아 끼우기까지 한 줄로 - 그 사이에 그림이 바뀌면 옛 그림으로 되돌린다.
+        with self._reference_inset_op_lock:
+            with self._retain_lock:
+                current = self._reference_inset_pin
+                same = bool(current) and (
+                    str(current["character_id"]), str(current["variation"]), str(current.get("source_id") or "")
+                ) == key
+                if same:
+                    width, height = current["width"], current["height"]
+                    # 기다리는 동안 배치를 바꿨으면 **지금의** 배치로 굽는다.
+                    box = {**current["box"], "divider": current["divider"]} if current.get("custom") else None
+                    second = self._second_carry(current)
+            if not same:
+                # 올려 둔 원본은 쥐고 있다 - 그 그림을 다시 꽂고 누르면 새로 부르지 않고 바로 된다.
+                raise ValueError("업스케일하는 동안 인셋이 바뀌었습니다 - 그 그림을 다시 꽂고 눌러 주세요.")
+            return self.set_reference_inset_pin(
+                key[0], key[1], width, height, box=box, use_upscaled=True, source_override=override,
+                bg_removed=bool(current.get("bg_removed")), **second,
+            )
+
+    def reference_inset_canvas_png(self) -> bytes:
+        """지금 나가는 캔버스. 핀이 없으면 빈 bytes."""
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            return bytes(pin["canvas_png"]) if pin else b""
+
+    @staticmethod
+    def _inset_slot(slot: Any) -> int:
+        try:
+            return 2 if int(slot) == 2 else 1
+        except (TypeError, ValueError):
+            return 1
+
+    @_inset_serialized
+    def set_reference_inset_box(self, box: Any, second_box: Any = None, split: Any = None) -> dict[str, Any]:
+        """핀과 캔버스는 그대로 두고 인셋의 **배치만** 바꾼다(`{x, y, height, divider}`). ``None`` 이면 기본
+        배치로 돌아간다. 그림과 마스크가 통째로 달라지므로 같은 원본으로 다시 만든다. 한계를 넘는 값은
+        거절하지 않고 한계에 맞춘다(경계선은 그릴 곳이 남는 데까지만 간다).
+        """
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                raise ValueError("고정된 레퍼런스 인셋이 없습니다.")
+            character_id, variation = str(pin["character_id"]), str(pin["variation"])
+            width, height = pin["width"], pin["height"]
+            # [기본값](box=None) 이면 둘째 그림의 자리 · 나누는 선도 기본으로.
+            carry = self._inset_carry(pin, keep_layout=False)
+        if box is not None and not isinstance(box, dict):
+            raise ValueError("인셋 배치는 x · y · height · divider 로 보냅니다.")
+        if box is not None and carry.get("second"):
+            # 둘째 그림의 자리 · 나누는 선: 안 보내면 지금 것 그대로(같은 경계선 위의 값이다).
+            if isinstance(second_box, dict):
+                carry["second"]["box"] = second_box
+            else:
+                carry["second"]["box"] = dict(pin["second"]["box"])
+            carry["split"] = split if split is not None else pin.get("split")
+        return self.set_reference_inset_pin(character_id, variation, width, height, box=box, **carry)
+
+    @_inset_serialized
+    def set_reference_inset_source(
+        self, image_bytes: Optional[bytes], toggle_epoch: Any = None, slot: Any = 1
+    ) -> dict[str, Any]:
+        """인셋 칸의 그림을 **붙여넣은 그림으로 덮어쓴다**(사용자 지정 2026-10-09 - 캡쳐 · 복사해 붙여넣기).
+
+        ``None`` 이면 에셋의 그림으로 돌아간다. 그림의 비율이 달라지므로 배치는 기본으로 돌아가고, 업스케일도
+        새 그림에는 아직 안 한 상태다. 핀(캐릭터 · 프롬프트)과 캔버스는 그대로다. 꽂아 둔 것이 없으면 그림만으로
+        인셋을 새로 만든다. 붙여넣은 그림은 Storage 에 [저장] 하기 전에는 앱을 끄면 사라진다.
+        ``toggle_epoch`` = 화면이 누른 순간에 알던 켜고 끄기 차례 - 그 뒤에 사용자가 껐으면 그림만 바꾸고 켜지 않는다.
+        """
+        self._started_at_toggle_epoch(toggle_epoch)
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            character_id = str(pin["character_id"]) if pin else ""
+            variation = str(pin["variation"]) if pin else ""
+            width, height = (pin["width"], pin["height"]) if pin else (0, 0)
+            carry = self._inset_carry(pin, keep_layout=False) if pin else {}
+        normalized = self._normalize_inset_source(image_bytes) if image_bytes is not None else None
+        if normalized is not None:
+            self._remember_recognized_prompt(image_bytes, normalized)
+        if self._inset_slot(slot) == 2:
+            # 둘째 그림: 넣기(그림) · 빼기(None). 첫 그림 · 업스케일은 그대로, 배치는 기본으로.
+            if not pin:
+                raise ValueError("첫 그림을 먼저 넣어 주세요.")
+            carry["second"] = (
+                None if image_bytes is None
+                else {"png": normalized, "stored_id": "", "box": None}
+            )
+            carry["split"] = None
+            state = self.set_reference_inset_pin(
+                character_id, variation, width, height, enable=None if image_bytes is None else True, **carry
+            )
+            if image_bytes is not None and state["active"]:
+                state["references_disabled"] = self._release_character_references_for_inset()
+            return state
+        second = self._second_carry(pin, keep_layout=False)
+        if image_bytes is None:
+            if not character_id:
+                raise ValueError("돌아갈 에셋의 그림이 없습니다.")
+            return self.set_reference_inset_pin(character_id, variation, width, height, **second)
+        # 꽂아 둔 것이 없어도 된다 - 붙여넣은 그림만으로 인셋을 만든다(Fn 에서 바로 여는 길). 그림을 넣으면 켠다.
+        state = self.set_reference_inset_pin(
+            character_id, variation, width, height,
+            source_override=normalized, enable=True, **second,
+        )
+        if state["active"]:
+            state["references_disabled"] = self._release_character_references_for_inset()
+        return state
+
+    REFERENCE_INSET_RECOGNIZED_LIMIT = 16
+
+    def _remember_recognized_prompt(self, raw: bytes, normalized: bytes) -> None:
+        """붙여넣은 원본에서 NAI 캐릭터 프롬프트(C1)를 읽어 그 그림(정규화한 바이트의 지문)에 붙여 둔다.
+        글 청크와 알파의 숨은 사본을 둘 다 본다(클립보드를 거치면 글 청크가 없다). 못 읽으면 아무것도 안 한다."""
+        try:
+            import hashlib
+
+            from core.inset_feature_extract import split_character_prompt
+            from utils.image_info import character_prompts_from_embedded, extract_embedded_metadata
+
+            slots = character_prompts_from_embedded(extract_embedded_metadata(bytes(raw)))
+            # C1 만 - 비어 있으면 인식하지 않는다(C2 를 C1 으로 보이면 다른 캐릭터를 넣는다 · Codex 리뷰).
+            first = slots[0] if slots and str(slots[0].get("prompt") or "").strip() else None
+            if not first:
+                return
+            prompt = str(first["prompt"])
+            entry = {"prompt": prompt, "uc": str(first.get("uc") or ""),
+                     **split_character_prompt(prompt, getattr(self.context, "repo_root", None))}
+            key = hashlib.sha1(bytes(normalized)).hexdigest()[:16]
+            with self._retain_lock:
+                self._reference_inset_recognized.pop(key, None)
+                self._reference_inset_recognized[key] = entry
+                while len(self._reference_inset_recognized) > self.REFERENCE_INSET_RECOGNIZED_LIMIT:
+                    self._reference_inset_recognized.pop(next(iter(self._reference_inset_recognized)))
+        except Exception as exc:      # noqa: BLE001 - 인식 실패가 붙여넣기를 막으면 안 된다
+            print(f"[CharacterAsset] prompt recognition failed: {ascii(exc)}")
+
+    def _normalize_inset_source(self, image_bytes: Any) -> bytes:
+        """붙여넣은 그림을 쥘 수 있는 꼴(PNG · 긴 변 4096 이하)로 만든다. **투명한 곳은 투명한 채로** 둔다 -
+        바탕색(흰색 · 검정)은 구울 때 얹는다. 여기서 흰 바탕에 얹어 버리면 바탕색을 바꿔도 따라오지 않는다."""
+        from PIL import Image
+
+        raw = bytes(image_bytes or b"")
+        if not raw:
+            raise ValueError("붙여넣을 그림이 비어 있습니다.")
+        if len(raw) > self.REFERENCE_INSET_SOURCE_MAX_BYTES:
+            raise ValueError("그림이 너무 큽니다(32MB 까지).")
+        try:
+            with Image.open(io.BytesIO(raw)) as opened:
+                width, height = opened.size
+                # 풀기 **전에** 치수로 거른다 - 작은 파일이 수억 픽셀로 풀릴 수 있다.
+                if width < 16 or height < 16:
+                    raise ValueError("그림이 너무 작습니다.")
+                if width * height > self.REFERENCE_INSET_SOURCE_MAX_PIXELS:
+                    raise ValueError("그림이 너무 큽니다(4천만 픽셀까지).")
+                opened.load()
+                if opened.mode in ("RGBA", "LA") or "transparency" in opened.info:
+                    image = opened.convert("RGBA")
+                else:
+                    image = opened.convert("RGB")
+        except ValueError:
+            raise
+        except Exception as exc:      # noqa: BLE001 - 그림이 아닌 것을 붙였다
+            raise ValueError(f"그림을 읽지 못했습니다: {exc}") from exc
+        longest = max(image.size)
+        if longest > self.REFERENCE_INSET_SOURCE_STORE_SIDE:
+            scale = self.REFERENCE_INSET_SOURCE_STORE_SIDE / longest
+            image = image.resize(
+                (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS
+            )
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def reference_inset_source_image(self, slot: Any = 1) -> tuple[bytes, str]:
+        """칸에 놓인 그림 `(bytes, media_type)` - 붙여넣은 그림이면 그것, 아니면 에셋의 그림. 핀이 없으면 빈 bytes.
+        ``slot`` = 2 면 둘째 그림(없으면 빈 bytes)."""
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin:
+                return b"", "image/png"
+            if self._inset_slot(slot) == 2:
+                second = pin.get("second")
+                return (bytes(second["png"]) if second else b""), "image/png"
+            override = pin.get("source_override")
+            character_id, variation = str(pin["character_id"]), str(pin["variation"])
+        if override:
+            return bytes(override), "image/png"
+        path = self.resolve_image_path(character_id, variation)
+        media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp"}.get(
+            path.suffix.lower(), "image/png"
+        )
+        return path.read_bytes(), media
+
+    def set_reference_inset_crop_result(self, enabled: Any) -> dict[str, Any]:
+        """생성 결과에서 인셋 칸을 잘라 내고 **그린 부분만** 남길 것인가. 핀이 없어도 정해 둘 수 있다."""
+        coerce = getattr(self.context, "_coerce_bool", None)
+        with self._retain_lock:
+            self._reference_inset_crop_result = bool(coerce(enabled)) if callable(coerce) else bool(enabled)
+            self._reference_inset_sync_seq += 1
+        return self.reference_inset_state()
+
+    def set_reference_inset_auto_upscale(self, enabled: Any) -> dict[str, Any]:
+        """생성 후 자동 업스케일(칸을 빼고 남긴 결과 -> NovelAI 업스케일 -> 1MP). 핀이 없어도 정해 둘 수 있다."""
+        coerce = getattr(self.context, "_coerce_bool", None)
+        with self._retain_lock:
+            self._reference_inset_auto_upscale = bool(coerce(enabled)) if callable(coerce) else bool(enabled)
+            self._reference_inset_sync_seq += 1
+        return self.reference_inset_state()
+
+    @_inset_serialized
+    def reset_reference_inset(self) -> dict[str, Any]:
+        """[초기화](사용자 지시 2026-10-18): 꽂아 둔 것(그림 두 장 · 배치)과 가상 캐릭터를 비우고 인셋을 끈다 - 창은 처음 화면.
+
+        세션 설정(방향 · 바탕색 · 결과 자르기 · 자동 업스케일)은 그대로 둔다. Storage 는 건드리지 않는다.
+        `_inset_serialized` 라 가 있는 굽기 · 배경 제거의 넣기와 섞이지 않는다(뒤에 온 것이 빈 핀을 보고 거절한다).
+        """
+        with self._retain_lock:
+            if self._reference_inset_enabled:
+                self._reference_inset_enabled = False
+                self._reference_inset_toggle_epoch += 1      # 그 사이에 시작된 붙여넣기가 도로 켜지 않게
+            self._reference_inset_pin = None
+            self._reference_inset_characters = []
+            self._reference_inset_sync_seq += 1
+        return self.reference_inset_state()
+
+    def clear_reference_inset_pin(self) -> bool:
+        """인셋을 **끈다**(배지의 x · Character Reference 를 켰을 때 · 생성에 CR 이 실렸을 때). 켜져 있었으면 True.
+
+        ⚠️ 이름은 옛것이지만 이제 꽂아 둔 것을 지우지 않는다 - 그림 · 배치 · 해상도는 남고 다시 켜면 이어진다
+           (사용자 결정 2026-10-10). 예전에는 여기서 전부 사라져, 한 번 끄면 처음부터 다시 꽂아야 했다.
+        """
+        with self._retain_lock:
+            had = bool(self._reference_inset_enabled and self._reference_inset_pin)
+            if self._reference_inset_enabled:
+                # ⚠️ 켜고 끄기 차례는 **켜져 있던 것을 끌 때만** 올린다. 이 함수는 Character Reference 가 실린 생성마다
+                #    불린다 - 이미 꺼져 있는데도 올리면, 화면이 아는 차례가 낡아 다음 붙여넣기가 '그 사이에 사용자가
+                #    껐다' 로 읽혀 인셋을 못 켠다(Codex 리뷰 4차).
+                self._reference_inset_enabled = False
+                self._reference_inset_toggle_epoch += 1
+                self._reference_inset_sync_seq += 1
+        return had
+
+    def reference_inset_active_canvas(self) -> Optional[tuple[int, int]]:
+        """인셋이 켜져 있으면 그 캔버스 `(w, h)` - 일반 NAI 생성이 이 크기로 나간다. 꺼져 있으면 None.
+        금액 계산(`core/nai_anlas_cost.cost_params_for_context`)이 본다."""
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            if not pin or not self._reference_inset_enabled:
+                return None
+            return int(pin["width"]), int(pin["height"])
+
+    def reference_inset_state(self) -> dict[str, Any]:
+        """화면에 보낼 인셋 상태. 금액(`_reference_inset_cost_fields`)은 잠금 밖에서 붙인다."""
+        state = self._reference_inset_state_core()
+        state.update(self._reference_inset_cost_fields())
+        return state
+
+    def _reference_inset_cost_fields(self) -> dict[str, Any]:
+        """Anlas 추정치: 캔버스 크기별(`canvas_costs` - 무료면 0)과 지금 Generate 를 누르면 나갈 금액.
+
+        1MP 를 넘는 캔버스는 Anlas 가 든다(사용자 지정 2026-10-10 - 고해상도 캔버스). 금액은 지금 모델 · 스텝으로
+        계산한다. `nai_anlas_cost` · `nai_anlas_cost_if_paid` 는 Generate 옆의 금액과 **같은 계산**이다 - 화면이
+        인셋을 켜고 끄거나 캔버스를 바꾼 직후 그 금액을 이 답으로 맞춘다(파라미터 메시지를 기다리지 않는다).
+        ⚠️ `_retain_lock` 을 쥔 채 부르지 말 것 - 금액 계산이 `reference_inset_active_canvas` 로 되돌아온다.
+        """
+        try:
+            from core.nai_anlas_cost import cost_snapshot_for_context, estimate_anlas_cost
+            from utils.reference_inpaint_preprocess import (
+                REFERENCE_INSET_CANVAS_SIZES,
+                REFERENCE_INSET_VERTICAL_CANVAS_SIZES,
+            )
+
+            context = self.context
+            # 지금 나갈 금액 + 그 금액의 차례(`nai_cost_rev`) - 파라미터 메시지와 **같은 계산 · 같은 번호 줄**이다.
+            # 화면은 길과 무관하게 번호가 낮은 금액을 버린다.
+            snapshot = cost_snapshot_for_context(context)
+            base = snapshot.pop("params")
+            if str(context.get_api_mode() or "").upper() != "NAI":
+                return {"canvas_costs": {}, **snapshot}
+            costs = {}
+            # 지금 방향의 목록만(상태의 `sizes` 와 같은 열쇠). 세로면 세운 캔버스다.
+            with self._retain_lock:
+                pin = self._reference_inset_pin
+                vertical = (pin.get("orientation") if pin else self._reference_inset_orientation) == "vertical"
+            listed = REFERENCE_INSET_VERTICAL_CANVAS_SIZES if vertical else REFERENCE_INSET_CANVAS_SIZES
+            for width, height in listed:
+                sized = {**base, "width": width, "height": height, "resolution": f"{width} x {height}"}
+                costs[f"{width}x{height}"] = int(estimate_anlas_cost(context, sized))
+            return {"canvas_costs": costs, **snapshot}
+        except Exception as exc:      # noqa: BLE001 - 금액 표시가 인셋을 막으면 안 된다
+            print(f"[CharacterAsset] reference inset cost estimate failed: {ascii(exc)}")
+            return {}
+
+    def _reference_inset_state_core(self) -> dict[str, Any]:
+        from utils.reference_inpaint_preprocess import (
+            REFERENCE_INSET_CANVAS_KINDS,
+            REFERENCE_INSET_CANVAS_SIZES,
+            REFERENCE_INSET_VERTICAL_CANVAS_KINDS,
+            REFERENCE_INSET_VERTICAL_CANVAS_SIZES,
+            ReferenceInsetPreprocessSpec,
+            reference_inset_box_limits,
+            reference_inset_split_limits,
+        )
+
+        with self._retain_lock:
+            pin = self._reference_inset_pin
+            # 이 상태의 차례 - 화면은 같은 `sync_session` 안에서 번호가 더 작은 답을 버린다.
+            sync = {"sync_session": self._reference_inset_sync_session, "sync_seq": self._reference_inset_sync_seq,
+                    # 켜고 끌 때마다 올라가는 차례. 화면은 붙여넣기 · Storage 꺼내기를 보낼 때 **누른 순간의** 이 값을
+                    # 함께 보낸다 - 그 사이에 끈 것을 서버가 알아보게(`_started_at_toggle_epoch`).
+                    "toggle_epoch": self._reference_inset_toggle_epoch,
+                    # 칸의 방향(이 세션의 설정). 세로면 box · divider · limits · source_* 는 **전치한 모델 공간** 값이다.
+                    "orientation": self._reference_inset_orientation,
+                    # 가상 캐릭터(꽂아 둔 것이 없어도 남아 있다 - 인셋의 세션 설정).
+                    "characters": [dict(item) for item in self._reference_inset_characters],
+                    "max_characters": self.REFERENCE_INSET_MAX_CHARACTERS}
+            if not pin:
+                # 꽂아 둔 것이 없다. 창은 이 상태로도 열린다('그림을 넣어 주세요').
+                return {"active": False, "configured": False, "background": self._reference_inset_background,
+                        "crop_result": bool(self._reference_inset_crop_result),
+                        "auto_upscale": bool(self._reference_inset_auto_upscale), **sync}
+            stored_id = str(pin.get("stored_id") or "")
+            vertical = pin.get("orientation") == "vertical"
+            kinds = REFERENCE_INSET_VERTICAL_CANVAS_KINDS if vertical else REFERENCE_INSET_CANVAS_KINDS
+            second = pin.get("second")
+            model_w, model_h = (pin["height"], pin["width"]) if vertical else (pin["width"], pin["height"])
             return {
-                "active": True,
+                **sync,
+                # 방향은 이 핀을 구운 방향이다(아래 치수 · 배치와 같은 방향).
+                "orientation": "vertical" if vertical else "horizontal",
+                # 켜져 있는가(= 다음 생성이 인셋으로 나가는가) / 꽂아 둔 것이 있는가. 꺼도 꽂아 둔 것은 남는다.
+                "active": bool(self._reference_inset_enabled),
+                "configured": True,
+                # 에셋 없이 붙여넣은 그림만으로 선 인셋인가 · 지금 그림이 Storage 에 있는가.
+                "standalone": not pin["character_id"],
+                "saved": bool(stored_id) and self._inset_storage().has(stored_id),
+                # 칸의 그림을 붙여넣은 그림으로 덮었는가 · 그 그림이 바뀔 때마다 바뀌는 값(그림 주소의 캐시 열쇠).
+                "overridden": bool(pin.get("source_override")),
+                "source_revision": str(pin.get("source_id") or "asset"),
+                # 생성 결과에서 인셋 칸을 잘라 내는가(이 세션의 설정).
+                "crop_result": bool(self._reference_inset_crop_result),
+                # 칸을 빼고 남긴 결과를 생성 후 자동 업스케일하는가(이 세션의 설정 · Anlas).
+                "auto_upscale": bool(self._reference_inset_auto_upscale),
+                # 칸의 바탕색("white" | "black" - 이 세션의 설정). 화면의 미리보기도 이 색을 깐다.
+                "background": self._reference_inset_background,
                 "character_id": pin["character_id"],
                 "variation": pin["variation"],
                 "width": pin["width"],
                 "height": pin["height"],
                 # 고를 수 있는 목록을 함께 싣는다 - 화면이 표를 따로 들면 한쪽만
                 # 고쳐져 서로 다른 말을 한다(SSOT 는 reference_inpaint_preprocess).
-                "sizes": [list(size) for size in REFERENCE_INSET_CANVAS_SIZES],
+                "sizes": [list(size) for size in (
+                    REFERENCE_INSET_VERTICAL_CANVAS_SIZES if vertical else REFERENCE_INSET_CANVAS_SIZES)],
+                # 같은 목록을 비율(종류)별로 묶은 것 - 화면이 비율을 먼저 고르고 그 안에서 크기를 고른다.
+                # 묶음 안의 차례 = 급(1MP · Large · Wallpaper).
+                "size_groups": [
+                    {"label": label, "sizes": [list(size) for size in sizes]}
+                    for label, sizes in kinds
+                ],
+                # 칸 안의 그림(`box`)과 경계선(`divider` = 왼쪽에 붙은 칸의 너비) - 캔버스 px. 화면이 같은
+                # 계산을 하도록 한계 값과 기본 경계도 싣는다.
+                "box": dict(pin["box"]),
+                "divider": pin["divider"],
+                "default_divider": pin["default_divider"],
+                # 업스케일해 둔 원본으로 굽고 있는가. 배치 · 해상도를 바꿔도 유지된다(다시 부르지 않는다).
+                "upscaled": bool(pin["upscaled"]),
+                "custom": bool(pin["custom"]),
+                "source_width": pin["source"][0],
+                "source_height": pin["source"][1],
+                "open_ratio": round(float(pin["open_ratio"]), 4),
+                "limits": reference_inset_box_limits(
+                    ReferenceInsetPreprocessSpec(canvas_width=model_w, canvas_height=model_h)
+                ),
+                # 둘째 그림(사용자 결정 2026-10-18 - 두 장 상한). 자리 · 크기는 모델 공간. 없으면 None.
+                "second": {
+                    "box": dict(second["box"]),
+                    "source_width": second["source"][0],
+                    "source_height": second["source"][1],
+                    "source_revision": second["source_id"],
+                    "saved": bool(second.get("stored_id")) and self._inset_storage().has(second["stored_id"]),
+                    "bg_removed": bool(second.get("bg_removed")),
+                    "recognized": self._reference_inset_recognized.get(str(second["source_id"])),
+                } if second else None,
+                # 붙여넣은 NAI 그림에서 읽은 캐릭터 프롬프트(C1) - 화면이 '프롬프트 인식됨' 으로 띄운다. 없으면 None.
+                "recognized": self._reference_inset_recognized.get(str(pin.get("source_id") or "")),
+                # 첫 그림이 배경을 지운 판인가(그림이 바뀔 때까지 [배경 제거] 를 다시 내지 않는다).
+                "bg_removed": bool(pin.get("bg_removed")),
+                # 두 칸을 나누는 선(모델 공간 y) · 기본값 · 범위. 둘째 그림이 없으면 split 은 None.
+                "split": pin.get("split"),
+                "default_split": pin.get("default_split"),
+                "split_limits": reference_inset_split_limits(
+                    ReferenceInsetPreprocessSpec(canvas_width=model_w, canvas_height=model_h)
+                ),
             }
 
     def reference_inset_generation_params(self) -> dict[str, Any]:
@@ -387,9 +1534,9 @@ class HeadlessCharacterAssetService:
 
         with self._retain_lock:
             pin = self._reference_inset_pin
-            if not pin:
-                return {}
-            return {
+            if not pin or not self._reference_inset_enabled:
+                return {}                       # 꺼져 있으면 꽂아 둔 것이 있어도 일반 생성이다
+            params = {
                 "type": "inpaint",
                 "image_bytes": pin["canvas_png"],
                 "mask_bytes": pin["mask_png"],
@@ -401,6 +1548,30 @@ class HeadlessCharacterAssetService:
                 "reference_inset_tag_required": True,
                 REFERENCE_INSET_PIN_MARKER: True,
             }
+            if self._reference_inset_crop_result:
+                # 결과에서 인셋 칸을 잘라 낸다 - api_service 가 생성 직후 이 경계선의 오른쪽만 남긴다.
+                # ⚠️ 캔버스의 지문을 함께 싣는다. Enhance · Upscale 은 이 결과의 생성 정보를 통째로 복사해 새 요청을
+                #    만들기 때문에, 자리만 실으면 다듬어진 그림을 한 번 더 잘라 낸다(사용자 제보 2026-10-09).
+                params["_reference_inset_crop_left"] = int(pin["divider"])
+                params["_reference_inset_crop_canvas"] = str(pin["canvas_id"])
+                if pin.get("orientation") == "vertical":
+                    params["_reference_inset_crop_axis"] = "y"      # 칸이 위 - 위를 잘라 낸다
+                if self._reference_inset_auto_upscale:
+                    # 자른 결과를 업스케일 -> 1MP. 자르기와 같은 지문 문으로만 돈다(Enhance · Upscale 로 번지지 않는다).
+                    params["_reference_inset_auto_upscale"] = True
+            if pin.get("orientation") == "vertical":
+                params["reference_inset_vertical"] = True           # V5 태그 = 2koma
+            # 가상 캐릭터 = 우회 모드(사용자 결정 2026-10-18): 메인 캐릭터 슬롯을 건너뛰고 이것만 싣는다. 좌표는 안 싣는다
+            # (AUTO - 전원분 좌표가 없으면 api_service 가 use_coords 를 끈다). 비어 있으면 **캐릭터 없이** 나간다.
+            characters = [
+                {"prompt": str(item.get("prompt") or "").strip(), "uc": str(item.get("uc") or "").strip()}
+                for item in self._reference_inset_characters if str(item.get("prompt") or "").strip()
+            ]
+            if characters:
+                params["sketchbook_character_prompts"] = characters
+            else:
+                params["_reference_inset_skip_characters"] = True
+            return params
 
     def pinned_candidate(self, pin_id: str) -> Optional[dict[str, Any]]:
         with self._retain_lock:
@@ -577,6 +1748,8 @@ class HeadlessCharacterAssetService:
                         "variation_count": record.variation_count,
                         "mtime": record.mtime,
                         "revision": revision,
+                        "spec": "v5" if "builder_v5" in sidecar else "legacy",
+                        **self._migrated_from_field(sidecar),
                     })
             entries.sort(key=lambda entry: entry["mtime"], reverse=True)
             return {
@@ -643,6 +1816,7 @@ class HeadlessCharacterAssetService:
                     "hash": path.stem,
                     "mtime": stat.st_mtime,
                     "revision": stat.st_mtime_ns,
+                    **builder_v5.image_dimensions(path),
                 })
             sidecar = asset_storage.read_character_meta(character_id, root)
             origins = sidecar.get("variation_origins") if isinstance(sidecar.get("variation_origins"), dict) else {}
@@ -650,6 +1824,11 @@ class HeadlessCharacterAssetService:
                 # 벤치 저장 시 기록된 생성 방식(inpaint|char_reference|enhance).
                 # 기록 이전 저장분/승격 잔여 키는 빈 값으로 노출된다.
                 entry["origin"] = str(origins.get(entry["hash"]) or "")
+                entry["name"] = str((sidecar.get("variation_names") or {}).get(entry["hash"]) or "")
+                entry["description"] = str((sidecar.get("variation_descriptions") or {}).get(entry["hash"]) or "")
+                saved_builder = (sidecar.get("variation_builders") or {}).get(entry["hash"])
+                if saved_builder is not None:
+                    entry["builder"] = saved_builder
             variation = str(variation or "").strip()
             if variation:
                 variation = self._validate_hash(variation)
@@ -666,12 +1845,15 @@ class HeadlessCharacterAssetService:
             return {
                 "id": character_id,
                 "display_name": str(sidecar.get("display_name") or ""),
+                "description": str(sidecar.get("description") or ""),
+                **builder_v5.image_dimensions(primary),
                 "variation": variation,
                 "character_prompt": prompt,
                 "character_uc": character_uc,
                 "recovered": bool(prompt),
                 "variations": variations,
                 "revision": primary.stat().st_mtime_ns,
+                **({"builder_v5": sidecar["builder_v5"]} if "builder_v5" in sidecar else {}),
             }
 
     def resolve_image_path(self, character_id: str, variation: str = "") -> Path:
@@ -690,12 +1872,34 @@ class HeadlessCharacterAssetService:
 
     # -------------------------------------------------------------- mutations
     def save_bytes(self, data: bytes, target: dict[str, Any]) -> dict[str, Any]:
+        kind = str((target or {}).get("kind") or "new").strip().lower()
+        names = builder_v5.annotations(target) if kind == "new" or "builder" in (target or {}) else {}
+        builder = None
+        if isinstance(target, dict) and "builder" in target:
+            if kind not in ("new", "variation"):
+                raise ValueError("builder requires a new or variation target")
+            builder = builder_v5.builder_metadata(target["builder"], self.parts_catalog())
         self._bootstrap()
         self._validate_image_bytes(data)
+        routed_legacy = False
+        transparent = builder_v5.transparency(data)["ok"] if builder is not None else None
+        if kind == "new" and builder is not None and not transparent:
+            # 신 사양은 투명 배경이 전제다. 투명하지 않은 그림은 막지 않고 **구 사양으로 보낸다**
+            # (사용자 결정 2026-10-11). 여기가 가르는 목이다 - 부품 구성을 떼면 그 캐릭터는 구 사양이 된다.
+            builder = None
+            routed_legacy = True
         with self._lock:
             kind = str((target or {}).get("kind") or "new").strip().lower()
             if kind == "variation":
                 character_id = self._validate_id(str((target or {}).get("character_id") or ""))
+                if builder is not None:
+                    source = self._v5_variation_source(character_id, target.get("source", ""))
+                    band, _width, _height, _mask = builder_v5.variation_image(
+                        self.resolve_image_path(character_id, source).read_bytes(), target.get("band")
+                    )
+                    builder.update(band=band, source=source)
+                    # A repeated image replaces all of its annotations, including omitted values.
+                    names = {"name": "", "description": "", **names}
                 self._ensure_current(character_id)
                 saved_path = asset_storage.save_character_variation(
                     character_id, raw_bytes=bytes(data), root=self.write_root()
@@ -708,10 +1912,27 @@ class HeadlessCharacterAssetService:
             else:
                 raise ValueError(f"unknown save target kind: {kind}")
             meta = self._extract_prompt_meta(saved_id, saved_path)
+            if builder is not None or names:
+                root = self.write_root()
+                sidecar = asset_storage.read_character_meta(saved_id, root)
+                variation = saved_path.stem if kind == "variation" else ""
+                if builder is not None:
+                    if variation:
+                        sidecar.setdefault("variation_builders", {})[variation] = builder
+                    else:
+                        sidecar["builder_v5"] = builder
+                builder_v5.apply_annotations(sidecar, names, variation)
+                if not asset_storage.write_character_meta(saved_id, sidecar, root):
+                    raise OSError("could not save builder metadata")
             return {
                 "character_id": saved_id,
                 "kind": kind,
                 "character_prompt_recovered": bool(str(meta.get("character_prompt") or "").strip()),
+                # 어느 사양으로 저장됐는가. 신 사양으로 보냈는데 구 사양이 됐으면 화면이 그렇게 알린다.
+                "spec": "v5" if builder is not None else "legacy",
+                **({"routed_legacy": True} if routed_legacy else {}),
+                **({"variation": saved_path.stem, "transparent": transparent}
+                   if kind == "variation" and builder is not None else {}),
             }
 
     def rename(self, character_id: str, display_name: str) -> dict[str, Any]:
@@ -792,7 +2013,8 @@ class HeadlessCharacterAssetService:
         """Drop per-variation sidecar entries for a hash that no longer exists."""
         meta = asset_storage.read_character_meta(character_id, root)
         changed = False
-        for key in ("variation_prompts", "variation_origins"):
+        for key in ("variation_prompts", "variation_origins", "variation_names",
+                    "variation_descriptions", "variation_builders"):
             block = meta.get(key)
             if isinstance(block, dict) and variation_hash in block:
                 block = dict(block)
@@ -820,6 +2042,9 @@ class HeadlessCharacterAssetService:
         self._bootstrap()
         with self._lock:
             character_id = self._validate_id(character_id)
+            owner = self._owner_root(character_id)
+            if owner is not None and "builder_v5" in asset_storage.read_character_meta(character_id, owner):
+                raise ValueError("promote is not supported for builder_v5 characters yet")
             variation_hash = self._validate_hash(variation_hash)
             root = self._ensure_current(character_id)
             for path in asset_storage.list_character_variations(character_id, root):
@@ -964,7 +2189,13 @@ class HeadlessCharacterAssetService:
             from core.character_outfit_filter import strip_outfit_tags
 
             prompt = strip_outfit_tags(prompt, getattr(context, "repo_root", None))
-        state = context._character_service().apply_asset(prompt, uc, mode)
+        if with_inset:
+            # 인셋과 함께면 메인 C1 이 아니라 인셋의 **가상 C1** 에 넣는다(사용자 결정 2026-10-18 - 우회 모드).
+            # 메인 캐릭터 슬롯은 건드리지 않는다 - 인셋을 끄면 그대로 돌아온다.
+            self.set_reference_inset_character("virtual_c1", {"prompt": prompt, "uc": uc})
+            state: dict[str, Any] = {}
+        else:
+            state = context._character_service().apply_asset(prompt, uc, mode)
         reference_attached = False
         references_disabled = False
         if with_reference:
@@ -984,10 +2215,12 @@ class HeadlessCharacterAssetService:
         if with_inset:
             # C1 + 레퍼런스 인셋: 선택 이미지를 인셋 핀으로 고정한다. 실패 시
             # C1 적용 자체는 이미 끝난 상태 - 명시 에러로 알린다(조용한 절반 성공 금지).
-            reference_inset = self.set_reference_inset_pin(character_id, variation)
+            reference_inset = self.set_reference_inset_pin(character_id, variation, enable=True)
         return {
             "ok": True,
             "state": state,
+            # 같은 캐릭터가 이미 슬롯에 있어 그 슬롯을 켰으면 그 말(화면이 '적용됨' 대신 띄운다 - 2026-10-15).
+            "dedupe_notice": str(state.get("dedupe_notice") or ""),
             "character_prompt": prompt,
             "character_uc": uc,
             "reference_attached": reference_attached,
@@ -996,6 +2229,198 @@ class HeadlessCharacterAssetService:
         }
 
     # ------------------------------------------------ reference generation
+    def parts_catalog(self) -> builder_v5.PartsCatalog:
+        with self._lock:
+            catalog = getattr(self, "_builder_parts_catalog", None)
+            if catalog is None:
+                root = Path(getattr(self.context, "repo_root", None) or Path(__file__).resolve().parents[1])
+                catalog = builder_v5.PartsCatalog(root / "data" / "character_parts.json")
+                self._builder_parts_catalog = catalog
+            return catalog
+
+    def build_v5_overrides(self, payload: dict[str, Any], candidate: int) -> dict[str, Any]:
+        if str(self.context.get_api_mode() or "").upper() != "NAI":
+            raise ValueError("Character Asset generation requires NAI mode")
+        return builder_v5.build_overrides(payload, candidate, self.parts_catalog())
+
+    def _v5_variation_source(self, character_id: str, source: Any) -> str:
+        self._bootstrap()
+        character_id = self._validate_id(character_id)
+        if not isinstance(source, str):
+            raise ValueError("source must be a variation hash or empty string")
+        source = self._validate_hash(source) if source else ""
+        root = self._owner_root(character_id)
+        if root is None:
+            raise FileNotFoundError(f"character {character_id} not found")
+        if "builder_v5" not in asset_storage.read_character_meta(character_id, root):
+            raise ValueError("character has no builder_v5 metadata")
+        self.resolve_image_path(character_id, source)
+        return source
+
+    def build_v5_variation_overrides(self, payload: dict, candidate: int) -> dict:
+        if str(self.context.get_api_mode() or "").upper() != "NAI":
+            raise ValueError("Character Asset generation requires NAI mode")
+        with self._lock:
+            character_id = self._validate_id(str(payload.get("id") or ""))
+            source = self._v5_variation_source(character_id, payload.get("source", ""))
+            data = self.resolve_image_path(character_id, source).read_bytes()
+            return builder_v5.build_variation_overrides(
+                payload, candidate, self.parts_catalog(), data, character_id, source
+            )
+
+    # ------------------------------------------------ 구 사양 -> 신 사양 (배경 제거 사본)
+    @staticmethod
+    def _migrated_from_field(sidecar: dict[str, Any]) -> dict[str, str]:
+        builder = sidecar.get("builder_v5") if isinstance(sidecar, dict) else None
+        origin = builder.get("migrated") if isinstance(builder, dict) else None
+        source = str(origin.get("from") or "") if isinstance(origin, dict) else ""
+        return {"migrated_from": source} if source else {}
+
+    def _migrated_copies(self, character_id: str) -> list[str]:
+        copies = []
+        for root in self._list_roots():
+            for record in asset_storage.list_characters(root):
+                sidecar = asset_storage.read_character_meta(record.character_id, root)
+                if self._migrated_from_field(sidecar).get("migrated_from") == character_id:
+                    copies.append(record.character_id)
+        return copies
+
+    def migration_source(self, character_id: str) -> dict[str, Any]:
+        """옮길 구 사양 캐릭터의 대표 그림. 신 사양 캐릭터는 옮길 것이 없다(거절).
+        `transparent` 면 배경 제거를 부르지 않는다 - 그대로 옮기면 된다(Anlas 가 들지 않는다)."""
+        self._bootstrap()
+        with self._lock:
+            character_id = self._validate_id(character_id)
+            root = self._owner_root(character_id)
+            if root is None:
+                raise FileNotFoundError(f"character {character_id} not found")
+            if "builder_v5" in asset_storage.read_character_meta(character_id, root):
+                raise ValueError("이미 신 사양 캐릭터입니다")
+            data = asset_storage.get_character_primary_path(character_id, root).read_bytes()
+            return {"id": character_id, "data": data, "transparent": builder_v5.transparency(data)["ok"],
+                    "copies": self._migrated_copies(character_id)}
+
+    def begin_migration(self, character_id: str) -> bool:
+        """같은 캐릭터를 두 번 누르면 돈이 두 번 나간다 - 하나만 들여보낸다."""
+        with self._lock:
+            running = self.__dict__.setdefault("_migrating", set())
+            if character_id in running:
+                return False
+            running.add(character_id)
+            return True
+
+    def end_migration(self, character_id: str) -> None:
+        with self._lock:
+            self.__dict__.setdefault("_migrating", set()).discard(character_id)
+
+    def save_migrated(self, character_id: str, results: Any = None) -> dict[str, Any]:
+        """구 사양 캐릭터의 **사본**을 신 사양으로 만든다. 원본은 건드리지 않는다.
+        옮기는 것 = 대표 그림(배경 제거) + 이름(없으면 원본 id 앞 8자) · 설명 + 캐릭터 프롬프트.
+        바리에이션은 옮기지 않는다."""
+        self._bootstrap()
+        with self._lock:
+            character_id = self._validate_id(character_id)
+            root = self._owner_root(character_id)
+            if root is None:
+                raise FileNotFoundError(f"character {character_id} not found")
+            old = asset_storage.read_character_meta(character_id, root)
+            if "builder_v5" in old:
+                raise ValueError("이미 신 사양 캐릭터입니다")
+            primary = asset_storage.get_character_primary_path(character_id, root)
+            data = builder_v5.migration_image(primary.read_bytes(), results, origin=character_id)
+            prompt, _uc = self._prompt_for(character_id, primary, old)
+            saved_id, saved_path = asset_storage.save_new_character(raw_bytes=data, root=self.write_root())
+            if saved_id == character_id:
+                # id 는 그림 바이트의 해시다. 같은 id 면 '새 캐릭터' 가 원본 자신이다 - 여기서 멈추지 않으면
+                # 아래에서 원본의 기록에 신 사양 표식이 써져 원본이 구 사양 목록에서 사라진다.
+                raise ValueError("옮긴 그림이 원본과 같습니다")
+            sidecar = asset_storage.read_character_meta(saved_id, self.write_root())
+            for key in ("display_name", "description", "character_prompt", "character_uc"):
+                if key in old:
+                    sidecar[key] = old[key]
+            if not str(sidecar.get("display_name") or "").strip():
+                # 이름이 없던 캐릭터는 구 사양 카드에 id 앞 8자로 보였다. 사본의 id 는 다르므로(그림이 다르다)
+                # 그대로 두면 어느 캐릭터의 사본인지 알 수 없다 - 원본의 그 8자를 이름으로 준다(사용자 지시 2026-10-11).
+                sidecar["display_name"] = character_id[:8]
+            sidecar["builder_v5"] = builder_v5.migrated_metadata(character_id, builder_v5.prompt_gender(prompt))
+            if not asset_storage.write_character_meta(saved_id, sidecar, self.write_root()):
+                raise OSError("could not save migration metadata")
+            return {"character_id": saved_id, "source_id": character_id, "spec": "v5",
+                    **builder_v5.image_dimensions(saved_path)}
+
+    def apply_v5_candidate(self, png: bytes, builder: Any, with_inset: bool = True) -> dict[str, Any]:
+        """신 사양 제작 화면의 **시험 그림**(아직 저장하지 않은 것)을 바로 써 본다(사용자 지시 2026-10-11).
+
+        그 그림을 만든 구성의 글을 C1 에 넣고(에셋의 C1 적용과 같은 길 - 있던 슬롯은 한 칸씩 밀려 꺼진다),
+        ``with_inset`` 이면 그 그림을 레퍼런스 인셋으로 꽂는다. 에셋이 아니라 그림만으로 서는 인셋이지만
+        캐릭터이므로 에셋의 캐릭터와 같은 자리(가운데 · 살짝 키움)에 놓는다.
+        """
+        context = self.context
+        if str(context.get_api_mode() or "").upper() != "NAI":
+            raise ValueError("character slot apply requires NAI mode")
+        prompt = builder_v5.character_prompt(builder, self.parts_catalog())
+        # 인셋과 함께면 가상 C1 에(우회 모드 - 위 `apply_to_slot` 과 같다). 아니면 예전대로 메인 C1.
+        if with_inset:
+            self.set_reference_inset_character("virtual_c1", {"prompt": prompt, "uc": ""})
+            state: dict[str, Any] = {}
+        else:
+            state = context._character_service().apply_asset(prompt, "", "c1")
+        references_disabled = False
+        try:
+            references_disabled = self._disable_all_character_reference_frames()
+        except Exception as exc:
+            print(f"[CharacterAsset] character reference disable failed: {exc}")
+        reference_inset = None
+        if with_inset:
+            reference_inset = self.set_reference_inset_pin(
+                "", source_override=self._normalize_inset_source(png), enable=True, character_layout=True,
+            )
+        return {
+            "ok": True, "state": state, "character_prompt": prompt,
+            "dedupe_notice": str(state.get("dedupe_notice") or ""),
+            "references_disabled": references_disabled, "reference_inset": reference_inset,
+        }
+
+    def annotate(self, payload: dict) -> dict:
+        values = builder_v5.annotations(payload)
+        self._bootstrap()
+        with self._lock:
+            character_id = self._validate_id(str(payload.get("id") or ""))
+            variation = payload.get("variation", "")
+            if not isinstance(variation, str):
+                raise ValueError("variation must be a hash or empty string")
+            variation = self._validate_hash(variation) if variation else ""
+            self.resolve_image_path(character_id, variation)
+            root = self._ensure_current(character_id)
+            meta = asset_storage.read_character_meta(character_id, root)
+            builder_v5.apply_annotations(meta, values, variation)
+            if not asset_storage.write_character_meta(character_id, meta, root):
+                raise OSError("could not save annotations")
+            name = (meta.get("variation_names") or {}).get(variation, "") if variation else meta.get("display_name", "")
+            description = ((meta.get("variation_descriptions") or {}).get(variation, "")
+                           if variation else meta.get("description", ""))
+            return {"ok": True, "id": character_id, "variation": variation, "name": name, "description": description}
+
+    def update_builder(self, character_id: str, payload: Any) -> dict[str, Any]:
+        builder = builder_v5.builder_metadata(payload, self.parts_catalog())
+        self._bootstrap()
+        with self._lock:
+            character_id = self._validate_id(character_id)
+            root = self._owner_root(character_id)
+            if root is None:
+                raise FileNotFoundError(f"character {character_id} not found")
+            sidecar = asset_storage.read_character_meta(character_id, root)
+            if "builder_v5" not in sidecar:
+                raise ValueError("character has no builder_v5 metadata")
+            root = self._ensure_current(character_id)
+            origin = sidecar["builder_v5"].get("migrated") if isinstance(sidecar["builder_v5"], dict) else None
+            if origin is not None:
+                builder["migrated"] = origin
+            sidecar["builder_v5"] = builder
+            if not asset_storage.write_character_meta(character_id, sidecar, root):
+                raise OSError("could not save builder metadata")
+            return {"ok": True, "id": character_id, "builder_v5": builder}
+
     def build_generation_overrides(self, payload: dict[str, Any], candidate: int) -> dict[str, Any]:
         """Creation bench: a brand-new character on the fixed full-body scaffold.
 
@@ -1278,11 +2703,12 @@ class HeadlessCharacterAssetService:
     def _normalize_nai_model(self, value: Any, source: Any = "") -> str:
         source_text = str(source or "")
         raw = str(value or "").strip()
-        if raw.upper().startswith("NAID"):
-            return raw
-        # 사용자가 등록한 커스텀 모델이 먼저다 - 내장 라벨과 겹칠 수 있다.
+        # 저장된 커스텀 키는 옛 계보 별칭보다 우선한다.
         try:
-            custom_key = self.context._nai_model_registry().key_for_api_model(raw)
+            registry = self.context._nai_model_registry()
+            if registry.has_key(raw):
+                return raw.upper()
+            custom_key = registry.key_for_api_model(raw)
             if custom_key:
                 return custom_key
         except Exception:
@@ -1292,8 +2718,11 @@ class HeadlessCharacterAssetService:
         # 추가할 때 둘 다 안 고쳐서, V5 이미지의 라벨이 키 자리로 흘러가
         # `등록되지 않은 NAI 모델 키입니다: NOVELAI DIFFUSION V5` 로 생성이 막혔다
         # (사용자 제보 2026-08-22).
-        from core.nai_model_contract import nai_key_from_metadata
+        from core.nai_model_contract import NAI_LEGACY_KEY_ALIASES, nai_key_from_metadata
 
+        if raw.upper().startswith("NAID"):
+            # 모르는 NAID 키는 그대로 남겨 생성 직전의 엄격한 판정에 맡긴다.
+            return NAI_LEGACY_KEY_ALIASES.get(raw.upper(), raw)
         resolved = nai_key_from_metadata(raw, source_text)
         if resolved:
             return resolved
@@ -1461,6 +2890,12 @@ class HeadlessCharacterAssetService:
                     presets.append(profile)
         except Exception as exc:
             print(f"[CharacterAsset] prompt preset list unavailable: {exc}")
+        # 지금 이 프로파일로 나가면 V5 계열인가(모델을 안 적은 프로파일은 세션 모델을 따른다). 화면이
+        # "이 모드에서는 다른 모델로 나갑니다" 를 말할 근거다 - 캐시에 넣지 않고 내보낼 때마다 판정한다.
+        primary, current = dict(primary), dict(current)
+        presets = [dict(profile) for profile in presets]
+        for profile in (primary, current, *presets):
+            profile["v5"] = self._is_v5_model_key(self._effective_model_key(profile))
         return {"primary": primary, "current": current, "presets": presets}
 
     # CUSTOM 편집 허용 파라미터(사용자 지시 2026-07-17): CFG Scale/CFG Rescale/
@@ -1788,6 +3223,50 @@ class HeadlessCharacterAssetService:
             model,
         ).supports_character_reference
 
+    def _is_v5_model_key(self, model_key: Any) -> bool:
+        """V5 계열 모델인가. 모르는 키는 False(= 예전 사양으로 본다)."""
+        key = str(model_key or "").strip()
+        if not key:
+            return False
+        try:
+            spec = resolve_nai_model_for_context(self.context, key)
+        except Exception:      # noqa: BLE001 - 모르는 키 하나 때문에 벤치가 죽으면 안 된다
+            return False
+        return str(getattr(spec, "payload_profile", "") or "") == "v5"
+
+    def _bench_model_for_mode(self, profile: dict[str, Any], generation_mode: str) -> str:
+        """이 모드로 나갈 모델. 모드가 계열을 정한다(사용자 지정 2026-10-09 - V4.5 모드 / V5 모드).
+
+        고른 프로파일(또는 세션)의 모델이 그 계열이면 그대로 쓰고, 다른 계열이면 그 계열의 기본 모델로 바꾼다.
+        V5 모드의 캔버스 · `split screen` 은 V5 모델에 맞춘 것이고, V4.5 모드의 좁은 마스크 · `2koma` 는 4.5 에
+        맞춘 것이라 섞어 보내면 어느 쪽도 제대로 안 나온다. 빈 문자열 = 바꾸지 않는다(세션 모델 그대로).
+        """
+        key = self._effective_model_key(profile)
+        is_v5 = self._is_v5_model_key(key)
+        if generation_mode == BENCH_V5_MODE:
+            return key if is_v5 else BENCH_V5_FALLBACK_MODEL
+        return BENCH_V45_FALLBACK_MODEL if is_v5 else ""
+
+    @staticmethod
+    def _bench_v5_save_box(source: Any) -> tuple[int, int, int, int]:
+        """V5 결과에서 저장할 자리 `(left, top, right, bottom)`. 보통은 캔버스의 오른쪽 절반이다.
+
+        그 왼쪽 끝이 아직 칸 테두리(위에서 아래까지 내내 검은 세로줄)면 테두리가 끝나는 데까지 민다.
+        """
+        from utils.reference_inpaint_preprocess import trim_panel_border_left
+
+        width, height = source.size
+        return trim_panel_border_left(source, BENCH_V5_SAVE_LEFT), 0, width, height
+
+    @staticmethod
+    def _bench_v5_layout() -> tuple[Any, int]:
+        """V5 모드의 캔버스 규칙과 경계선. 굽는 자리 · 잘라 저장하는 자리가 같은 값을 쓴다."""
+        from utils.reference_inpaint_preprocess import ReferenceInsetPreprocessSpec, reference_inset_box_limits
+
+        spec = ReferenceInsetPreprocessSpec(canvas_width=BENCH_V5_CANVAS[0], canvas_height=BENCH_V5_CANVAS[1])
+        # 인셋 한계에서 가장 넓은 칸 = 그릴 곳이 51% 남는 자리.
+        return spec, int(reference_inset_box_limits(spec)["max_divider"])
+
     def _effective_model_key(self, profile: dict[str, Any]) -> str:
         """모델의 최종 권위 = 프로파일이 덮어쓴 값 우선, 없으면 라이브 세션 값.
 
@@ -1922,17 +3401,25 @@ class HeadlessCharacterAssetService:
             "normalize_reference_strength_multiple": True,
         }
 
-    def _bench_canvas(self, character_id: str) -> tuple[bytes, bytes]:
+    def _bench_canvas(self, character_id: str, generation_mode: str = "inpaint") -> tuple[bytes, bytes]:
         """Build (or reuse) the variation inpaint canvas + NAI small mask for a
         character's primary image. Narrow 512x896 edit rect - keeps NAI from
-        painting a second character into the free area (Dev0714 spec)."""
+        painting a second character into the free area (Dev0714 spec).
+
+        V5 모드(`inpaint_v5`)는 레퍼런스 인셋의 칸 방식으로 굽는다: 1024x1024 · 왼쪽 칸에 원본을 높이에 맞춰
+        가운데 놓고(칸보다 넓은 좌우는 잘린다) · 경계선 오른쪽 전부가 그릴 곳이다.
+        """
         from PIL import Image
 
-        from utils.reference_inpaint_preprocess import prepare_variation_inpaint_canvas
+        from utils.reference_inpaint_preprocess import (
+            default_reference_inset_box,
+            prepare_reference_inpaint_canvas,
+            prepare_variation_inpaint_canvas,
+        )
 
         primary = self.resolve_image_path(character_id)
         try:
-            cache_key = (str(primary), primary.stat().st_mtime_ns)
+            cache_key = (str(primary), primary.stat().st_mtime_ns, generation_mode)
         except OSError as exc:
             raise FileNotFoundError(f"primary image unavailable: {exc}")
         cached = self._bench_canvas_cache.get(cache_key)
@@ -1940,7 +3427,13 @@ class HeadlessCharacterAssetService:
             return cached
         with Image.open(primary) as opened:
             opened.load()
-            result = prepare_variation_inpaint_canvas(opened)
+            if generation_mode == BENCH_V5_MODE:
+                spec, divider = self._bench_v5_layout()
+                fitted = default_reference_inset_box(opened.size, spec)        # 높이에 꽉 채운 크기
+                box = {"x": (divider - fitted["width"]) // 2, "y": fitted["y"], "height": fitted["height"]}
+                result = prepare_reference_inpaint_canvas(opened, spec, box=box, divider=divider)
+            else:
+                result = prepare_variation_inpaint_canvas(opened)
         canvas_buffer = io.BytesIO()
         result.canvas_image.save(canvas_buffer, format="PNG")
         mask_buffer = io.BytesIO()
@@ -2024,7 +3517,9 @@ class HeadlessCharacterAssetService:
         if generation_mode == "char_reference":
             # 게이트 권위 = effective model. 프로파일이 model을 덮으면(PRIMARY/PRESET)
             # 라이브 모델 판정은 무의미하다. 생성 경로와 같은 모델 계약을 사용한다.
-            cr_capable = self._profile_cr_capability(profile, self.context)
+            swapped_model = self._bench_model_for_mode(profile, generation_mode)
+            # V5 모델이 잡혀 있으면 V4.5 모드는 4.5 로 바꿔 보낸다 - 그때는 아래 '4.5 가 아니면 거절' 을 건너뛴다.
+            cr_capable = True if swapped_model else self._profile_cr_capability(profile, self.context)
             if cr_capable is False:
                 forced_model = str((profile.get("params") or {}).get("model") or "")
                 raise ValueError(
@@ -2038,7 +3533,7 @@ class HeadlessCharacterAssetService:
             # TOCTOU 차단(Codex BLOCK): 게이트를 통과한 모델을 요청에 고정한다.
             # 안 그러면 enqueue까지의 모델 전환(4.5->4.0)으로 api_service가 director
             # reference를 조용히 버린 채 과금 생성이 진행된다.
-            frozen_model = self._effective_model_key(profile)
+            frozen_model = swapped_model or self._effective_model_key(profile)
             count_tag = self._count_tag_for(character_prompt)
             reference_type = str(payload.get("reference_type") or "character&style")
             # 기본 S 0.8 / F 0.9 (사용자 지시 2026-07-17)
@@ -2066,6 +3561,31 @@ class HeadlessCharacterAssetService:
             }
 
         count_tag = self._count_tag_for(character_prompt)
+        bench_model = self._bench_model_for_mode(profile, generation_mode)
+        if generation_mode == BENCH_V5_MODE:
+            # V5: 사용자 PREFIX 바로 뒤에 `split screen`(인셋 핀과 같은 자리). MAIN 의 기본값이 그 태그다.
+            composed = ", ".join(
+                part
+                for part in (count_tag, prefix, main_prompt or BENCH_V5_DEFAULT_MAIN_PROMPT, BENCH_SILENT_SCAFFOLD, postfix)
+                if part
+            )
+            canvas_png, mask_png = self._bench_canvas(character_id, BENCH_V5_MODE)
+            v5_spec, _divider = self._bench_v5_layout()
+            return {
+                **common,
+                "model": bench_model,
+                "type": "inpaint",
+                "image_bytes": canvas_png,
+                "mask_bytes": mask_png,
+                "input": composed,
+                "_raw_input": composed,
+                "strength": 1.0,
+                "noise": 0.0,
+                "width": v5_spec.canvas_width,
+                "height": v5_spec.canvas_height,
+                "reference_inset_tag_required": True,
+                "_skip_character_reference_late_binding": True,
+            }
         composed = ", ".join(
             part
             for part in (count_tag, main_prompt or BENCH_DEFAULT_MAIN_PROMPT, prefix, BENCH_SILENT_SCAFFOLD, postfix)
@@ -2075,6 +3595,7 @@ class HeadlessCharacterAssetService:
         spec = VariationInpaintSpec()
         return {
             **common,
+            **({"model": bench_model} if bench_model else {}),
             "type": "inpaint",
             "image_bytes": canvas_png,
             "mask_bytes": mask_png,
@@ -2122,6 +3643,7 @@ class HeadlessCharacterAssetService:
         if str(params.get("character_asset_bench_character") or "") != character_id:
             raise ValueError("bench result belongs to a different character")
         if str(params.get("character_asset_bench_mode") or "inpaint") != "inpaint":
+            # V5 모드 결과(`inpaint_v5`)도 여기서 걸린다 - 그쪽은 그릴 곳을 그대로 저장하므로 Enhance 가 없다.
             raise ValueError("Enhance is for 1/2 Inpaint results only")
 
         spec = VariationInpaintSpec()
@@ -2213,6 +3735,19 @@ class HeadlessCharacterAssetService:
                 self._ensure_current(character_id)
                 path = asset_storage.save_character_variation(
                     character_id, raw_bytes=bytes(raw), root=self.write_root()
+                )
+            elif bench_mode == BENCH_V5_MODE:
+                # V5 모드: 1024x1024 캔버스의 오른쪽 절반(그릴 곳에서 칸 테두리를 뺀 자리)을 **그 크기 그대로** 저장한다.
+                v5_spec, _divider = self._bench_v5_layout()
+                with Image.open(io.BytesIO(bytes(raw))) as source:
+                    source.load()
+                    if source.size != (v5_spec.canvas_width, v5_spec.canvas_height):
+                        raise ValueError("history item is not a V5 variation bench canvas result")
+                    crop = source.crop(self._bench_v5_save_box(source))
+                    png = reencode_with_nai_meta(crop, source, params)
+                self._ensure_current(character_id)
+                path = asset_storage.save_character_variation(
+                    character_id, raw_bytes=png, root=self.write_root()
                 )
             else:
                 spec = VariationInpaintSpec()

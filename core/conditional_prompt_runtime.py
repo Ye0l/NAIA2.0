@@ -10,6 +10,7 @@ from core.conditional.expr_utils import (
     has_operator_shape_defect,
     matching_paren as _expr_matching_paren,
     split_by_operator as _expr_split_by_operator,
+    split_rules as _expr_split_rules,
     strip_redundant_outer_parens,
 )
 from core.conditional_prompt_settings import (
@@ -39,6 +40,24 @@ def _strip_weight_format(text: str) -> str:
     if match:
         return match.group(1).strip()
     return value
+
+
+_WEIGHT_GROUP_HEAD_RE = re.compile(r"^\s*[+-]?\d+(?:\.\d+)?::")
+_WEIGHT_GROUP_TAIL_RE = re.compile(r"\s*::\s*$")
+
+
+def _strip_group_fragment_weight(text: str) -> str:
+    """가중치 묶음 `1.5::a, b::` 을 쉼표로 쪼갠 조각의 앞 `1.5::` · 뒤 `::` 를 뗀다(비교용).
+
+    사용자 제보 2026-09-25: `1.5::from behind, butt crack::` 에서 조건이 `from behind` 를 못 찾았다.
+    묶음은 쉼표로 쪼개지면 `1.5::from behind` / `butt crack::` 가 된다 - 온전한 `N::…::` 가 아니라서
+    `_strip_weight_format` 이 둘 다 못 벗겼고, **정확히**(`*`·`!`·`~!`) 조건이 묶음 안 태그를 하나도 못 찾았다.
+    프롬프트 글은 건드리지 않는다 - 조건이 볼 후보만 늘린다.
+    """
+    value = str(text or "").strip()
+    value = _WEIGHT_GROUP_HEAD_RE.sub("", value, count=1)
+    value = _WEIGHT_GROUP_TAIL_RE.sub("", value)
+    return value.strip()
 
 
 def _remove_outer_quotes(text: str) -> str:
@@ -74,6 +93,8 @@ class HeadlessConditionalRuleEngine:
                 _append_unique(variants, raw)
                 if raw.startswith("(") and raw.endswith(")"):
                     _append_unique(variants, raw[1:-1])
+                # 가중치 묶음의 맨 앞·맨 뒤 조각(`1.5::a` / `b::`)도 태그 이름으로 본다.
+                _append_unique(variants, _strip_group_fragment_weight(base))
 
         if value is None:
             return variants
@@ -377,7 +398,7 @@ class HeadlessConditionalRuleEngine:
         # 같은 함수를 호출해 동치를 구조적으로 보장한다. 와일드카드가 빈 옵션을 고르면(`<keep|>`
         # 빈 가지 등) 정상 경로처럼 빈 결과를 그대로 써(원문 토큰 미잔존) 리터럴 누출 + 후속
         # store의 시퀀스 카운터 재전진을 막는다. 매니저 없음/예외 → 원문 보존(전개 미실행=불변).
-        from core.character_settings import _expand_character_text
+        from core.character_settings import character_text_is_blank, expand_whole_character_text
         processor = None
         _manager = getattr(self.app_context, "wildcard_manager", None)
         if _manager is not None:
@@ -394,7 +415,8 @@ class HeadlessConditionalRuleEngine:
             if processor is None:
                 return raw
             try:
-                value = _expand_character_text(raw, processor, context)
+                # 슬롯 전개와 같은 순서로(Connect 마커가 두 쌍이어도 같은 토막이 나오게 - Codex 2026-10-11 3차).
+                value = expand_whole_character_text(raw, processor, context)
             except Exception:
                 return raw  # 전개 실패 → 콘텐츠 손실 방지(원문 보존, 카운터는 이미 진행분만)
             slot[field] = value  # write-back(빈 결과 포함): 반복 store 시 같은 토큰 재확장 방지
@@ -407,7 +429,8 @@ class HeadlessConditionalRuleEngine:
             # 비활성/빈 프롬프트 슬롯까지 확장하면 __*wc__(순차)·$m:s(옵저버)가 메인 프롬프트와
             # 공유하는 카운터를 헛소비해 시퀀스가 어긋난다(Codex 리뷰 지적). 정상 캐릭터 경로
             # (active_character_frames → _expand_character_text)의 필터-후-확장 순서와 일치.
-            if not slot.get("active") or not str(slot.get("prompt") or "").strip():
+            # ⚠️ `character_settings._conditional_slot_mask` 와 **같은 필터**다(주석뿐인 프롬프트 = 빈 프롬프트).
+            if not slot.get("active") or character_text_is_blank(slot.get("prompt")):
                 continue
             prompt = _expand_slot_field(slot, "prompt")
             if not prompt:
@@ -614,63 +637,14 @@ class HeadlessConditionalRuleEngine:
         return flattened
 
     def _split_rules_with_quotes(self, rules_text: str) -> list[str]:
-        # Rules are separated by a top-level comma OR newline. A comma/newline is a
-        # rule boundary ONLY when the next non-whitespace char starts a new rule —
-        # '(' (a condition) or '#' (a disabled/commented rule). This lets an action's
-        # tag list legitimately contain commas (`main+=a, b`) or newlines without being
-        # mis-split, while still honoring the editor's ',\n' join AND a bare newline
-        # between rules (a common hand-edit). Depth/quote awareness is preserved.
-        text = str(rules_text or "")
-        length = len(text)
-        rules: list[str] = []
-        current: list[str] = []
-        in_quotes = False
-        depth = 0
+        """규칙 분할. 구현은 `core.conditional.expr_utils.split_rules` 하나뿐이다.
 
-        def starts_new_rule(pos: int) -> bool:
-            cursor = pos
-            while cursor < length and text[cursor] in " \t\r\n":
-                cursor += 1
-            if cursor >= length:
-                return False
-            if text[cursor] == "#":
-                return True
-            if text[cursor] != "(":
-                return False
-            # A rule is "(<condition>):..." — require the '(' to be a condition group
-            # whose matching ')' is immediately followed by ':'. This avoids treating a
-            # parenthesized/weighted tag like "(b:1.2)" after a comma as a new rule
-            # (same rule shape that _parse_rule enforces).
-            close = self._matching_paren(text, cursor)
-            return close >= 0 and close + 1 < length and text[close + 1] == ":"
-
-        def flush() -> None:
-            rule = "".join(current).strip()
-            if rule and not rule.startswith("#"):
-                rules.append(rule)
-            current.clear()
-
-        for index, char in enumerate(text):
-            if char == '"' and (index == 0 or text[index - 1] != "\\"):
-                in_quotes = not in_quotes
-                current.append(char)
-            elif not in_quotes and char == "(":
-                depth += 1
-                current.append(char)
-            elif not in_quotes and char == ")":
-                depth = max(0, depth - 1)
-                current.append(char)
-            elif (
-                not in_quotes
-                and depth == 0
-                and char in ",\n\r"
-                and starts_new_rule(index + 1)
-            ):
-                flush()
-            else:
-                current.append(char)
-        flush()
-        return rules
+        Rules are separated by a top-level comma OR newline, and only where the next
+        non-whitespace char starts a new rule. 실행은 `#` 규칙을 버리므로
+        `keep_disabled=False`. New Editor 파서는 같은 함수를 `True` 로 부른다 — 예전엔
+        그쪽이 쉼표만 보고 잘라 같은 텍스트를 다르게 읽었다.
+        """
+        return _expr_split_rules(rules_text, keep_disabled=False)
 
     def _parse_rule(self, rule_text: str) -> dict[str, Any] | None:
         rule_text = str(rule_text or "").strip()
@@ -897,6 +871,61 @@ class HeadlessConditionalRuleEngine:
             )
         return prefix_tags, main_tags, postfix_tags
 
+    # ── Test Rules / Simulation: 규칙 하나가 바꾼 것 ─────────────────────────────
+    def _simulation_snapshot(self, context, prefix_tags, main_tags, postfix_tags) -> dict[str, Any]:
+        metadata = getattr(context, "metadata", None) or {}
+        try:
+            slots = self._character_slots(context)   # 읽기만 한다(캐시가 없으면 새로 셈)
+        except Exception:
+            slots = []
+        return {
+            "prefix": list(prefix_tags),
+            "main": list(main_tags),
+            "postfix": list(postfix_tags),
+            "neg_ops": [dict(op) for op in (metadata.get("conditional_negative_ops") or []) if isinstance(op, dict)],
+            "slots": [dict(slot) for slot in slots],
+        }
+
+    @staticmethod
+    def _ordered_delta(before: list[str], after: list[str]) -> tuple[list[str], list[str]]:
+        """순서를 지킨 다중집합 차이 - (더해진 것, 빠진 것)."""
+        from collections import Counter
+
+        def _minus(left: list[str], right: list[str]) -> list[str]:
+            remaining = Counter(right)
+            out = []
+            for tag in left:
+                if remaining[tag] > 0:
+                    remaining[tag] -= 1
+                else:
+                    out.append(tag)
+            return out
+
+        return _minus(after, before), _minus(before, after)
+
+    @classmethod
+    def _simulation_changes(cls, before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+        changes: list[dict[str, Any]] = []
+        for where in ("prefix", "main", "postfix"):
+            added, removed = cls._ordered_delta(before[where], after[where])
+            if added or removed:
+                changes.append({"where": where, "added": added, "removed": removed})
+        for op in after["neg_ops"][len(before["neg_ops"]):]:
+            changes.append({"where": "neg", "op": str(op.get("op") or "append"),
+                            "added": list(op.get("tags") or []), "removed": []})
+        for index in range(max(len(before["slots"]), len(after["slots"]))):
+            old = before["slots"][index] if index < len(before["slots"]) else {}
+            new = after["slots"][index] if index < len(after["slots"]) else {}
+            for field, where in (("prompt", f"char:{index + 1}"), ("uc", f"uc:{index + 1}")):
+                added, removed = cls._ordered_delta(split_tags_bracket_aware(str(old.get(field) or "")),
+                                                    split_tags_bracket_aware(str(new.get(field) or "")))
+                if added or removed:
+                    changes.append({"where": where, "added": added, "removed": removed})
+            if bool(old.get("active")) != bool(new.get("active")):
+                changes.append({"where": f"char:{index + 1}", "active": bool(new.get("active")),
+                                "added": [], "removed": []})
+        return changes
+
     def apply(
         self,
         context,
@@ -904,6 +933,7 @@ class HeadlessConditionalRuleEngine:
         *,
         max_passes: int = 1,
         stop_on_match: bool = False,
+        negative_only: bool = False,
     ):
         rules = self._parse_rules(rules_text)
         if not rules:
@@ -925,13 +955,27 @@ class HeadlessConditionalRuleEngine:
                     recorder = getattr(self.app_context, "session_cond_simulate", None)
                     if isinstance(recorder, list):
                         recorder.append(str(rule.get("original") or ""))
-                    prefix_tags, main_tags, postfix_tags = self._execute_action(
-                        scope_context,
-                        rule["action"],
-                        prefix_tags,
-                        main_tags,
-                        postfix_tags,
+                    # Test Rules / Simulation 창이 '규칙마다 무엇을 바꿨나' 를 그린다 - **테스트 때만** 기록한다
+                    # (실제 생성 경로는 이 목록이 없어 스냅숏을 뜨지 않는다).
+                    steps = getattr(self.app_context, "session_cond_simulate_steps", None)
+                    before = (self._simulation_snapshot(scope_context, prefix_tags, main_tags, postfix_tags)
+                              if isinstance(steps, list) else None)
+                    action = rule["action"]
+                    is_negative = action.get("type") == "set_negative" or (
+                        action.get("type") == "append_to_list" and action.get("target") == "neg"
                     )
+                    if not negative_only or is_negative:
+                        prefix_tags, main_tags, postfix_tags = self._execute_action(
+                            scope_context, action, prefix_tags, main_tags, postfix_tags,
+                        )
+                    if before is not None:
+                        after = self._simulation_snapshot(scope_context, prefix_tags, main_tags, postfix_tags)
+                        steps.append({
+                            "pass": _pass_index + 1,
+                            "rule": str(rule.get("original") or ""),
+                            "condition": str(rule.get("condition") or ""),
+                            "changes": self._simulation_changes(before, after),
+                        })
                     matched = True
                     if stop_on_match:
                         break
@@ -971,7 +1015,12 @@ class ConditionalPromptHeadlessHook:
         override = getattr(self.app_context, "session_cond_override", None)
         return override if isinstance(override, dict) else None
 
-    def _active_settings(self) -> dict[str, Any] | None:
+    def _active_settings(self, mode: str | None = None) -> dict[str, Any] | None:
+        # Wire-Flow 모드가 켜져 있으면 조건부 프롬프트는 일시 해제(사용자 지시 2026-10-31) - 생성 · 직접 네거티브 모두.
+        from core.wireflow_store import wireflow_mode_on
+
+        if wireflow_mode_on(self.app_context):
+            return None
         override = self._session_override()
         if override is not None:
             if not override.get("enabled"):
@@ -990,7 +1039,7 @@ class ConditionalPromptHeadlessHook:
                 "active_preset": None,
             }
 
-        settings = self._store.collect_settings()
+        settings = self._store.collect_settings(mode)
         if not settings.get("enabled"):
             return None
         editor_mode = str(settings.get("editor_mode") or "legacy")
@@ -1011,6 +1060,47 @@ class ConditionalPromptHeadlessHook:
         if middle_controller is None or not hasattr(middle_controller, "get_module_instance"):
             return None
         return middle_controller.get_module_instance("PromptListModifierModule")
+
+    def direct_negative_ops(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Evaluate current request text only, with no stale Random/character context.
+
+        Non-negative matches still honor stop_on_match, but cannot rewrite the
+        prompt or introduce new conditions. Source-row/rating predicates have no
+        inherited sample. Wildcards expand only inside matched negative actions.
+        """
+        from types import SimpleNamespace
+        import pandas as pd
+        from core.auto_generation_flags import is_special_request
+        from core.prompt_context import PromptContext
+
+        # Enhance, previews, and composed/special requests own their payloads.
+        if is_special_request(params):
+            return []
+        settings = self._active_settings(params.get("api_mode"))
+        if settings is None:
+            return []
+        rules_key = "rules_v2" if settings.get("editor_mode") == "v2" else "rules"
+        rules = str(settings.get(rules_key) or "")
+        if getattr(self.app_context, "wildcard_manager", None) is None and any(token in rules for token in ("__", "<", "$")):
+            from core.headless_random_prompt_service import HeadlessRandomPromptService
+            HeadlessRandomPromptService(self.app_context)._ensure_wildcard_manager()
+        # This facade deliberately has no live character frames or simulation recorder.
+        scope_app = SimpleNamespace(wildcard_manager=getattr(self.app_context, "wildcard_manager", None))
+        engine = HeadlessConditionalRuleEngine(scope_app)
+        characters = (params.get("characters") or []) if params.get("api_mode") == "NAI" else []
+        if not isinstance(characters, list):
+            characters = []
+        context = PromptContext(
+            source_row=pd.Series(dtype=object), settings={},
+            main_tags=engine._flatten_tag_elements([str(params.get("input") or "")]),
+            metadata={"_conditional_character_slots": [
+                {"prompt": str(prompt or ""), "uc": "", "active": bool(str(prompt or "").strip())}
+                for prompt in characters if isinstance(prompt, str)
+            ]},
+        )
+        options = settings.get("engine_options") or {}
+        engine.apply(context, rules, negative_only=True, **options)
+        return context.metadata.get("conditional_negative_ops", [])
 
     def execute_pipeline_hook(self, context):
         active_settings = self._active_settings()

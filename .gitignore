@@ -44,6 +44,9 @@ app/electron/node_modules/
 # vendored tarball + lockfile, then staged into resources/progrok-runtime. The
 # node_modules is a build product (like the python runtime) — not committed.
 app/electron/grok-runtime/node_modules/
+# llama.cpp 엔진(Assist · Boost): 릴리즈는 tools/stage_llama_runtime.py 가 동봉하고, 소스 체크아웃은
+# 앱 안 [엔진 받기](core/llama_engine_install.py)가 여기에 푼다 — 빌드 산출물이라 커밋하지 않는다.
+runtime/llama/
 release_package/
 release_package*/
 
@@ -60,6 +63,9 @@ release_package*/
 
 # Playwright MCP browser-test artifacts (console/page logs, regenerated per run)
 .playwright-mcp/
+
+# Codex 위임이 남기는 중간산물(패치·감사 산출물). 돌릴 때마다 쌓인다 - 저장소에는 넣지 않는다.
+codex_out/
 
 # 단위 테스트 / 커버리지 보고서
 htmlcov/
@@ -188,6 +194,12 @@ data/artist_thumbnail_naid5f.json
 data/artist_thumbnail_anima.json
 data/artist_thumbnail_anima_bucket2.json
 data/artist_thumbnail_anima_bucket3.json
+data/artist_thumbnail_naid5_6333_165.json
+data/artist_thumbnail_naid5_164_84.json
+data/artist_thumbnail_naid5_83_wip.json
+data/artist_thumbnail_naid5_49_wip.json
+data/artist_thumbnail_naid5_stylish_wip.json
+data/artist_thumbnail_naid5_33000_55000_curated.json
 GEMINI.md
 *.md
 !AGENTS.md
@@ -266,3 +278,11 @@ data/tag_combo/
 # 레포에는 넣지 않는다.
 build_tags_increment/
 
+# Event Map classification audit/intermediate data; compact subcategories are bundled.
+/data/event_map_category_mapping.json
+
+
+# Danbooru 태그 스냅숏 (hlibr/danbooru-tag-metadata-snapshot, 2026-04-08) - 63MB, 로컬 참조 데이터. 배포 여부는 미정
+data/danbooru_tag_snapshot/
+# Danbooru 위키 스냅숏 (tag_groups 라이브 2026-10-14 + HF dartags/danbooru-wiki-2609) - 62MB, 이벤트 맵 계층 조사용. 배포 안 함
+data/danbooru_wiki_snapshot/

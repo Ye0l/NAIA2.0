@@ -42,7 +42,7 @@ const APP_ICON = path.join(__dirname, "..", "assets", "naia.ico");
 // stays release-feed driven even in source mode — it does NOT see commit-level
 // drift; updateState.sourceMode only switches the banner to git-pull guidance
 // for release-tag notifications. If future02 is ever force-merged into/renamed
-// to main, revise every update touchpoint together: all four run_NAIA_*
+// to main, revise every update touchpoint together: all six run_NAIA_*
 // launchers, the source-mode banner guidance (updateBannerControls.mjs), and
 // existing clones' upstream branches.
 const UPDATE_REPO = "DNT-LAB/NAIA2.0";
@@ -239,6 +239,7 @@ const APP_WINDOW_BOUNDS = Object.freeze({
 let mainWindow = null;
 let backendProcess = null;
 let backendState = "stopped";
+let shutdownFlushState = "idle";   // 종료 전 저장: idle -> pending(기다리는 중 - 어떤 quit 도 막는다) -> done
 let backendPort = readPort(process.env.NAIA_BACKEND_PORT, DEFAULT_PORT);
 let backendUrl = buildRemoteUrl(backendPort);
 let backendLogs = [];
@@ -1014,6 +1015,9 @@ function httpJsonRequest(targetUrl, options = {}) {
     }, (res) => {
       let body = "";
       res.setEncoding("utf8");
+      // 응답이 중간에 끊기면 end 가 안 와서 영영 안 끝났다(Codex) - 끊김 · 오류도 거절로 끝낸다.
+      res.on("aborted", () => reject(new Error(`Response aborted: ${targetUrl}`)));
+      res.on("error", reject);
       res.on("data", (chunk) => {
         body += chunk;
       });
@@ -1849,6 +1853,21 @@ async function waitForOwnedProcessesToExit(entries, timeoutMs = 12000) {
   return alive;
 }
 
+// 종료 전 저장(사용자 2026-10-18): 백엔드를 끄기 **전에** 저장을 시키고 답을 기다린다(최대 8초).
+// stopBackend 는 taskkill /F 라 파이썬의 종료 정리가 돌지 않는다. 실패 · 시간 초과여도 호출부는 그대로 끈다.
+async function prepareBackendShutdown() {
+  if (!backendProcess || backendState !== "ready" || !backendUrl) return;
+  try {
+    // 전체 시한 - 소켓 시한만으로는 끊긴 응답을 못 건진다(Codex). 시한이 지나면 저장을 포기하고 끈다.
+    await Promise.race([
+      httpJsonRequest(`${backendUrl}/api/session/prepare-shutdown`, { method: "POST", timeoutMs: 8000 }),
+      delay(9000).then(() => { throw new Error("prepare-shutdown deadline"); }),
+    ]);
+  } catch (error) {
+    appendBackendLog("shell", `prepare-shutdown failed: ${error && error.message ? error.message : error}`);
+  }
+}
+
 function stopBackend() {
   if (!backendProcess) {
     return;
@@ -2053,6 +2072,27 @@ function isMainWebContents(webContents) {
   );
 }
 
+function zoomState(factor) {
+  return { factor, min: ZOOM_MIN, max: ZOOM_MAX, step: ZOOM_STEP, default: ZOOM_DEFAULT };
+}
+
+// 설정 화면(Settings > UI 확대 · 축소)의 슬라이더가 따라오게 알린다 - Ctrl+휠 · Ctrl+± · Ctrl+0 ·
+// fit-width · 슬라이더 어느 길로 바뀌든 여기 한 곳을 거친다.
+function notifyMainZoom(factor) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send("naia:zoom-changed", zoomState(factor));
+  } catch (_error) {}
+}
+
+function currentMainZoom() {
+  let factor = loadZoomFactor();
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) factor = clampZoom(mainWindow.webContents.getZoomFactor());
+  } catch (_error) {}
+  return factor;
+}
+
 function applyMainWindowZoom() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try {
@@ -2073,7 +2113,11 @@ function adjustZoom(webContents, direction) {
   try {
     webContents.setZoomFactor(next);
   } catch (_error) {}
-  if (main) saveZoomFactor(next);
+  if (main) {
+    saveZoomFactor(next);
+    applyDanbooruViewBounds();
+    notifyMainZoom(next);
+  }
 }
 
 function resetZoom(webContents) {
@@ -2081,7 +2125,11 @@ function resetZoom(webContents) {
   try {
     webContents.setZoomFactor(1.0);
   } catch (_error) {}
-  if (isMainWebContents(webContents)) saveZoomFactor(1.0);
+  if (isMainWebContents(webContents)) {
+    saveZoomFactor(1.0);
+    applyDanbooruViewBounds();
+    notifyMainZoom(1.0);
+  }
 }
 
 ipcMain.on("naia:zoom-by", (event, direction) => {
@@ -2091,6 +2139,31 @@ ipcMain.on("naia:zoom-by", (event, direction) => {
 });
 
 ipcMain.on("naia:zoom-reset", (event) => resetZoom(event.sender));
+
+// 설정 화면의 슬라이더. 배율의 주인은 메인 창 하나다 - 읽기는 어느 창에나 메인 창의 것을 알려 준다.
+// 쓰기는 단계(ZOOM_STEP)에 맞추고 범위 안으로 들인 뒤, 단축키와 **같은 저장 · 같은 뒤처리**를 한다.
+// ⚠️ **쓰기는 메인 창이 청할 때만 받는다.** 이 preload 는 안에서 여는 팝업 창에도 실린다 - 그 창이 띄운
+//    바깥 웹 페이지가 `naiaShell.setZoom()` 으로 메인 창의 배율과 저장 파일을 바꿀 수 있었다(Codex 리뷰 2026-10-10).
+//    설정 화면은 메인 창에만 있다. (팝업 창 자신의 Ctrl+휠 배율은 예전 그대로 그 창의 것이다.)
+ipcMain.handle("naia:zoom-get", () => zoomState(currentMainZoom()));
+
+ipcMain.handle("naia:zoom-set", (event, value) => {
+  const requested = Number(value);
+  if (!mainWindow || mainWindow.isDestroyed() || !Number.isFinite(requested)
+      || !isMainWebContents(event && event.sender)) {
+    return { ok: false, ...zoomState(currentMainZoom()) };
+  }
+  const next = clampZoom(Math.round(requested / ZOOM_STEP) * ZOOM_STEP);
+  try {
+    mainWindow.webContents.setZoomFactor(next);
+  } catch (_error) {
+    return { ok: false, ...zoomState(currentMainZoom()) };
+  }
+  saveZoomFactor(next);
+  applyDanbooruViewBounds();
+  notifyMainZoom(next);
+  return { ok: true, ...zoomState(next) };
+});
 
 // Automation 완료 등 백그라운드 작업이 끝나면 작업표시줄 버튼을 깜빡여(Windows 노란불)
 // 사용자 주의를 끈다. 창이 이미 포커스면 불필요하므로 비활성(다른 창/최소화)일 때만 깜빡인다.
@@ -2114,6 +2187,20 @@ function attachZoomKeyboard(targetWindow) {
       resetZoom(targetWindow.webContents);
       event.preventDefault();
     }
+  });
+}
+
+// Ctrl+Shift+R = 캐시를 무시하고 새로고침(사용자 요청 2026-09-24). 메뉴를 숨기면(포터블 · 소스
+// 런처의 NAIA_ELECTRON_HIDE_MENU) Electron 기본 메뉴의 Force Reload 단축키도 함께 사라져, 프론트를
+// 고친 뒤 창을 새로 불러올 길이 없었다. 메뉴가 보일 때는 preventDefault 가 메뉴 쪽을 막아 두 번
+// 불리지 않는다. 한글 입력 중에는 key 가 'R' 이 아니라서 물리 키(code)로도 본다.
+function attachReloadKeyboard(targetWindow) {
+  targetWindow.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || input.isAutoRepeat) return;
+    if (!(input.control || input.meta) || !input.shift || input.alt) return;
+    if (input.code !== "KeyR" && String(input.key || "").toLowerCase() !== "r") return;
+    event.preventDefault();
+    targetWindow.webContents.reloadIgnoringCache();
   });
 }
 
@@ -2152,6 +2239,7 @@ function createMainWindow() {
   mainWindow.on("closed", () => {
     danbooruView = null;
     danbooruViewAttached = false;
+    danbooruCssRect = null;
     danbooruWarmupState = "idle";
     mainWindow = null;
   });
@@ -2177,6 +2265,7 @@ function createMainWindow() {
   // (v2.0.18 regression). Deferring lets the first frame paint + show before we zoom.
   mainWindow.webContents.on("did-finish-load", () => setTimeout(() => applyMainWindowZoom(), 0));
   attachZoomKeyboard(mainWindow);
+  attachReloadKeyboard(mainWindow);
   preventBackNavigation(mainWindow);
 
   loadMaintenance("loading", "Starting NAIA backend...");
@@ -2258,6 +2347,9 @@ function appIconPath() {
 // they fall back to the JSON query/Load path in danbooruTab.mjs.
 let danbooruView = null;
 let danbooruViewAttached = false;
+// 렌더러가 마지막으로 알려 준 웹 칸 자리(**CSS px** + 가림 여부). 배율이 바뀌면 이것을 새 배율로 다시 넣는다 -
+// 렌더러의 다음 보고를 기다리지 않는다(떠 있는 창은 배율이 바뀌어도 CSS 자리가 그대로라 보고할 것이 없을 수 있다).
+let danbooruCssRect = null;
 const DANBOORU_HOSTS = new Set(["danbooru.donmai.us", "www.danbooru.donmai.us"]);
 const DANBOORU_POST_RE = /danbooru\.donmai\.us\/posts\/(\d+)/;
 const DANBOORU_HOME_URL = "https://danbooru.donmai.us/";
@@ -2333,13 +2425,65 @@ function resolveDanbooruUrl(text) {
   }
 }
 
-function roundRect(rect) {
+function finiteNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+}
+
+// 렌더러는 웹 칸 자리를 getBoundingClientRect 로 재서 **CSS px** 로 보낸다. 그런데 WebContentsView.setBounds 는
+// 창 내용 영역의 **DIP** 를 받는다. 앱 화면 배율(Ctrl+휠 · Ctrl+± · Ctrl+0 · fit-width)이 1.0 이 아니면
+// 1 CSS px = 배율 DIP 라서, 그대로 넣으면 배율 1.2 에서는 뷰가 자리보다 작고 왼쪽 위로 쏠리고, 0.8 에서는 자리를
+// 넘쳐 오른쪽 태그 칸을 덮었다(사용자 제보 2026-09-30. 실측 - 배율 1.2: 자리 DIP 20,172 771x606 <- 뷰 17,144
+// 642x505 / 배율 0.8: 자리 13,115 893x670 <- 뷰 17,144 1116x837).
+// 모서리를 따로 반올림한다 - 폭 · 높이를 따로 반올림하면 오른쪽 · 아래 끝이 1px 씩 어긋난다.
+function danbooruViewBounds(rect, zoomFactor) {
+  const zoom = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+  const x = finiteNumber(rect && rect.x);
+  const y = finiteNumber(rect && rect.y);
+  const width = Math.max(0, finiteNumber(rect && rect.width));
+  const height = Math.max(0, finiteNumber(rect && rect.height));
+  const left = Math.round(x * zoom);
+  const top = Math.round(y * zoom);
   return {
-    x: Math.round(Number(rect && rect.x) || 0),
-    y: Math.round(Number(rect && rect.y) || 0),
-    width: Math.max(0, Math.round(Number(rect && rect.width) || 0)),
-    height: Math.max(0, Math.round(Number(rect && rect.height) || 0)),
+    x: left,
+    y: top,
+    width: Math.max(0, Math.round((x + width) * zoom) - left),
+    height: Math.max(0, Math.round((y + height) * zoom) - top),
   };
+}
+
+function rememberDanbooruRect(rect) {
+  danbooruCssRect = {
+    x: finiteNumber(rect && rect.x),
+    y: finiteNumber(rect && rect.y),
+    width: Math.max(0, finiteNumber(rect && rect.width)),
+    height: Math.max(0, finiteNumber(rect && rect.height)),
+    // 떠 있는 창 위로 다른 창 · 모달이 올라와 웹 칸을 덮었다(렌더러가 hit test 로 잰다). 네이티브 뷰는
+    // 모든 HTML 위에 그려지므로 그동안은 숨겨야 덮은 쪽이 보이고 눌린다.
+    hidden: !!(rect && rect.hidden),
+  };
+}
+
+function mainZoomFactor() {
+  try {
+    const zoom = mainWindow.webContents.getZoomFactor();
+    if (Number.isFinite(zoom) && zoom > 0) {
+      return zoom;
+    }
+  } catch (_error) {}
+  return loadZoomFactor();
+}
+
+// 마지막 CSS 자리를 **지금 배율**로 바꿔 넣는다. 붙이기 · 자리 보고 · 배율 변경이 모두 여기로 온다.
+function applyDanbooruViewBounds() {
+  if (!danbooruView || !danbooruViewAttached || !danbooruCssRect || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  danbooruView.setBounds(danbooruViewBounds(danbooruCssRect, mainZoomFactor()));
+  if (typeof danbooruView.setVisible === "function") {
+    danbooruView.setVisible(!danbooruCssRect.hidden);
+  }
+  return true;
 }
 
 function sendDanbooruNav() {
@@ -2438,6 +2582,51 @@ async function maybeAdvanceDanbooruWarmup() {
   }
 }
 
+// 단부루 뷰가 사용자의 브라우저를 여는 길은 이 하나뿐이다.
+//
+// 2026-11-05 제보: Danbooru 점검 페이지 안의 디스코드 위젯 iframe(discordapp.com/widget)이
+// discord.com/widget 으로 301 리다이렉트되자, 하위 프레임 리다이렉트까지 잡던 가드가 그것을
+// "허용 목록 밖 이동" 으로 보고 외부 브라우저로 열었다. 페이지가 주기적으로 다시 읽힐 때마다
+// 탭 둘이 새로 떴고, 창을 닫아도 뷰는 살아 있어 NAIA 를 끌 때까지 계속됐다.
+// 그래서 (1) 창이 보이고 있을 때만 (2) 아무 주소든 1.5초에 하나 (3) 같은 주소는 10초에 하나만 연다.
+const DANBOORU_EXTERNAL_MIN_GAP_MS = 1500;
+const DANBOORU_EXTERNAL_SAME_URL_MS = 10000;
+let danbooruLastExternal = { url: "", at: 0 };
+
+function danbooruViewIsShown() {
+  return !!(danbooruView && danbooruViewAttached && danbooruCssRect && !danbooruCssRect.hidden);
+}
+
+function openDanbooruExternal(url) {
+  if (!isHttpLikeUrl(url) || !danbooruViewIsShown()) {
+    return false;
+  }
+  const now = Date.now();
+  const since = now - danbooruLastExternal.at;
+  if (since < DANBOORU_EXTERNAL_MIN_GAP_MS
+      || (url === danbooruLastExternal.url && since < DANBOORU_EXTERNAL_SAME_URL_MS)) {
+    return false;
+  }
+  danbooruLastExternal = { url, at: now };
+  try {
+    const pending = shell.openExternal(url);
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch (_error) {}
+  return true;
+}
+
+// will-navigate / will-redirect 가 메인 프레임 것인지. Electron 42 는 event 에 isMainFrame 을 싣고,
+// 옛 위치 인자(url, isInPlace, isMainFrame, ...)도 아직 준다.
+function isDanbooruMainFrameEvent(event, positionalIsMainFrame) {
+  if (event && typeof event.isMainFrame === "boolean") {
+    return event.isMainFrame;
+  }
+  if (typeof positionalIsMainFrame === "boolean") {
+    return positionalIsMainFrame;
+  }
+  return true;
+}
+
 function ensureDanbooruView() {
   if (danbooruView) {
     return danbooruView;
@@ -2456,8 +2645,8 @@ function ensureDanbooruView() {
       const host = new URL(url).hostname.toLowerCase();
       if (DANBOORU_VIEW_HOSTS.has(host)) {
         wc.loadURL(url);
-      } else if (isHttpLikeUrl(url)) {
-        shell.openExternal(url);
+      } else {
+        openDanbooruExternal(url);
       }
     } catch (_error) {}
     return { action: "deny" };
@@ -2465,7 +2654,12 @@ function ensureDanbooruView() {
   // Keep the embedded view strictly on http(s) danbooru/safebooru.donmai.us — reject
   // other schemes (javascript:/file:/…) and off-allowlist server redirects. safebooru
   // is allowed because the Cloudflare warm-up hop redirects within its own host.
-  const guardNavigation = (event, url) => {
+  // 잠그는 것은 **메인 프레임**뿐이다 - 페이지 안 iframe(디스코드 위젯 · 광고 등)의 이동은 그 페이지의
+  // 일이다. 서버 리다이렉트는 사용자가 누른 것이 아니므로 막기만 하고 외부 브라우저로 열지 않는다.
+  const guardNavigation = (kind) => (event, url, _isInPlace, positionalIsMainFrame) => {
+    if (!isDanbooruMainFrameEvent(event, positionalIsMainFrame)) {
+      return;
+    }
     let allowed = false;
     try {
       const parsed = new URL(url);
@@ -2476,13 +2670,13 @@ function ensureDanbooruView() {
     }
     if (!allowed) {
       event.preventDefault();
-      if (isHttpLikeUrl(url)) {
-        shell.openExternal(url);
+      if (kind === "navigate") {
+        openDanbooruExternal(url);
       }
     }
   };
-  wc.on("will-navigate", guardNavigation);
-  wc.on("will-redirect", guardNavigation);
+  wc.on("will-navigate", guardNavigation("navigate"));
+  wc.on("will-redirect", guardNavigation("redirect"));
   wc.on("did-navigate", () => sendDanbooruNav());
   wc.on("did-navigate-in-page", () => sendDanbooruNav());
   // Cloudflare 워밍업 진행: 각 로드 완료마다 챌린지 통과 여부를 확인하고, safebooru
@@ -2531,7 +2725,8 @@ function attachDanbooruView(rect) {
     mainWindow.contentView.addChildView(view);
     danbooruViewAttached = true;
   }
-  view.setBounds(roundRect(rect));
+  rememberDanbooruRect(rect);
+  applyDanbooruViewBounds();
   if (!view.webContents.getURL()) {
     // Cold 로드: danbooru 직접 접속이 (한국에서) 막히므로 safebooru 로 먼저 붙어
     // Cloudflare 를 통과시키고, 정상 페이지 확인 후 maybeAdvanceDanbooruWarmup 이
@@ -2549,6 +2744,7 @@ function detachDanbooruView() {
     mainWindow.contentView.removeChildView(danbooruView);
   }
   danbooruViewAttached = false;
+  danbooruCssRect = null;
 }
 
 // The danbooru view drives the MAIN window overlay; only the trusted main-window
@@ -2573,7 +2769,8 @@ ipcMain.handle("naia:danbooru-detach", (event) => {
 });
 ipcMain.handle("naia:danbooru-set-bounds", (event, rect) => {
   if (isDanbooruSender(event) && danbooruView && danbooruViewAttached) {
-    danbooruView.setBounds(roundRect(rect));
+    rememberDanbooruRect(rect);
+    applyDanbooruViewBounds();
   }
   return true;
 });
@@ -2643,6 +2840,7 @@ ipcMain.handle("naia:restart-backend", async () => {
   // (maintenance.html, dataMigrationPanel, smoke_electron_cdp's
   // "navigated or closed" handler) tolerates it.
   loadMaintenance("loading", "NAIA 재시작 중...");
+  await prepareBackendShutdown();   // 재시작도 저장을 거친다(Codex P2)
   stopBackend();
   // Wait for the old process to actually exit (its 'exit' handler clears
   // ``backendProcess``) before spawning the replacement. The previous fixed
@@ -2831,12 +3029,22 @@ ipcMain.handle("naia:fit-width", (_event, cssWidth) => {
     zoomed = true;
     cur = cssNow();
   }
+  if (zoomed) {
+    applyDanbooruViewBounds();
+    notifyMainZoom(cur.zoom);
+  }
   return { ok: cur.css >= need, need, cssWidth: cur.css, zoom: cur.zoom, resized, zoomed,
            before: before.css };
 });
-ipcMain.handle("naia:pick-directory", async () => {
+ipcMain.handle("naia:pick-directory", async (_event, request) => {
   const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0] || null;
-  const options = { properties: ["openDirectory"], title: "이전 NAIA2.0 데이터 폴더 선택" };
+  // 부르는 화면이 제목 · 처음 열 위치를 줄 수 있다(ANIMA 모델 경로 09-28). 안 주면 예전 그대로(데이터 이전).
+  const title = request && typeof request.title === "string" && request.title.trim()
+    ? request.title.trim().slice(0, 80) : "이전 NAIA2.0 데이터 폴더 선택";
+  const options = { properties: ["openDirectory"], title };
+  if (request && typeof request.defaultPath === "string" && request.defaultPath.trim()) {
+    options.defaultPath = request.defaultPath.trim();
+  }
   const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
   if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
     return null;
@@ -3143,6 +3351,7 @@ async function stopOwnedProcessesForUpdate(timeoutMs = 12000) {
     { pid: grokLoginProcess && grokLoginProcess.pid, name: "Grok 로그인" },
   ].filter((entry) => entry.pid);
   stopGrokProxy();
+  await prepareBackendShutdown();   // 업데이트도 저장을 거친다(Codex P2)
   stopBackend();
   return waitForOwnedProcessesToExit(tracked, timeoutMs);
 }
@@ -3306,8 +3515,24 @@ if (!lock) {
       createMainWindow();
     }
   });
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     quitting = true;
+    // 종료 전 저장 대기(사용자 2026-10-18): 백엔드는 아래 stopBackend 가 taskkill /F 로 끄므로 파이썬의 종료 정리가
+    // 돌지 않는다. 한 번만 종료를 미루고 저장을 시킨 뒤(최대 8초) 다시 quit 한다 - 실패 · 시간 초과여도 끈다.
+    // 저장을 기다리는 동안의 quit(창 닫기 등)은 모두 막는다 - 시작할 때 done 으로 두면 두 번째 quit 이 바로 끈다(Codex P2).
+    if (shutdownFlushState === "pending") {
+      event.preventDefault();
+      return;
+    }
+    if (shutdownFlushState === "idle" && backendProcess && backendState === "ready" && backendUrl) {
+      shutdownFlushState = "pending";
+      event.preventDefault();
+      prepareBackendShutdown().finally(() => {
+        shutdownFlushState = "done";
+        app.quit();
+      });
+      return;
+    }
     stopBackend();
     stopGrokProxy(); // Grok(제거 가능)
   });
@@ -3340,6 +3565,8 @@ module.exports.__test = {
   appIconPath,
   compareVersions,
   currentAppVersion,
+  danbooruViewBounds,
+  openDanbooruExternal,
   parseLatestRelease,
   parseChecksums,
   updatesRoot,

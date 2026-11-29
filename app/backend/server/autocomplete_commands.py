@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -13,6 +15,7 @@ from app.backend.server.preset_services import (
     expression_preset_service,
 )
 from app.backend.server.prompt_tools_routes import tag_lookup_info
+from app.backend.server.startup_work import background_cpu_slot
 from core.web_session_context import WebSessionContext
 from utils.translator import english_to_korean, korean_to_english
 
@@ -27,6 +30,7 @@ AUTOCOMPLETE_COMMAND_TYPES = {
     "autocomplete_wildcard",
     "autocomplete_chunk",
     "autocomplete_vibe_cluster",
+    "autocomplete_ref",
     "autocomplete_preset",
     "tag_lookup",
     "translate_text",
@@ -68,7 +72,62 @@ def _tag_data_roots(context: WebSessionContext) -> list[Path]:
     return roots
 
 
+_TAG_LOCK_CREATION = threading.Lock()
+
+
+def _tag_index_lock(context):
+    with _TAG_LOCK_CREATION:
+        lock = getattr(context, '_tag_index_init_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            context._tag_index_init_lock = lock
+        return lock
+
+
 def _ensure_kr_raw(context: WebSessionContext) -> dict[str, Any]:
+    # Fast Search sources and autocomplete can arrive together on a cold session.
+    with _tag_index_lock(context):
+        raw = getattr(context, "kr_tags_raw", None)
+        if isinstance(raw, dict) and raw:
+            return raw
+        _warming_step(context, +1)
+        try:
+            _try_restore_tag_cache_locked(context)
+            return _load_kr_raw_once(context)
+        finally:
+            _warming_step(context, -1)
+
+
+def _try_restore_tag_cache_locked(context) -> None:
+    """raw-first/검색-first가 같은 probe를 쓴다. 검증 전에는 context에 게시하지 않는다."""
+    if (getattr(context, "kr_tags_raw", None) or getattr(context, "runtime_paths", None) is None
+            or getattr(context, "_tag_cache_attempted", False)):
+        return
+    context._tag_cache_attempted = True
+    skip_read = getattr(context, "_tag_cache_skip_read", False)
+    context._tag_cache_skip_read = False
+    try:
+        from core.tag_index_disk_cache import fingerprint, read_cache
+        from core.named_entity_aliases import NamedEntityIndex
+
+        key = fingerprint(context.repo_root, _tag_data_roots(context))
+        context._tag_cache_fingerprint = key
+        if key is None or skip_read:
+            return
+        restored = read_cache(context.runtime_paths.cache_dir, key)
+        if restored is None:
+            return
+        raw, index = restored
+        named = NamedEntityIndex(raw)
+        context.kr_tags_raw = raw
+        context.autocomplete_state.kr_tags_loaded = bool(raw)
+        context.named_entity_index = named
+        context.tag_search_index = index
+    except Exception:
+        pass
+
+
+def _load_kr_raw_once(context: WebSessionContext) -> dict[str, Any]:
     """KR 병합 raw 레코드를 세션당 1회만 로드한다.
 
     tag_search_index / relation_ranker / browse_index 가 전부 이 raw 위에 빌드된다. 각자
@@ -78,12 +137,132 @@ def _ensure_kr_raw(context: WebSessionContext) -> dict[str, Any]:
     raw = getattr(context, "kr_tags_raw", None)
     if isinstance(raw, dict) and raw:
         return raw
-    from core.kr_tag_loader import load_kr_tag_records
+    from core.kr_tag_loader import TAG_LOADER_OPTIONS, load_kr_tag_records
 
-    result = load_kr_tag_records(context.repo_root, data_roots=_tag_data_roots(context))
+    result = load_kr_tag_records(context.repo_root, data_roots=_tag_data_roots(context), **TAG_LOADER_OPTIONS)
     context.kr_tags_raw = result.raw
     context.autocomplete_state.kr_tags_loaded = bool(result.raw)
+    if getattr(context, "_tag_cache_fingerprint", None) is not None:
+        context._tag_cache_raw = result.raw if result.raw and not getattr(result, "warnings", []) else None
     return result.raw if isinstance(result.raw, dict) else {}
+
+
+# ---- 색인을 뒤에서 만든다(lazy 로딩) ------------------------------------------------
+#
+# 자동완성 색인은 만드는 데 8초가 넘는다(09-27 실측, 개발 PC: 사전 2.9 + 검색 색인 5.3 + 이름 0.2). 그동안 들어온
+# 자동완성이 그 잠금을 기다리면 웹소켓 수신 루프가 통째로 멈춘다 - 그 창의 **다른 명령까지** 색인이 끝날 때까지
+# 안 읽힌다(기동 직후 '1g' 와 그 뒤의 가벼운 명령이 둘 다 9.6초). 그래서 만드는 중이면 기다리지 않고 '준비 중'
+# 으로 곧바로 답한다(`_pending_reply`). 태그 데이터 설치가 끝나면 비우기만 하던 것도 뒤에서 다시 만든다
+# (`reset_tag_index`) - 설치 직후 처음 친 자동완성이 재생성을 떠안던 것(사용자 제보: "약 15초 뒤 작동").
+
+_WARM_STATE_LOCK = threading.Lock()
+
+
+def _warming_count(context: WebSessionContext) -> int:
+    return int(getattr(context, "_tag_index_warming", 0) or 0)
+
+
+def _warming_step(context: WebSessionContext, delta: int) -> None:
+    with _WARM_STATE_LOCK:
+        context._tag_index_warming = max(0, _warming_count(context) + delta)
+
+
+def tag_index_warming(context: WebSessionContext) -> bool:
+    """색인을 뒤에서 만드는 **중**이고 아직 없는가. 만드는 사람이 없으면 False - 예전처럼 그 자리에서 만든다."""
+    if getattr(context, "tag_search_index", None) is not None:
+        return False
+    return _warming_count(context) > 0
+
+
+def build_tag_index(context: WebSessionContext) -> None:
+    """(블로킹) 자동완성 색인 + 이름 색인을 만든다. 도는 동안 '만드는 중' 표시를 켠다(기동 워밍업 · 뒤 스레드)."""
+    _warming_step(context, +1)
+    try:
+        ensure_tag_search_index(context)
+        from core.named_entity_aliases import ensure_named_entity_index
+
+        ensure_named_entity_index(context)
+    finally:
+        _warming_step(context, -1)
+
+
+def warm_tag_index_in_background(context: WebSessionContext) -> bool:
+    """색인을 뒤 스레드에서 만든다. 이미 있거나 만드는 스레드가 돌고 있으면 아무것도 안 한다."""
+    if getattr(context, "tag_search_index", None) is not None:
+        return False
+    with _WARM_STATE_LOCK:
+        thread = getattr(context, "_tag_index_warm_thread", None)
+        if thread is not None and thread.is_alive():
+            return False
+        thread = threading.Thread(target=_warm_quietly, args=(context,), daemon=True,
+                                  name="naia-tag-index-warm")
+        context._tag_index_warm_thread = thread
+        # 스레드가 뜨기 전에 들어온 질의도 '준비 중' 을 받게 - 표시는 여기서 켜고 스레드가 끈다.
+        context._tag_index_warming = _warming_count(context) + 1
+    thread.start()
+    return True
+
+
+def _warm_quietly(context: WebSessionContext) -> None:
+    try:
+        with background_cpu_slot(context):
+            build_tag_index(context)
+    except Exception as exc:  # noqa: BLE001 - 뒤에서 도는 준비가 앱을 죽이면 안 된다
+        print(f"Headless Remote: tag index warm failed - {ascii(str(exc))}", flush=True)
+    finally:
+        _warming_step(context, -1)          # warm_tag_index_in_background 가 켠 몫
+
+
+def reset_tag_index(context: WebSessionContext) -> None:
+    """태그 데이터가 바뀌었다(설치 완료) - 색인을 비우고 **뒤에서 다시 만든다**.
+
+    ⚠️ 잠금 안에서 비운다 - 만들던 것이 끝난 뒤에 비워야 옛 색인이 새로 비운 자리를 덮지 않는다.
+    """
+    with _tag_index_lock(context):
+        context.tag_search_index = None
+        context.kr_tags_raw = {}
+        context._tag_cache_skip_read = True
+        context._tag_cache_attempted = False
+        context._tag_cache_fingerprint = None
+        context._tag_cache_raw = None
+        state = getattr(context, "autocomplete_state", None)
+        if state is not None:
+            state.kr_tags_loaded = False
+    warm_tag_index_in_background(context)
+
+
+_INDEX_REPLY_TYPES = {
+    "autocomplete": "autocomplete_result",
+    "autocomplete_translate": "autocomplete_result",
+    "tag_filter_ac": "tag_filter_ac_result",
+}
+
+
+def _pending_reply(context: WebSessionContext, command_type: str, command: dict[str, Any],
+                   query: str) -> dict[str, Any] | None:
+    """색인을 뒤에서 만드는 중이면 곧바로 보낼 '준비 중' 답. 아니면 None(예전 길 그대로).
+
+    응답 타입은 원래 것 그대로다 - 새 타입을 만들면 웹 스모크 계약(타입을 차례로 센다)이 밀린다.
+    """
+    if command_type in _INDEX_REPLY_TYPES:
+        if not tag_index_warming(context):
+            return None
+        payload: dict[str, Any] = {"type": _INDEX_REPLY_TYPES[command_type], "query": query,
+                                   "results": [], "pending": True}
+        if command_type == "autocomplete_translate":
+            payload["translated_query"] = ""          # 화면이 번역 응답으로 알아보고 대기 표시를 푼다
+            request_id = str(command.get("requestId") or command.get("request_id") or "")
+            if request_id:
+                payload["requestId"] = request_id
+        return payload
+    if command_type == "tag_lookup":
+        # 태그 카드는 사전(raw)만 있으면 된다 - 검색 색인까지 기다리지 않는다. 사전이 아직이면 tag_lookup_info 가
+        # 잠금 없이 사전 전체를 **따로 한 번 더** 읽는다(워밍업과 같은 일을 두 번).
+        raw = getattr(context, "kr_tags_raw", None)
+        if (isinstance(raw, dict) and raw) or _warming_count(context) <= 0:
+            return None
+        return {"type": "tag_lookup_result", "tag": str(command.get("tag") or ""), "pending": True}
+    return None
 
 
 def ensure_tag_search_index(context: WebSessionContext):
@@ -92,10 +271,49 @@ def ensure_tag_search_index(context: WebSessionContext):
         return index
     from core.tag_search_index import TagSearchIndex
 
-    raw = _ensure_kr_raw(context)
-    index = TagSearchIndex.from_raw_tag_records(raw)
-    context.tag_search_index = index
-    return index
+    with _tag_index_lock(context):
+        index = getattr(context, "tag_search_index", None)
+        if index is not None:
+            return index
+        _warming_step(context, +1)
+        try:
+            raw = _ensure_kr_raw(context)
+            index = getattr(context, "tag_search_index", None)
+            if index is not None:
+                return index
+            cacheable = getattr(context, "_tag_cache_raw", None) is raw
+            descriptions = _reviewed_descriptions(context, force_reload=cacheable)
+            index = TagSearchIndex.from_raw_tag_records(raw, description_overrides=descriptions)
+            context.tag_search_index = index
+            if raw and getattr(context, "_tag_cache_raw", None) is raw:
+                try:
+                    from core.tag_index_disk_cache import schedule_write
+
+                    schedule_write(context, context._tag_cache_fingerprint, raw, index,
+                                   partial(background_cpu_slot, context))
+                except Exception:
+                    pass
+            return index
+        finally:
+            _warming_step(context, -1)
+
+
+def _reviewed_descriptions(context: WebSessionContext, *, force_reload: bool = False) -> dict[str, str] | None:
+    """태그 카드와 같은 대표 한국어 설명(관계 팩의 `ko`, Codex 검토판)을 검색 색인에도 쓴다(사용자 지정 2026-09-27).
+
+    실측(2026-09-27): 자동완성은 기존 한국어 키워드 top6 298/300 그대로, 설명만으로 끼는 결과도 늘지 않았다.
+    Fast Search 는 빈도순이라 설명에 스친 흔한 태그가 앞을 채웠다 - 그건 `search_substring` 이 설명에만 걸린
+    태그를 뒤로 미는 것으로 막는다. 팩이 없으면 None(사전 설명 그대로).
+    """
+    try:
+        from core.tag_relation_pack import load_pack
+
+        ko = load_pack(_tag_data_roots(context), force_reload=force_reload).get("ko")
+    except Exception:
+        if force_reload:
+            context._tag_cache_raw = None
+        return None
+    return ko if isinstance(ko, dict) and ko else None
 
 
 def _autocomplete_row(result: Any) -> dict[str, Any]:
@@ -288,7 +506,7 @@ def search_kr_tags(context: WebSessionContext, query: str, limit: int = 20) -> l
         cats = {"artist"}
         q = normalize_search_query(q[1:])
     else:
-        for prefix in ("artist:", "character:"):
+        for prefix in ("artist:", "character:", "copyright:"):
             if q.startswith(prefix):
                 cats = {prefix[:-1]}
                 q = normalize_search_query(q[len(prefix):])
@@ -297,9 +515,16 @@ def search_kr_tags(context: WebSessionContext, query: str, limit: int = 20) -> l
         return []
     index = ensure_tag_search_index(context)
     rows = [_autocomplete_row(result) for result in index.search_autocomplete(q, limit=limit, cats=cats)]
+    from core.named_entity_aliases import ensure_named_entity_index, KINDS
+
+    # Exact names outrank description/category hits (란마 must not start with
+    # a style tag). Keep homonyms as separate candidates; never auto-pick one.
+    named = ensure_named_entity_index(context).search(q, categories=cats or KINDS, limit=limit)
+    named_tags = {row['tag'] for row in named}
+    rows = [*named, *(row for row in rows if row['tag'] not in named_tags)][:limit]
     if len(rows) < limit and re.search(r"[가-힣ㄱ-ㅎㅏ-ㅣ]", raw_query):
         seen = {row["tag"] for row in rows}
-        for result in index.search_metadata_fallback(q, limit=limit, exclude_noisy_categories=True):
+        for result in index.search_metadata_fallback(q, limit=limit, cats=cats, exclude_noisy_categories=True):
             row = _autocomplete_row(result)
             if row["tag"] in seen:
                 continue
@@ -419,7 +644,11 @@ def _has_hangul_text(text: str) -> bool:
     return bool(re.search(r"[가-힣ㄱ-ㅎㅏ-ㅣ]", str(text or "")))
 
 
-def _translate_autocomplete_query(context: WebSessionContext, query: str) -> str:
+def _translate_autocomplete_query(context: WebSessionContext, query: str, label: str = "autocomplete") -> str:
+    """한글 질의를 영어로(실패하면 ''). `label` 은 번역 기록에 남는 호출 자리 이름이다.
+
+    자동완성과 E621 연구모듈 검색이 같은 캐시 · 같은 백오프를 쓴다 - 무료 번역 엔드포인트는 IP 단위로 막는다.
+    """
     from core.tag_search_index import normalize_search_query
 
     normalized = normalize_search_query(query)
@@ -434,7 +663,7 @@ def _translate_autocomplete_query(context: WebSessionContext, query: str) -> str
         return str(cached)
     from core.translation_history import translation_context
 
-    with translation_context("autocomplete"):
+    with translation_context(label):
         translated = normalize_search_query(korean_to_english(normalized) or "")
     failed = not translated
     if not translated or _has_hangul_text(translated) or translated == normalized:
@@ -473,11 +702,37 @@ def _translation_hint_row(translated: str) -> dict[str, Any]:
     }
 
 
+def _translated_match_row(row: dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    item["_translated"] = True
+    item.setdefault("candidateType", "tag_translated")
+    item.setdefault("source", "translation_search")
+    item.setdefault("confidence", 0.75)
+    item.setdefault("insertPolicy", "default")
+    candidate = dict(item.get("candidate") or {})
+    candidate.setdefault("type", item["candidateType"])
+    candidate.setdefault("source", item["source"])
+    candidate.setdefault("confidence", item["confidence"])
+    candidate.setdefault("insertPolicy", item["insertPolicy"])
+    item["candidate"] = candidate
+    return item
+
+
 def search_kr_tags_with_translation(
     context: WebSessionContext,
     query: str,
     limit: int = 20,
 ) -> tuple[list[dict[str, Any]], str]:
+    """한글 질의의 **두 번째 응답**(600ms 뒤). 번역은 보태기만 하고 한글 결과를 밀어내지 않는다.
+
+    ⚠️ 예전에는 번역어의 후보를 **맨 앞**에 두고 한글 결과를 뒤로 밀어 상한에서 잘랐다.
+       번역기는 고유명을 음차하므로(`클레`->`cle`) 잠깐 보이던 `klee (genshin impact)` 가
+       `cleffa` · `cleavage` 로 통째로 바뀌었다(제보 2026-09-26). 번역기가 08-29 까지
+       죽어 있어 그 전엔 드러나지 않았다.
+    실측(한글 30낱말): 번역어가 실제 태그인 24건 중 23건은 이미 한글 결과에 있었고,
+    태그가 아닌 5건은 접두 잡음만 보탰다. 그래서 번역은 **정확히 그 태그**만 보탠다.
+    한글이 아무것도 못 찾았을 때만 번역어의 후보 전체를 쓴다(번역이 유일한 길이다).
+    """
     from core.tag_search_index import normalize_search_query
 
     translated = _translate_autocomplete_query(context, query)
@@ -485,43 +740,103 @@ def search_kr_tags_with_translation(
     if not translated:
         return base_rows, ""
 
-    merged: dict[str, dict[str, Any]] = {}
-    rows: list[dict[str, Any]] = []
-
-    def add_row(row: dict[str, Any], *, translated_match: bool = False) -> None:
-        tag = str(row.get("tag") or "")
-        key = normalize_search_query(tag)
-        if not key or key in merged:
-            return
-        item = dict(row)
-        if translated_match:
-            item["_translated"] = True
-            item.setdefault("candidateType", "tag_translated")
-            item.setdefault("source", "translation_search")
-            item.setdefault("confidence", 0.75)
-            item.setdefault("insertPolicy", "default")
-            candidate = dict(item.get("candidate") or {})
-            candidate.setdefault("type", item["candidateType"])
-            candidate.setdefault("source", item["source"])
-            candidate.setdefault("confidence", item["confidence"])
-            candidate.setdefault("insertPolicy", item["insertPolicy"])
-            item["candidate"] = candidate
-        merged[key] = item
-        rows.append(item)
-
-    for row in search_kr_tags(context, translated, limit):
-        add_row(row, translated_match=True)
-    for row in base_rows:
-        add_row(row)
-
+    rows = [dict(row) for row in base_rows[:limit]]
+    seen = {normalize_search_query(str(row.get("tag") or "")) for row in rows}
     translated_key = normalize_search_query(translated)
-    if translated_key and translated_key not in merged:
-        hint_row = _translation_hint_row(translated)
-        if len(rows) >= limit:
-            rows = rows[:max(0, limit - 1)] + [hint_row]
-        else:
-            add_row(hint_row)
-    return rows[:limit], translated
+    translated_rows = search_kr_tags(context, translated, limit)
+    if rows:
+        translated_rows = [
+            row for row in translated_rows
+            if normalize_search_query(str(row.get("tag") or "")) == translated_key
+        ]
+    for row in translated_rows:
+        key = normalize_search_query(str(row.get("tag") or ""))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if len(rows) < limit:
+            rows.append(_translated_match_row(row))
+        elif key == translated_key:
+            # 진짜 태그라면 가장 약한 꼬리 자리를 받는다(한글 뜻 대체 검색이 거기 있다).
+            rows[-1] = _translated_match_row(row)
+    if translated_key and translated_key not in seen and len(rows) < limit:
+        rows.append(_translation_hint_row(translated))
+    return rows, translated
+
+
+# 와일드카드 본문 캐시: 경로 -> (mtime, 줄 목록). 파일이 바뀐 것만 다시 읽는다.
+_WILDCARD_LINE_CACHE: dict[str, tuple[float, list[str]]] = {}
+# 줄 앞의 가중치(`100:텍스트`). NAI 가중치(`100::`)는 아니다 - 규칙의 주인은 core/wildcard_manager.py 다.
+_WC_WEIGHT_RE = re.compile(r"^(\d+):(?!:)(.*)$")
+
+
+def _wildcard_lines(path: Path) -> list[str]:
+    key = str(path)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        _WILDCARD_LINE_CACHE.pop(key, None)
+        return []
+    hit = _WILDCARD_LINE_CACHE.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        raw = []
+    lines = []
+    for line in raw:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _WC_WEIGHT_RE.match(line)
+        lines.append((m.group(2).strip() or line) if m else line)
+    _WILDCARD_LINE_CACHE[key] = (mtime, lines)
+    return lines
+
+
+def search_wildcard_lines(context: WebSessionContext, query: str, limit: int = 12,
+                          per_file: int = 3) -> list[dict[str, Any]]:
+    """와일드카드 **본문**에서 찾는다 - 파일명이 아니라 줄 안의 글자.
+
+    `search_wildcards` 는 키 이름만 본다(자동완성이 `__키__` 를 넣는 길이라 그게 맞다).
+    Ctrl+F 는 "이 태그가 어느 와일드카드에 들어 있나" 를 묻는 자리라 본문을 봐야 한다(사용자 제보).
+    한 파일이 목록을 다 먹지 않도록 파일당 `per_file` 줄까지만 낸다.
+    """
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    try:
+        base = context._wildcard_base_dir()
+    except Exception:
+        return []      # 와일드카드 폴더를 못 찾으면 본문 결과만 없다 - 이름 검색은 계속 된다.
+    if base is None or not base.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in sorted(base.rglob("*.txt")):
+        try:
+            rel = path.relative_to(base).with_suffix("").as_posix()
+        except Exception:
+            continue
+        taken = 0
+        for line in _wildcard_lines(path):
+            if q not in line.lower():
+                continue
+            key = line.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"tag": line, "key": rel, "exact": line.lower() == q,
+                        "starts": line.lower().startswith(q)})
+            taken += 1
+            if taken >= per_file or len(out) >= limit * 4:
+                break
+        if len(out) >= limit * 4:
+            break
+    # 정확 일치 · 앞머리 일치 · 짧은 줄 순. 짧은 줄이 대개 태그 하나라 쓸모가 크다.
+    out.sort(key=lambda r: (not r["exact"], not r["starts"], len(r["tag"])))
+    return out[:limit]
 
 
 def search_wildcards(context: WebSessionContext, query: str, limit: int = 12) -> list[dict[str, Any]]:
@@ -702,6 +1017,22 @@ async def handle_autocomplete_command(
         return False
 
     query = str(command.get("query") or "")
+    if command_type == "autocomplete" and str(command.get("source") or "") == "e621":
+        # E621 연구모듈의 검색칸 - E621 사전에서만 찾는다(사용자 지정 2026-10-05). 공용 태그 색인을 쓰지 않으므로
+        # 그 색인이 아직 만들어지는 중이어도 기다리지 않는다. 한 사전만 찾으니 후보를 넉넉히 준다(화면이 긴 목록으로 보인다).
+        # 답에 source 를 실어, 화면이 메인 자동완성의 답과 섞지 않게 한다.
+        try:
+            limit = max(1, min(int(command.get("limit") or 12), 60))
+        except (TypeError, ValueError):
+            limit = 12
+        results = await run_in_thread(context._e621_event_service().autocomplete, query, limit)
+        await _send_json(ws, {"type": "autocomplete_result", "query": query, "results": results, "source": "e621",
+                              "requestId": str(command.get("requestId") or "")})
+        return True
+    pending = _pending_reply(context, command_type, command, query)
+    if pending is not None:
+        await _send_json(ws, pending)
+        return True
     if command_type == "tag_search":
         # ⚠️ 이 커맨드는 **소비자가 없는 채로 남아 있었다** — `#tagSearchBar` 가
         #    `display:none` 하드 숨김이고(주석: reserved for future) JS 참조도 0이었다.
@@ -799,6 +1130,21 @@ async def handle_autocomplete_command(
         await _send_json(ws, {"type": "autocomplete_result", "query": query, "results": results})
         return True
 
+    if command_type == "autocomplete_ref":
+        # `ref:폴더:이름` - REFERENCE 보관함 폴더 · 그림(썸네일 미리보기 · 2026-11-25)
+        from core.ref_prompt_resolver import search_ref_calls
+        from core.ref_vibe_library import get_ref_vibe_library
+
+        try:
+            # 캐릭터 분류는 캐릭터 프롬프트 칸에서만 부른다(사용자 결정) - 메인 칸엔 후보로도 안 낸다
+            scope = "char" if command.get("scope") == "char" else "main"
+            results = await run_in_thread(search_ref_calls, get_ref_vibe_library(context), query, 80, scope)
+        except Exception as exc:  # noqa: BLE001 - 보관함을 못 읽어도 자동완성이 죽으면 안 된다
+            print(f"[REF] autocomplete failed: {type(exc).__name__}")
+            results = []
+        await _send_json(ws, {"type": "autocomplete_result", "query": query, "results": results})
+        return True
+
     if command_type == "autocomplete_preset":
         payload = await run_in_thread(
             preset_autocomplete_payload,
@@ -868,6 +1214,10 @@ async def handle_autocomplete_command(
         await _send_json(ws, payload)
         return True
 
-    info = await run_in_thread(tag_lookup_info, context, str(command.get("tag") or ""))
+    # recommend = 메인 입력칸이 보낸 조회(유형별 추천 줄은 거기서만 그린다). prompt_tags = 그 칸의 태그(추천 프롬프트의 맥락).
+    prompt_tags = command.get("prompt_tags")
+    lookup = partial(tag_lookup_info, recommend=bool(command.get("recommend")),
+                     prompt_tags=prompt_tags if isinstance(prompt_tags, list) else None)
+    info = await run_in_thread(lookup, context, str(command.get("tag") or ""))
     await _send_json(ws, {"type": "tag_lookup_result", **info})
     return True

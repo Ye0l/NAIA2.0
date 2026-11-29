@@ -15,6 +15,7 @@ from typing import Any, Callable
 AUTO_GENERATE_SUPPRESSED_FLAGS = {
     "artist_thumb_request",
     "character_asset_request",
+    "preset_bench_request",
     "character_viewer_request",
     "event_preset_request",
     "interactive_mode_request",
@@ -30,6 +31,10 @@ AUTO_GENERATE_SUPPRESSED_FLAGS = {
     # 연쇄는 반드시 빠져야 한다. 안 빼면 생산자가 둘이 되어 사용자가 시키지 않은 그림이
     # 나간다(Codex 리뷰 BLOCK, 실증됨).
     "v5_scene_request",
+    # 캐릭터 '즉시 생성'. 히스토리의 캐릭터 하나를 시험 삼아 뽑는 한 장이다. 이 마커 하나로 Vibe 주입 ·
+    # 레퍼런스 인셋 핀 · 스트림 Vibe 가 전부 빠진다 - **Vibe 는 인코딩만으로 2 Anlas 라** 무료 판정으로는
+    # 안 잡힌다. Auto Gen 연쇄에서 빠지는 것도 필수다(시험 한 장이 진짜 생성을 몰면 안 된다).
+    "character_instant_request",
 }
 
 # img2img류 요청 타입: 위 플래그와 동일하게 특수 취급.

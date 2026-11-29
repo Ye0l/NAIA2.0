@@ -116,10 +116,6 @@ def _generate_event_preset_prompt(
         saved_context = getattr(context, "current_prompt_context", None)
         saved_prompt = str(getattr(context, "prompt_text", "") or "")
         saved_negative = str(getattr(context, "negative_prompt_text", "") or "")
-        saved_ollama_character_params = _snapshot_optional_attr(
-            context,
-            "_ollama_frozen_character_params",
-        )
         saved_character_roll_snapshot = _snapshot_optional_attr(
             context,
             "_character_roll_snapshot",
@@ -148,11 +144,6 @@ def _generate_event_preset_prompt(
                 update_context=False,
             )
         finally:
-            _restore_optional_attr(
-                context,
-                "_ollama_frozen_character_params",
-                saved_ollama_character_params,
-            )
             _restore_optional_attr(
                 context,
                 "_character_roll_snapshot",
@@ -196,6 +187,32 @@ def _event_preset_bootstrap(
     return payload
 
 
+def _apply_server_side_resolution(context: WebSessionContext, overrides: dict[str, Any], detected: Any) -> None:
+    """서버가 직접 조립하는 생성(이벤트 프리셋 · 이벤트 맵 · 이벤트 압축 · Assist)의 해상도.
+
+    메인 Generate 는 화면이 Rnd Res 를 추첨하고 Auto Res 감지값을 실어 보낸다. 이 길들은 그 둘을 못 거쳐
+    Rnd Res 를 켜도 저장된 한 해상도로만, Auto Res 를 켜도 맞춘 값이 아닌 기준 해상도로 나갔다
+    (사용자 제보 2026-10-23). 메인 수동 Generate 와 같은 규칙: Rnd Res 가 켜졌으면 추첨(Auto Res 보다 앞선다),
+    아니면 Auto Res 감지값, 둘 다 꺼졌으면 저장된 해상도. 요청이 해상도를 직접 실었으면(창이 화면에서 이미
+    추첨한 값) 다시 뽑지 않는다.
+    """
+    live = getattr(context, "remote_params", None) or {}
+    rnd_res = live.get("random_resolution", overrides.get("random_resolution", False))
+    if rnd_res is True or str(rnd_res).strip().lower() == "true":
+        # 둘 다 켜졌으면 Rnd Res 가 이긴다 - 메인 수동 Generate 와 같다(화면이 Auto Res 감지값 대신 매번 추첨해
+        # 싣는다). Auto Res 를 앞세웠더니 늘 행의 해상도로 고정돼 Rnd Res 가 죽어 보였다(사용자 제보 2026-10-23).
+        if overrides.get("width") is None or overrides.get("height") is None:
+            from app.backend.server.generation_runner import _reroll_random_resolution
+            _reroll_random_resolution(context, overrides)
+        return
+    try:
+        width, height = (int(detected[0]), int(detected[1])) if detected else (0, 0)
+    except (TypeError, ValueError, IndexError):
+        width, height = 0, 0
+    if width > 0 and height > 0:
+        overrides.update(width=width, height=height, resolution=f"{width} x {height}")
+
+
 def _preset_source_to_generation_command(
     context: WebSessionContext,
     result: dict[str, Any],
@@ -204,9 +221,14 @@ def _preset_source_to_generation_command(
     overrides: dict[str, Any] | None = None,
     prompt_override: str | None = None,
     prompt_run_id_override: str = "",
+    detected_resolution: Any = None,
 ) -> dict[str, Any]:
     source_row_data = result.get("sourceRow") if isinstance(result.get("sourceRow"), dict) else {}
-    if not source_row_data.get("general"):
+    # Assist [생성] 은 태그를 지우고 문장만 남긴 결과도 보낸다 — general 은 비고 문장(source_row['sentence'])만 있다(09-30,
+    # 등급 태그도 general 밖). 파이프라인을 거친 프롬프트가 있으면 그것을 쓴다(Codex H2)
+    sentence = source_row_data.get("sentence")
+    has_sentence = isinstance(sentence, str) and bool(sentence.strip())
+    if not source_row_data.get("general") and not (has_sentence and str(prompt_override or "").strip()):
         raise ValueError("Preset prompt source is empty.")
     request_id = str(result.get("requestId") or uuid.uuid4().hex)
     result["requestId"] = request_id
@@ -236,6 +258,7 @@ def _preset_source_to_generation_command(
     generation_overrides = dict(overrides or {})
     result_overrides = result.get("overrides") if isinstance(result.get("overrides"), dict) else {}
     generation_overrides.update(result_overrides)
+    _apply_server_side_resolution(context, generation_overrides, detected_resolution)
     generation_overrides.update({
         "input": prompt,
         "_raw_input": prompt,
@@ -587,6 +610,7 @@ def register_event_preset_routes(
                 overrides=pipeline_overrides,
                 prompt_override=processed.prompt,
                 prompt_run_id_override=processed.prompt_run_id,
+                detected_resolution=getattr(processed, "detected_resolution", None),
             )
             dispatch = await run_in_thread(_generation_service(session_context).enqueue_remote_request, command)
         except RuntimeError as exc:
@@ -646,6 +670,7 @@ def register_event_preset_routes(
                 overrides=pipeline_overrides,
                 prompt_override=processed.prompt,
                 prompt_run_id_override=processed.prompt_run_id,
+                detected_resolution=getattr(processed, "detected_resolution", None),
             )
             dispatch = await run_in_thread(_generation_service(session_context).enqueue_remote_request, command)
         except RuntimeError as exc:
