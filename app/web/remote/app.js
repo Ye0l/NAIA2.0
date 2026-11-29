@@ -3085,7 +3085,7 @@ const dataBootstrapReady = import('./js/features/dataBootstrapPanel.mjs?v=202605
     console.error('Failed to initialize data bootstrap panel module', error);
   });
 // Toolbar memory indicator (backend heap vs container limit), polled.
-import('./js/features/memoryPill.mjs?v=20261120-mem')
+import('./js/features/memoryPill.mjs?v=20261129-fit')
   .then(({createMemoryPill}) => createMemoryPill({document}).init())
   .catch(error => {
     console.error('Failed to initialize memory pill module', error);

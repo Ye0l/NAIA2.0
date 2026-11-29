@@ -45,12 +45,17 @@ export function createMemoryPill({document, fetchImpl}) {
     pill.classList.remove('hidden');
     // The limit that matters is the container's; a bare host shows its RAM.
     const limit = m.limit ?? m.system_total ?? null;
-    value.textContent = limit ? `${fmtBytes(used)} / ${fmtBytes(limit)}` : fmtBytes(used);
+    // The toolbar is fixed-width and nearly full, so the pill shows usage only;
+    // the share of the limit is the fill bar behind it (--mem-ratio) and the
+    // exact figures are in the guide tip.
+    value.textContent = fmtBytes(used);
     const ratio = limit ? used / limit : 0;
+    pill.style.setProperty('--mem-ratio', `${Math.min(100, Math.max(0, ratio * 100)).toFixed(1)}%`);
     pill.classList.toggle('warn', ratio >= WARN_RATIO && ratio < DANGER_RATIO);
     pill.classList.toggle('danger', ratio >= DANGER_RATIO);
 
     const lines = ['NAIA 백엔드 메모리'];
+    if (limit) lines.push(`사용 / 한도: ${fmtBytes(used)} / ${fmtBytes(limit)} (${Math.round(ratio * 100)}%)`);
     if (m.heap != null) lines.push(`힙(실사용, 회수 불가): ${fmtLong(m.heap)}`);
     if (m.file != null) lines.push(`디스크 맵 캐시(커널이 회수 가능): ${fmtLong(m.file)}`);
     if (m.rss != null) lines.push(`RSS 합계: ${fmtLong(m.rss)}`);

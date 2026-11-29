@@ -20251,9 +20251,31 @@ select.setup-input { cursor: pointer; }
   margin-left: auto;
 }
 
-/* ---- 메모리 표시 (2026-11-20) ----
-   Anlas pill 과 같은 모양. 툴바에서 오른쪽으로 미는 margin-left:auto 를 이 pill 이
-   가져가고, 뒤따르는 Anlas/모드 콤보는 붙여 둔다. 한도 대비 80%/92% 에서 색이 바뀐다. */
+/* ---- 메모리 표시 (2026-11-20, 툴바 폭 맞춤 11-29) ----
+   툴바는 왼쪽 패널 폭(480px)에 고정이고, 원래 칸(브랜드 · Prompt · Anlas · 모드 콤보)만으로
+   거의 꽉 찬다. 그래서 메모리 pill 은 옆으로 늘어서지 않고 Anlas pill 과 한 칸(stack)에
+   위아래로 선다 - 둘 다 보이면 반 높이 두 줄, 하나만 보이면 원래 높이 한 줄.
+   값은 사용량만 적고, 한도 대비 비율은 pill 바탕의 채움 막대(--mem-ratio)로 보인다.
+   80%/92% 에서 색이 바뀐다. 자세한 값은 마우스 안내에 있다. */
+.toolbar-stat-stack {
+  display: flex; flex-direction: column; justify-content: center;
+  align-items: stretch; gap: 2px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  min-width: 0;
+}
+.shell-toolbar .toolbar-stat-stack:not(:has(> :not(.hidden))) { display: none; }
+.shell-toolbar .toolbar-stat-stack:not(:has(> :not(.hidden))) + .mode-api-combo { margin-left: auto; }
+.shell-toolbar .toolbar-stat-stack > .mem-pill,
+.shell-toolbar .toolbar-stat-stack > .anlas-pill {
+  margin-left: 0;
+  justify-content: space-between;
+}
+.shell-toolbar .toolbar-stat-stack:has(> .mem-pill:not(.hidden)):has(> .anlas-pill:not(.hidden)) > * {
+  height: 18px;
+  padding: 0 8px;
+  border-radius: 9px;
+}
 .mem-pill {
   display: flex; align-items: center; gap: 7px;
   font-family: var(--font-mono);
@@ -20265,13 +20287,15 @@ select.setup-input { cursor: pointer; }
 .shell-toolbar .mem-pill {
   height: 25px;
   flex: 0 0 auto;
-  margin-left: auto;
   padding: 0 9px;
   border-radius: 13px;
-  background: rgba(18,18,26,0.78);
+  --mem-fill: rgba(111,140,255,0.22);
+  background:
+    linear-gradient(to right, var(--mem-fill) var(--mem-ratio, 0%), transparent var(--mem-ratio, 0%)),
+    rgba(18,18,26,0.78);
 }
-.shell-toolbar .mem-pill:not(.hidden) + .anlas-pill { margin-left: 0; }
-.shell-toolbar .mem-pill:not(.hidden) + .anlas-pill.hidden + .mode-api-combo { margin-left: 0; }
+.shell-toolbar .mem-pill.warn   { --mem-fill: rgba(232,176,74,0.26); }
+.shell-toolbar .mem-pill.danger { --mem-fill: rgba(255,107,107,0.30); }
 .mem-label {
   color: var(--text-dim);
   font-size: 8px; font-weight: 500;
