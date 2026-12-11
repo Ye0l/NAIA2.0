@@ -271,11 +271,43 @@ class PikPakModeContract(unittest.TestCase):
         message = self.ext._pikpak_missing_auth_message
         empty = message("", "", "")
         self.assertIn("refresh token 비어 있음", empty)
-        self.assertIn("칸 밖을", empty)
         only_user = message("me@gmail.com", "", "")
         self.assertIn("아이디 있음", only_user)
         self.assertIn("아이디를 비우고", only_user)
         self.assertNotIn("me@gmail.com", only_user)
+
+    def test_rejected_refresh_token_is_reported_every_time(self):
+        # A refresh token the server rejects must not turn into "no login configured" on the
+        # following sends (it used to: the token was dropped but marked as already applied).
+        self.settings.update({"pikpak_username": "", "pikpak_password": "", "pikpak_refresh_token": "bad-rt"})
+        for _ in range(3):
+            self.forwarder._deliver(self.job())
+        failures = [line for line in self.ctx.logs if "이미지 API 전송 실패" in line]
+        self.assertEqual(len(failures), 3, self.ctx.logs)
+        for line in failures:
+            self.assertIn("refresh token 으로 로그인하지 못했습니다", line)
+            self.assertNotIn("인증 정보가 없습니다", line)
+            self.assertNotIn("bad-rt", line)
+        self.assertEqual(self.server.refreshes, 3)
+
+        # A fresh token pasted afterwards is used straight away.
+        self.settings["pikpak_refresh_token"] = "seed-rt"
+        self.forwarder._deliver(self.job((5, 6, 7)))
+        self.assertEqual(len(self.server.objects), 1)
+
+    def test_session_left_by_older_version_retries_the_configured_token(self):
+        # Older builds saved a session with the token's fingerprint but no refresh token after
+        # a failed refresh. The configured token must be tried again instead of being ignored.
+        import hashlib
+
+        fingerprint = hashlib.sha256(b"seed-rt").hexdigest()[:16]
+        session = {"account": "(refresh token)", "seed_fingerprint": fingerprint, "device_id": "d" * 32}
+        (Path(self.temp.name) / "pikpak_session.json").write_text(json.dumps(session), encoding="utf-8")
+        self.settings.update({"pikpak_username": "", "pikpak_password": "", "pikpak_refresh_token": "seed-rt"})
+        forwarder = self.ext.ApiForwarder(self.ctx)
+        forwarder._deliver(self.job())
+        self.assertEqual(self.server.refreshes, 1)
+        self.assertEqual(len(self.server.objects), 1)
 
     def test_failures_are_reported_not_raised(self):
         self.settings["pikpak_password"] = "wrong"

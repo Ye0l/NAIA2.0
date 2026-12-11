@@ -618,8 +618,7 @@ def _pikpak_missing_auth_message(username, password, seed):
     elif password and not username:
         hint = "비밀번호만 있고 아이디가 없습니다"
     else:
-        hint = ("Settings ▸ Extension 의 ‘PikPak refresh token’ 칸에 붙여 넣은 뒤 칸 밖을 한 번 "
-                "눌러 저장하세요. 입력 기억이 OFF 이면 재시작 때 지워집니다")
+        hint = "Settings ▸ Extension 에 PikPak 아이디·비밀번호 또는 refresh token 을 넣으세요"
     return f"PikPak 인증 정보가 없습니다 — {hint}. ({seen})"
 
 
@@ -828,7 +827,10 @@ class PikPakClient:
             import hashlib
 
             fingerprint = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-            if self._state.get("seed_fingerprint") != fingerprint:
+            # 표식이 같아도 쓸 refresh token 이 하나도 없으면(이전 버전이 실패 뒤 표식만
+            # 남긴 세션 파일) 설정값을 다시 쓴다.
+            if (self._state.get("seed_fingerprint") != fingerprint
+                    or not self._state.get("refresh_token")):
                 self._forget_tokens()
                 self._state["refresh_token"] = seed
                 self._state["seed_fingerprint"] = fingerprint
@@ -837,6 +839,7 @@ class PikPakClient:
         if (not force_refresh and self._state.get("access_token")
                 and expires_at - PIKPAK_EXPIRY_MARGIN > time.time()):
             return
+        refresh_error = None
         if self._state.get("refresh_token"):
             try:
                 self._refresh(settings)
@@ -844,12 +847,24 @@ class PikPakClient:
             except PikPakError as exc:
                 if exc.retryable:
                     raise
-                self._log(f"PikPak 토큰 갱신 실패 — 다시 로그인합니다: {exc}")
+                refresh_error = exc
                 self._forget_tokens()
+                # 설정의 refresh token 을 '이미 반영함'으로 남겨 두면 다음 전송부터는
+                # 그 토큰을 다시 시도하지도 않고 "인증 정보가 없습니다"만 내게 된다.
+                # 표식을 지워 다음 전송 때 설정값을 다시 써 보고, 실패하면 실제 이유를 알린다.
+                self._state.pop("seed_fingerprint", None)
                 self._save_state()
         if username and password:
+            if refresh_error is not None:
+                self._log(f"PikPak 토큰 갱신 실패 — 다시 로그인합니다: {refresh_error}")
             self._signin(settings, username, password)
             return
+        if refresh_error is not None:
+            raise PikPakError(
+                f"PikPak refresh token 으로 로그인하지 못했습니다 ({refresh_error}). 토큰이 "
+                "만료됐거나 브라우저가 이미 새 토큰으로 바꿨을 수 있습니다 — mypikpak.com 에서 "
+                "새로 고침한 뒤 refresh_token 을 다시 복사해 넣으세요"
+            )
         raise PikPakError(_pikpak_missing_auth_message(username, password, seed))
 
     def _drive(self, settings, method, path, *, params=None, body=None):
