@@ -1,13 +1,15 @@
 """이미지 API 전송 — NAIA Custom Extension (naia_ext_api=1).
 
 생성이 끝난 이미지를 임의의 HTTP 엔드포인트로 밀어 넣는다. 아카이빙 서버, 디스코드
-웹훅 프록시, 업스케일 파이프라인, 사내 갤러리, WebDAV 스토리지(Nextcloud·NAS 등)
-등 "결과를 다른 데로도 보내고 싶다"는 용도 전반을 덮는다.
+웹훅 프록시, 업스케일 파이프라인, 사내 갤러리, WebDAV 스토리지(Nextcloud·NAS 등),
+PikPak 클라우드 등 "결과를 다른 데로도 보내고 싶다"는 용도 전반을 덮는다.
 
-- **요청 형식**: multipart(form-data) / json(base64 본문) / webdav. multipart·json 은
-  HTTP 메서드(POST/PUT/PATCH)를 고를 수 있다. webdav 는 ``<엔드포인트>/<폴더>/<파일>``
-  로 이미지 바이트를 그대로 PUT 하고, 없는 폴더는 MKCOL 로 만들며, 메타데이터는
-  같은 이름의 ``.json`` 사이드카로 옆에 올릴 수 있다.
+- **요청 형식**: multipart(form-data) / json(base64 본문) / webdav / pikpak.
+  multipart·json 은 HTTP 메서드(POST/PUT/PATCH)를 고를 수 있다. webdav 는
+  ``<엔드포인트>/<폴더>/<파일>`` 로 이미지 바이트를 그대로 PUT 하고, 없는 폴더는
+  MKCOL 로 만들며, 메타데이터는 같은 이름의 ``.json`` 사이드카로 옆에 올릴 수 있다.
+  pikpak 은 WebDAV 를 거치지 않고 PikPak 웹 클라이언트 API 로 직접 올린다
+  (아이디·비밀번호 또는 refresh token, 엔드포인트 URL 불필요 — 아래 PikPak 절 참고).
 
 - **형식**: WebP(무손실 토글) / PNG / JPEG / 원본(저장된 파일 바이트 그대로).
 - **메타데이터**: 포함 여부를 끄고 켤 수 있다. 켜면 프롬프트·시드 등 NAI tEXt 청크를
@@ -49,7 +51,8 @@ FORMAT_ORIGINAL = "original"
 MODE_MULTIPART = "multipart"
 MODE_JSON = "json"
 MODE_WEBDAV = "webdav"
-PAYLOAD_MODES = (MODE_MULTIPART, MODE_JSON, MODE_WEBDAV)
+MODE_PIKPAK = "pikpak"
+PAYLOAD_MODES = (MODE_MULTIPART, MODE_JSON, MODE_WEBDAV, MODE_PIKPAK)
 
 HTTP_METHODS = ("POST", "PUT", "PATCH")
 
@@ -89,6 +92,9 @@ DEFAULT_SETTINGS = {
     "verify_tls": True,
     "webdav_username": "",
     "webdav_password": "",
+    "pikpak_username": "",
+    "pikpak_password": "",
+    "pikpak_refresh_token": "",
     # ── 동작 (퀵 버튼 팝업) ─────────────────────────────────────
     "payload_mode": MODE_MULTIPART,
     "http_method": "POST",
@@ -96,6 +102,7 @@ DEFAULT_SETTINGS = {
     "webdav_dir": "{date}",
     "webdav_create_dirs": True,
     "webdav_sidecar": False,
+    "pikpak_dir": "NAIA/{date}",
     "image_format": FORMAT_WEBP,
     "webp_lossless": False,
     "quality": 90,
@@ -287,6 +294,11 @@ def _http_method(settings):
     return method if method in HTTP_METHODS else "POST"
 
 
+def _needs_endpoint(settings):
+    """pikpak 은 주소가 고정이라 엔드포인트 URL 없이도 보낼 수 있다."""
+    return _payload_mode(settings) != MODE_PIKPAK
+
+
 def _clamp_int(value, low, high, fallback):
     try:
         return max(low, min(high, int(value)))
@@ -409,6 +421,562 @@ def _endpoint_hint(url):
     return ""
 
 
+# ── PikPak 네이티브 업로드 ───────────────────────────────────────
+#
+# PikPak 은 공개된 공식 업로드 API 가 없다. 여기서는 PikPak 웹 클라이언트
+# (mypikpak.com) 가 쓰는 API 를 그대로 따른다 — rclone 의 pikpak 백엔드와
+# OpenList(AList 후속)의 pikpak 드라이버가 쓰는 것과 같은 흐름이다.
+#
+#   1. 인증: user.mypikpak.com 의 /v1/shield/captcha/init 으로 captcha 토큰을 받고
+#      /v1/auth/signin(아이디·비밀번호) 또는 /v1/auth/token(refresh token) 으로
+#      access/refresh 토큰을 얻는다. 토큰은 확장 폴더의 pikpak_session.json 에
+#      보관해 매번 로그인하지 않는다.
+#   2. 폴더: api-drive.mypikpak.com 의 /drive/v1/files 로 경로를 한 칸씩 찾고,
+#      없으면 만든다.
+#   3. 업로드: /drive/v1/files 에 파일(이름·크기·gcid)을 등록하면 임시 STS 자격
+#      증명과 버킷·키가 돌아온다. 같은 내용이 이미 서버에 있으면 그 자리에서 끝
+#      나고(즉시 업로드), 아니면 https://<bucket>.mypikpak.com/<key> 로 OSS 서명
+#      PUT 한 번을 보낸다. 생성 이미지는 수 MB 라 분할 업로드는 쓰지 않는다.
+#
+# 비공식 API 라 PikPak 이 바꾸면 깨질 수 있다. 상수는 rclone 의 값과 같다.
+
+PIKPAK_USER_HOST = "https://user.mypikpak.com"
+PIKPAK_DRIVE_HOST = "https://api-drive.mypikpak.com"
+PIKPAK_CLIENT_ID = "YUMx5nI8ZU8Ap8pm"
+PIKPAK_CLIENT_SECRET = "dbw2OtmVEeuUvIptb1Coyg"
+PIKPAK_CLIENT_VERSION = "2.0.0"
+PIKPAK_PACKAGE_NAME = "mypikpak.com"
+PIKPAK_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:129.0) Gecko/20100101 Firefox/129.0"
+)
+# captcha_sign 을 만들 때 차례로 덧붙여 md5 를 다시 거는 웹 클라이언트의 솔트.
+PIKPAK_SIGN_SALTS = (
+    "C9qPpZLN8ucRTaTiUMWYS9cQvWOE",
+    "+r6CQVxjzJV6LCV",
+    "F",
+    "pFJRC",
+    "9WXYIDGrwTCz2OiVlgZa90qpECPD6olt",
+    "/750aCr4lm/Sly/c",
+    "RB+DT/gZCrbV",
+    "",
+    "CyLsf7hdkIRxRm215hl",
+    "7xHvLi2tOYP0Y92b",
+    "ZGTXXxu8E/MIWaEDB+Sm/",
+    "1UI3",
+    "E7fP5Pfijd+7K+t6Tg/NhuLq0eEUVChpJSkrKxpO",
+    "ihtqpG6FMt65+Xk+tWUH2",
+    "NhXXU9rg4XXdzo7u5o",
+)
+PIKPAK_SESSION_FILENAME = "pikpak_session.json"
+PIKPAK_FOLDER_KIND = "drive#folder"
+PIKPAK_FILE_KIND = "drive#file"
+PIKPAK_PHASE_COMPLETE = "PHASE_TYPE_COMPLETE"
+# 토큰 만료 직전에 쓰다 401 을 맞지 않도록 이만큼 일찍 갱신한다.
+PIKPAK_EXPIRY_MARGIN = 60
+# access token 이 죽었다는 응답 코드(unauthenticated / token expired / invalid).
+PIKPAK_AUTH_ERROR_CODES = {16, 4121, 4122}
+PIKPAK_CAPTCHA_ERROR_CODES = {9, 4002}
+PIKPAK_LIST_LIMIT = 500
+
+
+class PikPakError(Exception):
+    """사람이 읽을 메시지를 담은 PikPak 오류. retryable 이면 같은 요청을 다시 보낼 만하다."""
+
+    def __init__(self, message, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _pikpak_device_id():
+    """웹 클라이언트와 같은 꼴의 32자리 16진 기기 ID. 한 번 만들면 세션 파일에 남긴다."""
+    import uuid
+
+    return uuid.uuid4().hex
+
+
+def _pikpak_captcha_sign(device_id, timestamp_ms):
+    import hashlib
+
+    text = f"{PIKPAK_CLIENT_ID}{PIKPAK_CLIENT_VERSION}{PIKPAK_PACKAGE_NAME}{device_id}{timestamp_ms}"
+    for salt in PIKPAK_SIGN_SALTS:
+        text = hashlib.md5((text + salt).encode("utf-8")).hexdigest()
+    return "1." + text
+
+
+def _pikpak_gcid(data):
+    """PikPak 이 파일 내용을 가리키는 해시(gcid). 블록마다 sha1 을 걸고 그 값들을
+    다시 sha1 한다. 블록 크기는 256KB 에서 시작해 블록 수가 512 를 넘지 않도록
+    두 배씩(최대 2MB) 늘린다."""
+    import hashlib
+
+    size = len(data)
+    block = 0x40000
+    while size / block > 0x200 and block < 0x200000:
+        block <<= 1
+    total = hashlib.sha1()
+    for start in range(0, size, block):
+        total.update(hashlib.sha1(data[start:start + block]).digest())
+    return total.hexdigest()
+
+
+def _pikpak_login_meta(username):
+    """로그인 captcha 의 meta. 이메일·전화번호·아이디에 따라 키가 다르다."""
+    name = str(username or "").strip()
+    if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", name):
+        return {"email": name}
+    if re.fullmatch(r"\+?[0-9 -]{11,18}", name):
+        return {"phone_number": name}
+    return {"username": name}
+
+
+def _pikpak_dir_segments(template, values):
+    """``NAIA/{date}`` → 폴더 이름 목록. PikPak 이름에는 ``/`` 만 쓸 수 없으므로
+    WebDAV 보다 덜 깎되, 빈 칸·``.``·``..`` 은 버린다."""
+    expanded = _expand(template or "", values).replace("\\", "/")
+    out = []
+    for part in expanded.split("/"):
+        name = part.strip()[:200]
+        if name and name not in (".", ".."):
+            out.append(name)
+    return out
+
+
+def _pikpak_upload_url(endpoint, bucket, key):
+    """STS 응답의 endpoint·bucket·key → OSS PUT 주소.
+
+    PikPak 은 endpoint 로 ``mypikpak.com`` 외에 업로드 게이트웨이(``upload-xxxx.
+    mypikpak.com``)나 버킷이 이미 붙은 이름, 해석되지 않는 ``.net`` 이름을 돌려줄
+    때가 있다. OpenList 와 같은 규칙으로 이들은 모두 ``mypikpak.com`` 으로 모은다.
+    그 밖의 낯선 endpoint 는 손대지 않는다."""
+    from urllib.parse import quote
+
+    bucket = str(bucket or "").strip()
+    address = str(endpoint or "").strip()
+    if "://" not in address:
+        address = "https://" + address
+    parsed = urlparse(address)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    scheme = parsed.scheme or "https"
+    if bucket and host.startswith(bucket.lower() + "."):
+        host = host[len(bucket) + 1:]
+    gateway, _, domain = host.partition(".")
+    if host in ("mypikpak.com", "mypikpak.net") or (
+        gateway.startswith("upload-") and gateway != "upload-"
+        and domain in ("mypikpak.com", "mypikpak.net")
+    ):
+        host, scheme = "mypikpak.com", "https"
+    if not host:
+        raise PikPakError(f"업로드 주소를 알 수 없습니다 (endpoint={endpoint!r})")
+    return f"{scheme}://{bucket}.{host}/{quote(str(key), safe='/')}"
+
+
+def _oss_authorization(access_key_id, access_key_secret, verb, content_type, date,
+                       oss_headers, bucket, key):
+    """Aliyun OSS V1 서명(HMAC-SHA1). PikPak 업로드 게이트웨이가 받는 방식이다."""
+    import hashlib
+    import hmac
+
+    canonical_headers = "".join(
+        f"{name.lower()}:{str(value).strip()}\n"
+        for name, value in sorted(oss_headers.items(), key=lambda item: item[0].lower())
+        if name.lower().startswith("x-oss-")
+    )
+    string_to_sign = (
+        f"{verb}\n\n{content_type}\n{date}\n{canonical_headers}/{bucket}/{key}"
+    )
+    digest = hmac.new(
+        str(access_key_secret).encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1
+    ).digest()
+    return f"OSS {access_key_id}:{base64.b64encode(digest).decode('ascii')}"
+
+
+class PikPakClient:
+    """PikPak 계정 하나에 대한 인증 상태와 업로드. 워커 스레드와 테스트 버튼
+    스레드가 함께 부를 수 있어 공개 메서드는 락 하나로 직렬화한다."""
+
+    def __init__(self, session_path, log):
+        self._path = Path(session_path)
+        self._log = log
+        self._lock = threading.Lock()
+        self._state = self._load_state()
+        # (계정, 폴더 경로) → 폴더 ID. 같은 날 폴더를 매 장 다시 찾지 않는다.
+        self._folder_ids = {}
+
+    # -- 상태 파일 -------------------------------------------------
+    def _load_state(self):
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            self._log(f"PikPak 세션 파일을 읽지 못해 새로 시작합니다: {exc}")
+            return {}
+
+    def _save_state(self):
+        try:
+            self._path.write_text(
+                json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            # 저장이 안 돼도 이번 전송은 메모리의 토큰으로 계속한다.
+            self._log(f"PikPak 세션 저장 실패: {exc}")
+
+    def _device_id(self):
+        device = str(self._state.get("device_id") or "")
+        if len(device) != 32:
+            device = _pikpak_device_id()
+            self._state["device_id"] = device
+            self._save_state()
+        return device
+
+    def _forget_tokens(self):
+        for key in ("access_token", "refresh_token", "expires_at", "user_id",
+                    "captcha_token", "captcha_expires_at"):
+            self._state.pop(key, None)
+        self._folder_ids.clear()
+
+    # -- HTTP ------------------------------------------------------
+    def _call(self, method, url, settings, *, params=None, body=None, headers=None):
+        """JSON 요청 1건 → 응답 dict. PikPak 오류 본문은 PikPakError 로 바꾼다."""
+        import requests
+
+        timeout = _clamp_int(settings.get("timeout"), 1, 600, 30)
+        verify = bool(settings.get("verify_tls", True))
+        merged = {
+            "User-Agent": PIKPAK_USER_AGENT,
+            "Referer": "https://mypikpak.com/",
+            "X-Client-Id": PIKPAK_CLIENT_ID,
+            "X-Client-Version": PIKPAK_CLIENT_VERSION,
+            "X-Device-Id": self._device_id(),
+        }
+        merged.update(headers or {})
+        try:
+            response = requests.request(
+                method, url, params=params, json=body, headers=merged,
+                timeout=timeout, verify=verify,
+            )
+        except requests.RequestException as exc:
+            raise PikPakError(f"{type(exc).__name__}: {exc}", retryable=True) from exc
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        code = data.get("error_code")
+        if response.status_code >= 400 or data.get("error") or code:
+            reason = data.get("error_description") or data.get("error") or (
+                (response.text or "")[:RESPONSE_LOG_CHARS].replace("\n", " ")
+            )
+            error = PikPakError(
+                f"HTTP {response.status_code} {reason}".strip(),
+                retryable=response.status_code >= 500 or response.status_code == 429,
+            )
+            try:
+                error.code = int(code or 0)
+            except (TypeError, ValueError):
+                error.code = 0
+            error.reason = str(data.get("error") or "")
+            raise error
+        return data
+
+    # -- captcha ---------------------------------------------------
+    def _captcha(self, settings, action, meta):
+        body = {
+            "client_id": PIKPAK_CLIENT_ID,
+            "action": action,
+            "device_id": self._device_id(),
+            "captcha_token": str(self._state.get("captcha_token") or ""),
+            "meta": meta,
+        }
+        data = self._call(
+            "POST", f"{PIKPAK_USER_HOST}/v1/shield/captcha/init", settings,
+            params={"client_id": PIKPAK_CLIENT_ID}, body=body,
+        )
+        if data.get("url"):
+            # 웹에서 직접 사람 확인을 하라는 뜻이다 — 확장이 풀 수 있는 게 아니다.
+            raise PikPakError(
+                "PikPak 이 사람 확인을 요구합니다. 브라우저로 mypikpak.com 에 한 번 "
+                "로그인한 뒤 다시 시도하거나, refresh token 을 "
+                "Settings ▸ Extension 의 ‘PikPak refresh token’ 에 넣으세요."
+            )
+        token = str(data.get("captcha_token") or "")
+        if not token:
+            raise PikPakError("PikPak captcha 토큰을 받지 못했습니다.")
+        self._state["captcha_token"] = token
+        expires_in = _clamp_int(data.get("expires_in"), 0, 86400, 300)
+        self._state["captcha_expires_at"] = time.time() + expires_in
+        return token
+
+    def _drive_captcha(self, settings, action, force=False):
+        token = str(self._state.get("captcha_token") or "")
+        expires_at = float(self._state.get("captcha_expires_at") or 0)
+        if token and not force and expires_at - 10 > time.time():
+            return token
+        timestamp = str(int(time.time() * 1000))
+        meta = {
+            "client_version": PIKPAK_CLIENT_VERSION,
+            "package_name": PIKPAK_PACKAGE_NAME,
+            "user_id": str(self._state.get("user_id") or ""),
+            "timestamp": timestamp,
+            "captcha_sign": _pikpak_captcha_sign(self._device_id(), timestamp),
+        }
+        return self._captcha(settings, action, meta)
+
+    # -- 인증 ------------------------------------------------------
+    def _store_token(self, data):
+        access = str(data.get("access_token") or "")
+        refresh = str(data.get("refresh_token") or "")
+        if not access or not refresh:
+            raise PikPakError("PikPak 이 빈 토큰을 돌려줬습니다.")
+        self._state["access_token"] = access
+        self._state["refresh_token"] = refresh
+        self._state["expires_at"] = time.time() + _clamp_int(
+            data.get("expires_in"), 60, 30 * 86400, 7200
+        )
+        if data.get("sub"):
+            self._state["user_id"] = str(data.get("sub"))
+        self._save_state()
+
+    def _refresh(self, settings):
+        data = self._call(
+            "POST", f"{PIKPAK_USER_HOST}/v1/auth/token", settings,
+            params={"client_id": PIKPAK_CLIENT_ID},
+            body={
+                "client_id": PIKPAK_CLIENT_ID,
+                "client_secret": PIKPAK_CLIENT_SECRET,
+                "grant_type": "refresh_token",
+                "refresh_token": str(self._state.get("refresh_token") or ""),
+            },
+        )
+        self._store_token(data)
+
+    def _signin(self, settings, username, password):
+        self._state.pop("captcha_token", None)
+        timestamp = str(int(time.time() * 1000))
+        meta = _pikpak_login_meta(username)
+        meta.update({
+            "client_version": PIKPAK_CLIENT_VERSION,
+            "package_name": PIKPAK_PACKAGE_NAME,
+            "timestamp": timestamp,
+            "captcha_sign": _pikpak_captcha_sign(self._device_id(), timestamp),
+        })
+        captcha = self._captcha(settings, "POST:/v1/auth/signin", meta)
+        data = self._call(
+            "POST", f"{PIKPAK_USER_HOST}/v1/auth/signin", settings,
+            params={"client_id": PIKPAK_CLIENT_ID},
+            body={
+                "captcha_token": captcha,
+                "client_id": PIKPAK_CLIENT_ID,
+                "client_secret": PIKPAK_CLIENT_SECRET,
+                "username": username,
+                "password": password,
+            },
+        )
+        self._store_token(data)
+        self._log("PikPak 로그인 완료 — 이후에는 저장된 토큰을 씁니다.")
+
+    def _ensure_auth(self, settings, force_refresh=False):
+        """유효한 access token 을 보장한다. 저장된 토큰 → refresh → 아이디·비밀번호
+        로그인 순으로 시도한다."""
+        username = str(settings.get("pikpak_username") or "").strip()
+        password = str(settings.get("pikpak_password") or "")
+        seed = str(settings.get("pikpak_refresh_token") or "").strip()
+
+        # 계정이 바뀌면 이전 계정의 토큰을 버린다.
+        account = username or "(refresh token)"
+        if self._state.get("account") != account:
+            self._forget_tokens()
+            self._state.pop("seed_fingerprint", None)
+            self._state["account"] = account
+        # 설정에 새 refresh token 을 넣었으면 그것을 우선한다(이전 값과 다를 때만).
+        if seed:
+            import hashlib
+
+            fingerprint = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+            if self._state.get("seed_fingerprint") != fingerprint:
+                self._forget_tokens()
+                self._state["refresh_token"] = seed
+                self._state["seed_fingerprint"] = fingerprint
+
+        expires_at = float(self._state.get("expires_at") or 0)
+        if (not force_refresh and self._state.get("access_token")
+                and expires_at - PIKPAK_EXPIRY_MARGIN > time.time()):
+            return
+        if self._state.get("refresh_token"):
+            try:
+                self._refresh(settings)
+                return
+            except PikPakError as exc:
+                if exc.retryable:
+                    raise
+                self._log(f"PikPak 토큰 갱신 실패 — 다시 로그인합니다: {exc}")
+                self._forget_tokens()
+                self._save_state()
+        if username and password:
+            self._signin(settings, username, password)
+            return
+        raise PikPakError(
+            "PikPak 인증 정보가 없습니다 — Settings ▸ Extension 에서 PikPak 아이디·비밀번호 "
+            "또는 refresh token 을 넣으세요."
+        )
+
+    def _drive(self, settings, method, path, *, params=None, body=None):
+        """api-drive 요청. 만료된 토큰과 captcha 는 한 번씩 갱신해 다시 보낸다."""
+        action = f"{method}:{path}"
+        refreshed = False
+        captcha_renewed = False
+        while True:
+            self._ensure_auth(settings)
+            headers = {
+                "Authorization": f"Bearer {self._state.get('access_token')}",
+                "X-Captcha-Token": self._drive_captcha(settings, action),
+            }
+            try:
+                data = self._call(
+                    method, PIKPAK_DRIVE_HOST + path, settings,
+                    params=params, body=body, headers=headers,
+                )
+            except PikPakError as exc:
+                code = getattr(exc, "code", 0)
+                if code in PIKPAK_AUTH_ERROR_CODES and not refreshed:
+                    refreshed = True
+                    self._state["expires_at"] = 0
+                    continue
+                if (code in PIKPAK_CAPTCHA_ERROR_CODES
+                        or getattr(exc, "reason", "") == "captcha_invalid") and not captcha_renewed:
+                    captcha_renewed = True
+                    self._state["captcha_expires_at"] = 0
+                    continue
+                raise
+            self._save_state()
+            return data
+
+    # -- 폴더 ------------------------------------------------------
+    def _find_folder(self, settings, parent_id, name):
+        filters = {
+            "phase": {"eq": PIKPAK_PHASE_COMPLETE},
+            "trashed": {"eq": False},
+            "kind": {"eq": PIKPAK_FOLDER_KIND},
+        }
+        page_token = ""
+        while True:
+            params = {
+                "limit": str(PIKPAK_LIST_LIMIT),
+                "filters": json.dumps(filters, separators=(",", ":")),
+                "page_token": page_token,
+            }
+            if parent_id:
+                params["parent_id"] = parent_id
+            data = self._drive(settings, "GET", "/drive/v1/files", params=params)
+            for item in data.get("files") or []:
+                if isinstance(item, dict) and item.get("name") == name \
+                        and item.get("kind") == PIKPAK_FOLDER_KIND:
+                    return str(item.get("id") or "")
+            page_token = str(data.get("next_page_token") or "")
+            if not page_token or not data.get("files"):
+                return ""
+
+    def _folder_id(self, settings, segments):
+        """경로 조각을 따라 폴더 ID 를 찾고, 없는 폴더는 만든다. 루트는 빈 문자열."""
+        account = str(self._state.get("account") or "")
+        parent = ""
+        for depth, name in enumerate(segments, start=1):
+            cache_key = (account, tuple(segments[:depth]))
+            cached = self._folder_ids.get(cache_key)
+            if cached:
+                parent = cached
+                continue
+            found = self._find_folder(settings, parent, name)
+            if not found:
+                data = self._drive(settings, "POST", "/drive/v1/files", body={
+                    "kind": PIKPAK_FOLDER_KIND,
+                    "name": name,
+                    "parent_id": parent,
+                })
+                found = str((data.get("file") or {}).get("id") or "")
+                if not found:
+                    raise PikPakError(f"PikPak 폴더를 만들지 못했습니다: {name}")
+            self._folder_ids[cache_key] = found
+            parent = found
+        return parent
+
+    # -- 업로드 ----------------------------------------------------
+    def _put_object(self, settings, params, data, content_type):
+        import requests
+
+        bucket = str(params.get("bucket") or "")
+        key = str(params.get("key") or "")
+        if not bucket or not key or not params.get("access_key_id"):
+            raise PikPakError("PikPak 업로드 자격 증명이 비어 있습니다.")
+        url = _pikpak_upload_url(params.get("endpoint"), bucket, key)
+        from email.utils import formatdate
+
+        date = formatdate(usegmt=True)
+        oss_headers = {"x-oss-security-token": str(params.get("security_token") or "")}
+        headers = {
+            "Date": date,
+            "Content-Type": content_type,
+            "User-Agent": PIKPAK_USER_AGENT,
+            **oss_headers,
+            "Authorization": _oss_authorization(
+                params.get("access_key_id"), params.get("access_key_secret"),
+                "PUT", content_type, date, oss_headers, bucket, key,
+            ),
+        }
+        timeout = _clamp_int(settings.get("timeout"), 1, 600, 30)
+        try:
+            response = requests.put(
+                url, data=data, headers=headers, timeout=timeout,
+                verify=bool(settings.get("verify_tls", True)),
+            )
+        except requests.RequestException as exc:
+            raise PikPakError(f"{type(exc).__name__}: {exc}", retryable=True) from exc
+        if response.status_code >= 300:
+            snippet = (response.text or "")[:RESPONSE_LOG_CHARS].replace("\n", " ")
+            raise PikPakError(
+                f"OSS HTTP {response.status_code} {snippet}".strip(),
+                retryable=response.status_code >= 500 or response.status_code == 429,
+            )
+
+    def _upload_one(self, settings, parent_id, name, data, content_type):
+        """파일 1개 → (PikPak 이 붙인 이름, 즉시 업로드였는지)."""
+        created = self._drive(settings, "POST", "/drive/v1/files", body={
+            "kind": PIKPAK_FILE_KIND,
+            "name": name,
+            "parent_id": parent_id,
+            "folder_type": "NORMAL",
+            "size": len(data),
+            "hash": _pikpak_gcid(data).upper(),
+            "upload_type": "UPLOAD_TYPE_RESUMABLE",
+            "resumable": {"provider": "PROVIDER_ALIYUN"},
+        })
+        file_info = created.get("file") or {}
+        stored_name = str(file_info.get("name") or name)
+        resumable = created.get("resumable") or {}
+        params = resumable.get("params") if isinstance(resumable, dict) else None
+        if file_info.get("phase") == PIKPAK_PHASE_COMPLETE or not params:
+            # 같은 내용이 이미 서버에 있어 PikPak 이 그 자리에서 끝냈다.
+            return stored_name, True
+        self._put_object(settings, params, data, content_type)
+        return stored_name, False
+
+    def upload(self, settings, segments, files):
+        """files = [(이름, bytes, content_type), ...] 를 같은 폴더에 올린다.
+        → 메시지 문자열. 실패는 PikPakError."""
+        with self._lock:
+            # 인증을 먼저 끝내야 폴더 캐시가 올바른 계정 이름으로 묶인다.
+            self._ensure_auth(settings)
+            parent_id = self._folder_id(settings, segments)
+            notes = []
+            for name, data, content_type in files:
+                stored, instant = self._upload_one(settings, parent_id, name, data, content_type)
+                note = stored if stored == name else f"{name} → {stored}"
+                notes.append(note + (" (즉시 업로드)" if instant else ""))
+            return ", ".join(notes)
+
+
 # ── 확장 본체 ────────────────────────────────────────────────────
 
 class ApiForwarder:
@@ -421,6 +989,14 @@ class ApiForwarder:
         # MKCOL 로 이미 있음을 확인한 WebDAV 폴더 URL. 같은 날 폴더에 매 장 MKCOL 을
         # 다시 던지지 않게 한다. 워커 스레드 하나만 만지므로 락은 필요 없다.
         self._webdav_dirs = set()
+        self._pikpak = None  # PikPakClient, pikpak 형식을 처음 쓸 때 만든다
+
+    def _pikpak_client(self):
+        if self._pikpak is None:
+            self._pikpak = PikPakClient(
+                Path(self.ctx.ext_dir) / PIKPAK_SESSION_FILENAME, self._log
+            )
+        return self._pikpak
 
     # -- 알림 -----------------------------------------------------
     def _log(self, message):
@@ -450,7 +1026,7 @@ class ApiForwarder:
         if not request_id:
             return
         settings = self.ctx.load_settings(DEFAULT_SETTINGS)
-        if not str(settings.get("endpoint_url") or "").strip():
+        if _needs_endpoint(settings) and not str(settings.get("endpoint_url") or "").strip():
             self._toast(
                 "이미지 API 전송: 엔드포인트 URL이 비어 있습니다 — Settings ▸ Extension 에서 지정하세요.",
                 "warning",
@@ -548,7 +1124,12 @@ class ApiForwarder:
             "api_mode": values["api_mode"],
         }
         mode = _payload_mode(settings)
-        if mode == MODE_WEBDAV:
+        if mode == MODE_PIKPAK:
+            ok, message, url = self._pikpak_upload(
+                settings, values, base, fields, payload_metadata,
+                filename, content_type, data,
+            )
+        elif mode == MODE_WEBDAV:
             ok, message, url = self._webdav_upload(
                 settings, headers, values, base, fields, payload_metadata,
                 filename, content_type, data,
@@ -712,12 +1293,56 @@ class ApiForwarder:
                 self._log(f"WebDAV MKCOL {url} → HTTP {response.status_code}")
                 return
 
+    # -- PikPak ---------------------------------------------------
+    def _pikpak_upload(self, settings, values, base, fields, metadata,
+                       filename, content_type, data):
+        """PikPak 폴더에 이미지(+ 켜져 있으면 .json 사이드카)를 올린다.
+        → (성공여부, 메시지, 사람이 읽을 위치)."""
+        try:
+            import requests  # noqa: F401  (본체 의존성 확인)
+        except ImportError:
+            return False, "requests 를 불러올 수 없습니다 (본체 의존성 누락).", ""
+
+        segments = _pikpak_dir_segments(settings.get("pikpak_dir"), values)
+        where = "pikpak:/" + "/".join(segments + [filename])
+        files = [(filename, data, content_type)]
+        if settings.get("webdav_sidecar"):
+            sidecar = dict(base)
+            sidecar.update(fields)
+            sidecar["filename"] = filename
+            sidecar["content_type"] = content_type
+            if metadata is not None:
+                sidecar["metadata"] = metadata
+            stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+            files.append((
+                f"{stem}.json",
+                json.dumps(sidecar, ensure_ascii=False, indent=2).encode("utf-8"),
+                "application/json",
+            ))
+
+        client = self._pikpak_client()
+        attempts = _clamp_int(settings.get("retries"), 0, 5, 2) + 1
+        last = "알 수 없는 오류"
+        for attempt in range(1, attempts + 1):
+            try:
+                return True, client.upload(settings, segments, files), where
+            except PikPakError as exc:
+                last = str(exc)
+                if not exc.retryable:
+                    break
+            except Exception as exc:
+                last = f"{type(exc).__name__}: {exc}"
+                break
+            if attempt < attempts:
+                time.sleep(min(8.0, 2.0 ** (attempt - 1)))
+        return False, last, where
+
     # -- 패널 액션 -------------------------------------------------
     def on_action(self, key):
         if key != "test_send":
             return
         settings = self.ctx.load_settings(DEFAULT_SETTINGS)
-        if not str(settings.get("endpoint_url") or "").strip():
+        if _needs_endpoint(settings) and not str(settings.get("endpoint_url") or "").strip():
             self._toast("엔드포인트 URL을 먼저 지정하세요 (Settings ▸ Extension).", "warning")
             return
         self._toast("테스트 이미지를 전송합니다…", "info")
@@ -765,6 +1390,8 @@ def _register_panel(ctx, ext):
     when_multipart = {"field": "payload_mode", "in": [MODE_MULTIPART]}
     when_http = {"field": "payload_mode", "in": [MODE_MULTIPART, MODE_JSON]}
     when_webdav = {"field": "payload_mode", "in": [MODE_WEBDAV]}
+    when_pikpak = {"field": "payload_mode", "in": [MODE_PIKPAK]}
+    when_sidecar = {"field": "payload_mode", "in": [MODE_WEBDAV, MODE_PIKPAK]}
     when_lossy = {"field": "image_format", "in": [FORMAT_WEBP, FORMAT_JPEG]}
     when_webp = {"field": "image_format", "in": [FORMAT_WEBP]}
     # 렌더러는 현재 설정값을 String() 으로 눕혀 비교한다 — bool 은 "true"/"false".
@@ -777,7 +1404,8 @@ def _register_panel(ctx, ext):
              "default": "", "label": "엔드포인트 URL", "section": "전송 대상", "order": 0,
              "placeholder": "https://example.com/api/images",
              "help": "이미지를 보낼 주소. 비어 있으면 전송하지 않습니다. WebDAV 형식이면 "
-                     "올릴 폴더(컬렉션) URL — 예: https://cloud.example.com/remote.php/dav/files/me/NAIA"},
+                     "올릴 폴더(컬렉션) URL — 예: https://cloud.example.com/remote.php/dav/files/me/NAIA. "
+                     "PikPak 형식은 주소가 정해져 있어 비워 둬도 됩니다"},
             {"key": "custom_headers", "type": "list", "scope": "global",
              "default": [], "label": "요청 헤더", "section": "전송 대상", "order": 1,
              "placeholder": "Authorization: Bearer xxxxx",
@@ -803,6 +1431,23 @@ def _register_panel(ctx, ext):
              "default": "", "label": "WebDAV 비밀번호", "section": "전송 대상", "order": 6,
              "help": "Basic 인증 비밀번호. 화면에 평문으로 보이고 확장 설정 파일에 그대로 "
                      "저장되므로 계정 비밀번호 대신 앱 비밀번호를 쓰세요"},
+            {"key": "pikpak_username", "type": "text", "scope": "global",
+             "default": "", "label": "PikPak 아이디", "section": "전송 대상", "order": 7,
+             "placeholder": "me@example.com",
+             "help": "요청 형식이 pikpak 일 때만 씁니다. 이메일·전화번호·아이디 중 PikPak "
+                     "로그인에 쓰는 값. 첫 전송 때 한 번 로그인하고, 받은 토큰은 확장 폴더의 "
+                     "pikpak_session.json 에 보관해 다음부터는 다시 로그인하지 않습니다"},
+            {"key": "pikpak_password", "type": "text", "scope": "global",
+             "default": "", "label": "PikPak 비밀번호", "section": "전송 대상", "order": 8,
+             "help": "화면에 평문으로 보이고 확장 설정 파일에 그대로 저장됩니다. 남기기 "
+                     "싫으면 비워 두고 아래 refresh token 만 넣으세요"},
+            {"key": "pikpak_refresh_token", "type": "text", "scope": "global",
+             "default": "", "label": "PikPak refresh token", "section": "전송 대상", "order": 9,
+             "help": "비밀번호 대신 쓸 수 있습니다. 웹 클라이언트 ID 로 발급된 토큰이어야 "
+                     "하며, rclone 의 pikpak 원격(token 항목의 refresh_token)이나 OpenList 의 "
+                     "PikPak 저장소(platform=web)에서 쓰던 값이 여기에 해당합니다. PikPak 이 "
+                     "로그인 때 사람 확인을 요구하면 이 방법을 쓰세요. 한 번 쓰면 갱신된 "
+                     "토큰은 pikpak_session.json 에 따로 보관됩니다"},
 
             # ── 동작: 퀵 버튼 팝업 (scope module) ───────────────────
             {"key": "image_format", "type": "select",
@@ -834,7 +1479,8 @@ def _register_panel(ctx, ext):
              "default": MODE_MULTIPART, "label": "요청 형식",
              "column": "right", "section": "요청", "order": 30,
              "help": "multipart = 파일 업로드(form-data) · json = base64 를 담은 JSON 본문 · "
-                     "webdav = 엔드포인트 폴더 아래에 파일을 그대로 PUT"},
+                     "webdav = 엔드포인트 폴더 아래에 파일을 그대로 PUT · "
+                     "pikpak = WebDAV 없이 PikPak 에 직접 업로드(PikPak 계정 필요)"},
             {"key": "http_method", "type": "select", "options": list(HTTP_METHODS),
              "default": "POST", "label": "HTTP 메서드",
              "column": "right", "section": "요청", "order": 31,
@@ -850,9 +1496,14 @@ def _register_panel(ctx, ext):
              "visible_when": when_webdav,
              "help": "엔드포인트 폴더와 하위 폴더가 없으면 MKCOL 로 만듭니다 "
                      "(엔드포인트보다 위 경로는 건드리지 않음)"},
+            {"key": "pikpak_dir", "type": "text", "default": "NAIA/{date}",
+             "label": "PikPak 폴더", "column": "right", "section": "요청", "order": 33,
+             "visible_when": when_pikpak, "placeholder": "NAIA/{date}",
+             "help": "PikPak 내 드라이브 최상위부터의 경로. ‘/’ 로 여러 단계, 없는 폴더는 "
+                     "만듭니다. 비우면 최상위. 자리표시자는 사용자 정의 값과 같습니다"},
             {"key": "webdav_sidecar", "type": "bool", "default": False,
              "label": "메타데이터 .json 함께 올리기", "column": "right", "section": "요청",
-             "order": 35, "visible_when": when_webdav,
+             "order": 35, "visible_when": when_sidecar,
              "help": "같은 이름의 .json 파일에 request_id·사용자 정의 값과 "
                      "(메타데이터 포함이 켜져 있으면) 생성 정보를 담아 옆에 올립니다"},
             {"key": "file_field", "type": "text", "default": "file",
@@ -866,7 +1517,7 @@ def _register_panel(ctx, ext):
             {"key": "custom_fields", "type": "list", "default": [],
              "label": "사용자 정의 값", "column": "right", "section": "요청", "order": 37,
              "placeholder": "album=naia",
-             "help": "‘이름=값’ 한 줄에 하나. 본문에 그대로 실립니다(webdav 는 .json 사이드카에). "
+             "help": "‘이름=값’ 한 줄에 하나. 본문에 그대로 실립니다(webdav·pikpak 은 .json 사이드카에). "
                      "쓸 수 있는 자리표시자: {request_id} {prompt_run_id} {api_mode} "
                      "{seed} {steps} {scale} {sampler} {prompt} {software} "
                      "{ext} {timestamp} {date} {time}"},
