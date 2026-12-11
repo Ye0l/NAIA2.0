@@ -400,7 +400,7 @@ class MyHook:
 ### 샘플: 이미지 API 전송
 
 [`release_assets/samples/extensions/api_forwarder/`](release_assets/samples/extensions/api_forwarder/)
-— 생성이 끝난 이미지를 **임의의 HTTP 엔드포인트나 WebDAV 폴더로** 보냅니다. 아카이빙 서버, 웹훅
+— 생성이 끝난 이미지를 **임의의 HTTP 엔드포인트나 WebDAV 폴더, PikPak으로** 보냅니다. 아카이빙 서버, 웹훅
 프록시, 업스케일 파이프라인, 사내 갤러리, Nextcloud·NAS 같은 WebDAV 스토리지처럼
 "결과를 다른 데로도 보내고 싶다"는 용도.
 
@@ -418,6 +418,13 @@ class MyHook:
   `{date}/{api_mode}` 같은 템플릿), 없는 폴더는 MKCOL로 만들며, 메타데이터를 같은 이름의
   `.json` 사이드카로 함께 올릴 수 있습니다. Basic 인증용 사용자 이름·비밀번호는
   Settings ▸ Extension에 있습니다. 재시도는 네트워크 오류·5xx·429 에만 겁니다.
+- **PikPak**: 요청 형식 `pikpak`은 WebDAV를 거치지 않고 PikPak 웹 클라이언트 API로
+  직접 올립니다(rclone·OpenList의 pikpak 드라이버와 같은 방식, 엔드포인트 URL 불필요).
+  Settings ▸ Extension에 PikPak 아이디·비밀번호 또는 refresh token을 넣으면 첫 전송 때
+  로그인하고, 토큰은 확장 폴더의 `pikpak_session.json`에 보관해 재사용합니다. 올릴 폴더는
+  퀵 버튼 팝업의 **PikPak 폴더**(기본 `NAIA/{date}`)이며 없으면 만듭니다. 같은 내용이
+  이미 PikPak에 있으면 업로드 없이 바로 끝납니다. 공개 공식 API가 아니어서 PikPak이
+  바꾸면 깨질 수 있고, 로그인 때 사람 확인을 요구하면 refresh token을 쓰세요.
 
 엔드포인트·헤더·타임아웃은 **Settings ▸ Extension**(scope global), 형식·메타데이터·
 사용자 정의 값은 **퀵 버튼 팝업**(scope module)에 나뉘어 노출됩니다 — 노출 계약 그대로.
