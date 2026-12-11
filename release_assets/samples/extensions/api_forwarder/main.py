@@ -590,6 +590,38 @@ def _oss_authorization(access_key_id, access_key_secret, verb, content_type, dat
     return f"OSS {access_key_id}:{base64.b64encode(digest).decode('ascii')}"
 
 
+def _pikpak_clean_refresh_token(raw):
+    """붙여 넣은 refresh token 을 다듬는다. 브라우저 Local Storage 에서 복사하면
+    따옴표가 붙거나 credentials 항목의 JSON 전체가 들어오기도 해서, 그 경우
+    refresh_token 값만 꺼낸다."""
+    text = str(raw or "").strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            text = str(data.get("refresh_token") or "").strip()
+    return text.strip().strip("\"'").strip()
+
+
+def _pikpak_missing_auth_message(username, password, seed):
+    """로그인할 수단이 없을 때, 확장이 실제로 읽은 칸(값은 빼고 채워졌는지만)을 알려 준다.
+    입력란에 붙여 넣었는데 저장되지 않은 경우를 구분하려는 것이다."""
+    def filled(value):
+        return "있음" if value else "비어 있음"
+
+    seen = (f"확장이 읽은 설정: 아이디 {filled(username)}, 비밀번호 {filled(password)}, "
+            f"refresh token {filled(seed)}")
+    if username and not password:
+        hint = "아이디만 있고 비밀번호가 없습니다. 구글 등으로 가입한 계정이면 아이디를 비우고 refresh token 을 넣으세요"
+    elif password and not username:
+        hint = "비밀번호만 있고 아이디가 없습니다"
+    else:
+        hint = "Settings ▸ Extension 에 PikPak 아이디·비밀번호 또는 refresh token 을 넣으세요"
+    return f"PikPak 인증 정보가 없습니다 — {hint}. ({seen})"
+
+
 class PikPakClient:
     """PikPak 계정 하나에 대한 인증 상태와 업로드. 워커 스레드와 테스트 버튼
     스레드가 함께 부를 수 있어 공개 메서드는 락 하나로 직렬화한다."""
@@ -782,7 +814,7 @@ class PikPakClient:
         로그인 순으로 시도한다."""
         username = str(settings.get("pikpak_username") or "").strip()
         password = str(settings.get("pikpak_password") or "")
-        seed = str(settings.get("pikpak_refresh_token") or "").strip()
+        seed = _pikpak_clean_refresh_token(settings.get("pikpak_refresh_token"))
 
         # 계정이 바뀌면 이전 계정의 토큰을 버린다.
         account = username or "(refresh token)"
@@ -795,7 +827,10 @@ class PikPakClient:
             import hashlib
 
             fingerprint = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-            if self._state.get("seed_fingerprint") != fingerprint:
+            # 표식이 같아도 쓸 refresh token 이 하나도 없으면(이전 버전이 실패 뒤 표식만
+            # 남긴 세션 파일) 설정값을 다시 쓴다.
+            if (self._state.get("seed_fingerprint") != fingerprint
+                    or not self._state.get("refresh_token")):
                 self._forget_tokens()
                 self._state["refresh_token"] = seed
                 self._state["seed_fingerprint"] = fingerprint
@@ -804,6 +839,7 @@ class PikPakClient:
         if (not force_refresh and self._state.get("access_token")
                 and expires_at - PIKPAK_EXPIRY_MARGIN > time.time()):
             return
+        refresh_error = None
         if self._state.get("refresh_token"):
             try:
                 self._refresh(settings)
@@ -811,16 +847,25 @@ class PikPakClient:
             except PikPakError as exc:
                 if exc.retryable:
                     raise
-                self._log(f"PikPak 토큰 갱신 실패 — 다시 로그인합니다: {exc}")
+                refresh_error = exc
                 self._forget_tokens()
+                # 설정의 refresh token 을 '이미 반영함'으로 남겨 두면 다음 전송부터는
+                # 그 토큰을 다시 시도하지도 않고 "인증 정보가 없습니다"만 내게 된다.
+                # 표식을 지워 다음 전송 때 설정값을 다시 써 보고, 실패하면 실제 이유를 알린다.
+                self._state.pop("seed_fingerprint", None)
                 self._save_state()
         if username and password:
+            if refresh_error is not None:
+                self._log(f"PikPak 토큰 갱신 실패 — 다시 로그인합니다: {refresh_error}")
             self._signin(settings, username, password)
             return
-        raise PikPakError(
-            "PikPak 인증 정보가 없습니다 — Settings ▸ Extension 에서 PikPak 아이디·비밀번호 "
-            "또는 refresh token 을 넣으세요."
-        )
+        if refresh_error is not None:
+            raise PikPakError(
+                f"PikPak refresh token 으로 로그인하지 못했습니다 ({refresh_error}). 토큰이 "
+                "만료됐거나 브라우저가 이미 새 토큰으로 바꿨을 수 있습니다 — mypikpak.com 에서 "
+                "새로 고침한 뒤 refresh_token 을 다시 복사해 넣으세요"
+            )
+        raise PikPakError(_pikpak_missing_auth_message(username, password, seed))
 
     def _drive(self, settings, method, path, *, params=None, body=None):
         """api-drive 요청. 만료된 토큰과 captcha 는 한 번씩 갱신해 다시 보낸다."""
@@ -1443,11 +1488,12 @@ def _register_panel(ctx, ext):
                      "싫으면 비워 두고 아래 refresh token 만 넣으세요"},
             {"key": "pikpak_refresh_token", "type": "text", "scope": "global",
              "default": "", "label": "PikPak refresh token", "section": "전송 대상", "order": 9,
-             "help": "비밀번호 대신 쓸 수 있습니다. 웹 클라이언트 ID 로 발급된 토큰이어야 "
-                     "하며, rclone 의 pikpak 원격(token 항목의 refresh_token)이나 OpenList 의 "
-                     "PikPak 저장소(platform=web)에서 쓰던 값이 여기에 해당합니다. PikPak 이 "
-                     "로그인 때 사람 확인을 요구하면 이 방법을 쓰세요. 한 번 쓰면 갱신된 "
-                     "토큰은 pikpak_session.json 에 따로 보관됩니다"},
+             "help": "비밀번호 대신 쓸 수 있습니다. 구글 등으로 가입해 비밀번호가 없는 "
+                     "계정이나, 로그인 때 사람 확인을 요구할 때 쓰세요. mypikpak.com 에 로그인한 "
+                     "브라우저에서 F12 ▸ Application ▸ Local Storage ▸ https://mypikpak.com 의 "
+                     "credentials 로 시작하는 항목을 열어 refresh_token 값을 복사해 넣습니다. "
+                     "rclone 의 pikpak 원격이나 OpenList(platform=web)에서 쓰던 값도 됩니다. "
+                     "한 번 쓰면 갱신된 토큰은 pikpak_session.json 에 따로 보관됩니다"},
 
             # ── 동작: 퀵 버튼 팝업 (scope module) ───────────────────
             {"key": "image_format", "type": "select",
