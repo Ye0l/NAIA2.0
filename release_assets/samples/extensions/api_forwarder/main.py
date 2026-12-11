@@ -1443,11 +1443,12 @@ def _register_panel(ctx, ext):
                      "싫으면 비워 두고 아래 refresh token 만 넣으세요"},
             {"key": "pikpak_refresh_token", "type": "text", "scope": "global",
              "default": "", "label": "PikPak refresh token", "section": "전송 대상", "order": 9,
-             "help": "비밀번호 대신 쓸 수 있습니다. 웹 클라이언트 ID 로 발급된 토큰이어야 "
-                     "하며, rclone 의 pikpak 원격(token 항목의 refresh_token)이나 OpenList 의 "
-                     "PikPak 저장소(platform=web)에서 쓰던 값이 여기에 해당합니다. PikPak 이 "
-                     "로그인 때 사람 확인을 요구하면 이 방법을 쓰세요. 한 번 쓰면 갱신된 "
-                     "토큰은 pikpak_session.json 에 따로 보관됩니다"},
+             "help": "비밀번호 대신 쓸 수 있습니다. 구글 등으로 가입해 비밀번호가 없는 "
+                     "계정이나, 로그인 때 사람 확인을 요구할 때 쓰세요. mypikpak.com 에 로그인한 "
+                     "브라우저에서 F12 ▸ Application ▸ Local Storage ▸ https://mypikpak.com 의 "
+                     "credentials 로 시작하는 항목을 열어 refresh_token 값을 복사해 넣습니다. "
+                     "rclone 의 pikpak 원격이나 OpenList(platform=web)에서 쓰던 값도 됩니다. "
+                     "한 번 쓰면 갱신된 토큰은 pikpak_session.json 에 따로 보관됩니다"},
 
             # ── 동작: 퀵 버튼 팝업 (scope module) ───────────────────
             {"key": "image_format", "type": "select",

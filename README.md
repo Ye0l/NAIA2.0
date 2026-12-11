@@ -425,6 +425,10 @@ class MyHook:
   퀵 버튼 팝업의 **PikPak 폴더**(기본 `NAIA/{date}`)이며 없으면 만듭니다. 같은 내용이
   이미 PikPak에 있으면 업로드 없이 바로 끝납니다. 공개 공식 API가 아니어서 PikPak이
   바꾸면 깨질 수 있고, 로그인 때 사람 확인을 요구하면 refresh token을 쓰세요.
+  구글 등으로 가입해 비밀번호가 없는 계정도 refresh token으로 씁니다. mypikpak.com에 로그인한
+  브라우저에서 F12 ▸ Application ▸ Local Storage ▸ `https://mypikpak.com`의 `credentials`로
+  시작하는 항목을 열고 `refresh_token` 값을 복사해 넣으세요. PikPak 계정 설정에서 이메일을
+  연결하고 로그인 비밀번호를 정하면 아이디·비밀번호 방식도 쓸 수 있습니다.
 - **이미 설치한 경우 업데이트**: 샘플 설치는 `<user-data>/extensions/api_forwarder`로 복사본을
   만들고 이미 있으면 덮어쓰지 않으므로, 저장소를 받아도 설치된 확장은 그대로입니다. 새 기능을
   쓰려면 저장소의 `release_assets/samples/extensions/api_forwarder/`에서 `main.py`와
