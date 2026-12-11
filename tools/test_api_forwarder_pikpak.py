@@ -252,6 +252,31 @@ class PikPakModeContract(unittest.TestCase):
         self.assertEqual(self.server.refreshes, 1)
         self.assertEqual(len(self.server.objects), 1)
 
+    def test_pasted_refresh_token_is_cleaned(self):
+        clean = self.ext._pikpak_clean_refresh_token
+        self.assertEqual(clean('  "os.abc"  '), "os.abc")
+        self.assertEqual(clean("'os.abc'"), "os.abc")
+        self.assertEqual(clean('{"access_token": "at", "refresh_token": "os.abc", "expires_in": 7200}'),
+                         "os.abc")
+        self.assertEqual(clean(""), "")
+        self.assertEqual(clean(None), "")
+        # The whole credentials JSON pasted from the browser still logs in by refresh.
+        self.settings.update({"pikpak_username": "", "pikpak_password": "",
+                              "pikpak_refresh_token": '{"refresh_token": "seed-rt"}'})
+        self.forwarder._deliver(self.job())
+        self.assertEqual(self.server.refreshes, 1)
+        self.assertEqual(len(self.server.objects), 1)
+
+    def test_missing_auth_says_which_fields_were_read(self):
+        message = self.ext._pikpak_missing_auth_message
+        empty = message("", "", "")
+        self.assertIn("refresh token 비어 있음", empty)
+        self.assertIn("칸 밖을", empty)
+        only_user = message("me@gmail.com", "", "")
+        self.assertIn("아이디 있음", only_user)
+        self.assertIn("아이디를 비우고", only_user)
+        self.assertNotIn("me@gmail.com", only_user)
+
     def test_failures_are_reported_not_raised(self):
         self.settings["pikpak_password"] = "wrong"
         self.forwarder._deliver(self.job())

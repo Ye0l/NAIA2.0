@@ -590,6 +590,39 @@ def _oss_authorization(access_key_id, access_key_secret, verb, content_type, dat
     return f"OSS {access_key_id}:{base64.b64encode(digest).decode('ascii')}"
 
 
+def _pikpak_clean_refresh_token(raw):
+    """붙여 넣은 refresh token 을 다듬는다. 브라우저 Local Storage 에서 복사하면
+    따옴표가 붙거나 credentials 항목의 JSON 전체가 들어오기도 해서, 그 경우
+    refresh_token 값만 꺼낸다."""
+    text = str(raw or "").strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            text = str(data.get("refresh_token") or "").strip()
+    return text.strip().strip("\"'").strip()
+
+
+def _pikpak_missing_auth_message(username, password, seed):
+    """로그인할 수단이 없을 때, 확장이 실제로 읽은 칸(값은 빼고 채워졌는지만)을 알려 준다.
+    입력란에 붙여 넣었는데 저장되지 않은 경우를 구분하려는 것이다."""
+    def filled(value):
+        return "있음" if value else "비어 있음"
+
+    seen = (f"확장이 읽은 설정: 아이디 {filled(username)}, 비밀번호 {filled(password)}, "
+            f"refresh token {filled(seed)}")
+    if username and not password:
+        hint = "아이디만 있고 비밀번호가 없습니다. 구글 등으로 가입한 계정이면 아이디를 비우고 refresh token 을 넣으세요"
+    elif password and not username:
+        hint = "비밀번호만 있고 아이디가 없습니다"
+    else:
+        hint = ("Settings ▸ Extension 의 ‘PikPak refresh token’ 칸에 붙여 넣은 뒤 칸 밖을 한 번 "
+                "눌러 저장하세요. 입력 기억이 OFF 이면 재시작 때 지워집니다")
+    return f"PikPak 인증 정보가 없습니다 — {hint}. ({seen})"
+
+
 class PikPakClient:
     """PikPak 계정 하나에 대한 인증 상태와 업로드. 워커 스레드와 테스트 버튼
     스레드가 함께 부를 수 있어 공개 메서드는 락 하나로 직렬화한다."""
@@ -782,7 +815,7 @@ class PikPakClient:
         로그인 순으로 시도한다."""
         username = str(settings.get("pikpak_username") or "").strip()
         password = str(settings.get("pikpak_password") or "")
-        seed = str(settings.get("pikpak_refresh_token") or "").strip()
+        seed = _pikpak_clean_refresh_token(settings.get("pikpak_refresh_token"))
 
         # 계정이 바뀌면 이전 계정의 토큰을 버린다.
         account = username or "(refresh token)"
@@ -817,10 +850,7 @@ class PikPakClient:
         if username and password:
             self._signin(settings, username, password)
             return
-        raise PikPakError(
-            "PikPak 인증 정보가 없습니다 — Settings ▸ Extension 에서 PikPak 아이디·비밀번호 "
-            "또는 refresh token 을 넣으세요."
-        )
+        raise PikPakError(_pikpak_missing_auth_message(username, password, seed))
 
     def _drive(self, settings, method, path, *, params=None, body=None):
         """api-drive 요청. 만료된 토큰과 captcha 는 한 번씩 갱신해 다시 보낸다."""
