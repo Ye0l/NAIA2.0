@@ -75,6 +75,12 @@ class FakePikPak:
             if self.captcha_url:
                 return FakeResponse(200, {"url": self.captcha_url})
             return FakeResponse(200, {"captcha_token": f"ck-{len(self.calls)}", "expires_in": 300})
+        if (host == "user.mypikpak.com" and path in ("/v1/auth/signin", "/v1/auth/token")
+                and body and body.get("client_secret")
+                and (headers.get("User-Agent") or headers.get("Referer") or headers.get("Origin"))):
+            # PikPak refuses a client_secret sent with browser headers.
+            return FakeResponse(403, {"error": "[Danger], Please Do Not Save Your client_secret in browser,"
+                                               " it is NOT SAFE", "error_code": 4002})
         if host == "user.mypikpak.com" and path == "/v1/auth/signin":
             self.signins += 1
             assert body["captcha_token"].startswith("ck-")
@@ -308,6 +314,21 @@ class PikPakModeContract(unittest.TestCase):
         forwarder._deliver(self.job())
         self.assertEqual(self.server.refreshes, 1)
         self.assertEqual(len(self.server.objects), 1)
+
+    def test_auth_requests_carry_no_browser_headers(self):
+        self.forwarder._deliver(self.job())
+        self.settings.update({"pikpak_username": "", "pikpak_password": "", "pikpak_refresh_token": "seed-rt"})
+        self.ext.ApiForwarder(self.ctx)._deliver(self.job((9, 9, 9)))
+        auth = [c for c in self.server.calls if c[2] in ("/v1/auth/signin", "/v1/auth/token")]
+        self.assertEqual({c[2] for c in auth}, {"/v1/auth/signin", "/v1/auth/token"})
+        for _, _, _, _, body, headers in auth:
+            self.assertTrue(body["client_secret"])
+            for name in ("User-Agent", "Referer", "X-Client-Id", "X-Client-Version", "X-Device-Id"):
+                self.assertIsNone(headers.get(name), name)
+        # Drive calls still look like the web client.
+        drive = [c for c in self.server.calls if c[1] == "api-drive.mypikpak.com"]
+        self.assertTrue(drive and all(c[5].get("User-Agent") for c in drive))
+        self.assertEqual(len(self.server.objects), 2)
 
     def test_failures_are_reported_not_raised(self):
         self.settings["pikpak_password"] = "wrong"

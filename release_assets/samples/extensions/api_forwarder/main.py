@@ -479,6 +479,20 @@ PIKPAK_CAPTCHA_ERROR_CODES = {9, 4002}
 PIKPAK_LIST_LIMIT = 500
 
 
+# 로그인·토큰 갱신(client_secret 을 싣는 요청)에는 브라우저 흔적을 빼고 보낸다.
+# 브라우저 User-Agent·Referer 와 client_secret 이 함께 오면 PikPak 은 403
+# "[Danger], Please Do Not Save Your client_secret in browser" 로 거절한다.
+# OpenList 의 pikpak 드라이버도 이 두 요청은 User-Agent 를 비우고 보낸다.
+# 값이 None 인 헤더는 requests 가 아예 보내지 않는다.
+PIKPAK_AUTH_HEADERS = {
+    "User-Agent": None,
+    "Referer": None,
+    "X-Client-Id": None,
+    "X-Client-Version": None,
+    "X-Device-Id": None,
+}
+
+
 class PikPakError(Exception):
     """사람이 읽을 메시지를 담은 PikPak 오류. retryable 이면 같은 요청을 다시 보낼 만하다."""
 
@@ -603,6 +617,16 @@ def _pikpak_clean_refresh_token(raw):
         if isinstance(data, dict):
             text = str(data.get("refresh_token") or "").strip()
     return text.strip().strip("\"'").strip()
+
+
+def _pikpak_refresh_hint(error):
+    """토큰 갱신 실패 이유가 토큰 자체 문제일 때만 다시 복사하라고 안내한다."""
+    code = getattr(error, "code", 0)
+    reason = getattr(error, "reason", "")
+    if code == 4126 or reason in ("invalid_grant", "invalid_refresh_token"):
+        return (". 토큰이 만료됐거나 브라우저가 이미 새 토큰으로 바꿨습니다 — mypikpak.com 을 "
+                "새로 고친 뒤 refresh_token 을 다시 복사해 넣으세요")
+    return ""
 
 
 def _pikpak_missing_auth_message(username, password, seed):
@@ -781,6 +805,7 @@ class PikPakClient:
                 "grant_type": "refresh_token",
                 "refresh_token": str(self._state.get("refresh_token") or ""),
             },
+            headers=PIKPAK_AUTH_HEADERS,
         )
         self._store_token(data)
 
@@ -805,6 +830,7 @@ class PikPakClient:
                 "username": username,
                 "password": password,
             },
+            headers=PIKPAK_AUTH_HEADERS,
         )
         self._store_token(data)
         self._log("PikPak 로그인 완료 — 이후에는 저장된 토큰을 씁니다.")
@@ -861,9 +887,8 @@ class PikPakClient:
             return
         if refresh_error is not None:
             raise PikPakError(
-                f"PikPak refresh token 으로 로그인하지 못했습니다 ({refresh_error}). 토큰이 "
-                "만료됐거나 브라우저가 이미 새 토큰으로 바꿨을 수 있습니다 — mypikpak.com 에서 "
-                "새로 고침한 뒤 refresh_token 을 다시 복사해 넣으세요"
+                f"PikPak refresh token 으로 로그인하지 못했습니다 ({refresh_error})"
+                + _pikpak_refresh_hint(refresh_error)
             )
         raise PikPakError(_pikpak_missing_auth_message(username, password, seed))
 
